@@ -1,4 +1,14 @@
-﻿[
+[
+    {
+        "model":  "agy:Gemini Helium (High)",
+        "passed":  "7/7",
+        "seconds":  28,
+        "turns":  1,
+        "timedOut":  false,
+        "testsTampered":  false,
+        "pytest":  "7 passed in 0.01s",
+        "at":  "2026-12-19T22:41:41"
+    },
     {
         "model":  "gemma4:12b",
         "passed":  "7/7",
