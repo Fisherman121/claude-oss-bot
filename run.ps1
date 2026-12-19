@@ -1,0 +1,1086 @@
+﻿# Claude OSS contribution bot - one run.
+# Called by Task Scheduler at each IST window start (and a retry 2 h later).
+#   -DryRun     : discovery + local triage only, no Claude, no PR
+#   -Force      : ignore the "already done this window" check (still never 2 PRs in one window)
+#   -Prefetch   : discovery + triage only, saved to queue.json for the next real run (run hourly at :35)
+param([switch]$DryRun, [switch]$Force, [switch]$Prefetch)
+if ($Prefetch) { $DryRun = [switch]$true }
+
+$ErrorActionPreference = 'Stop'
+$Bot = $PSScriptRoot
+$utf8 = New-Object System.Text.UTF8Encoding $false
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+$env:GH_PROMPT_DISABLED = '1'
+$env:GIT_TERMINAL_PROMPT = '0'
+
+$cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
+$LogDir = Join-Path $Bot 'logs'; $WorkDir = Join-Path $Bot 'work'; $RunsDir = Join-Path $Bot 'runs'
+$StateFile = Join-Path $Bot 'state.json'
+foreach ($d in $LogDir, $WorkDir, $RunsDir) { if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null } }
+
+# ---------- helpers ----------
+function Get-Ist { [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, $cfg.timezone) }
+
+function Write-Log([string]$msg) {
+  $line = '{0:yyyy-MM-dd HH:mm:ss} IST  {1}' -f (Get-Ist), $msg
+  Add-Content -Path (Join-Path $LogDir 'bot.log') -Value $line -Encoding UTF8
+  Write-Host $line
+}
+
+# Windows are anchored at 19:00 IST: 19-00, 00-05, 05-10, 10-15, 15-19. IST has no DST.
+function Get-Window([datetime]$t) {
+  $starts = @($cfg.windowStartHours | ForEach-Object { [int]$_ } | Sort-Object)
+  $h = $t.Hour; $startHour = $null
+  foreach ($s in $starts) { if ($h -ge $s) { $startHour = $s } }
+  if ($null -eq $startHour) { $startHour = $starts[-1]; $day = $t.Date.AddDays(-1) } else { $day = $t.Date }
+  $start = $day.AddHours($startHour)
+  $idx = [array]::IndexOf($starts, $startHour)
+  if ($idx -lt $starts.Count - 1) { $end = $day.AddHours($starts[$idx + 1]) } else { $end = $day.AddDays(1).AddHours($starts[0]) }
+  [pscustomobject]@{ Id = $start.ToString('yyyy-MM-dd@HH'); Start = $start; End = $end }
+}
+
+function Invoke-Gh {
+  $ErrorActionPreference = 'Continue'
+  $out = & gh @args 2>$null
+  if ($LASTEXITCODE -ne 0) { return $null }
+  return ($out -join "`n")
+}
+# True if an open or merged PR is linked to / cross-references the issue.
+function Test-LinkedPr([string]$repo, [int]$num) {
+  $q = 'query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){timelineItems(itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT],last:50){nodes{__typename ... on CrossReferencedEvent{source{__typename ... on PullRequest{state}}} ... on ConnectedEvent{subject{__typename ... on PullRequest{state}}}}}}}}'
+  $o, $n = $repo.Split('/')
+  $j = Invoke-GhJson api graphql -f "query=$q" -f "o=$o" -f "n=$n" -F "i=$num"
+  if (-not $j) { return $true }   # unknown -> be conservative
+  foreach ($nd in @($j.data.repository.issue.timelineItems.nodes)) {
+    $pr = $nd.source; if (-not $pr) { $pr = $nd.subject }
+    if ($pr -and $pr.__typename -eq 'PullRequest' -and $pr.state -in @('OPEN', 'MERGED')) { return $true }
+  }
+  return $false
+}
+function Invoke-GhJson { $t = Invoke-Gh @args; if ($t) { try { return ($t | ConvertFrom-Json) } catch { return $null } }; return $null }
+
+function Read-State {
+  if (Test-Path $StateFile) { $s = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json }
+  else { $s = [pscustomobject]@{} }
+  foreach ($k in 'windows', 'prs', 'attemptedIssues', 'blockedRepos') {
+    if (-not ($s.PSObject.Properties.Name -contains $k)) { $s | Add-Member $k @() }
+    $s.$k = @($s.$k | Where-Object { $_ -ne $null })
+  }
+  return $s
+}
+function Save-State($s) { [IO.File]::WriteAllText($StateFile, ($s | ConvertTo-Json -Depth 8), $utf8) }
+
+function Set-WindowOutcome($s, $win, [string]$outcome, [string]$detail) {
+  $prev = @($s.windows | Where-Object { $_.id -eq $win.Id })
+  $errors = 0; $attempts = 0; if ($prev.Count -gt 0) { $errors = [int]$prev[0].errors; $attempts = [int]$prev[0].attempts }
+  if ($outcome -eq 'error') { $errors++ }
+  if ($outcome -in @('none', 'error')) { $attempts++ }
+  $s.windows = @($s.windows | Where-Object { $_.id -ne $win.Id }) + [pscustomobject]@{
+    id = $win.Id; outcome = $outcome; detail = $detail; errors = $errors; attempts = $attempts; at = (Get-Ist).ToString('s')
+  }
+  # keep the last 200 windows
+  $s.windows = @($s.windows | Select-Object -Last 200)
+  Save-State $s
+}
+
+# Headless Claude Code session. The tool allow/deny lists stop accidents (pushing upstream, merging,
+# commenting); they are not a sandbox: running a project's tests executes that project's code.
+function Invoke-ClaudeSession([string]$promptFile, [string]$runDir, [double]$budget = 0, [string]$model = '') {
+  if ($budget -le 0) { $budget = [double]$cfg.claudeMaxBudgetUsd }
+  if (-not $model) { $model = [string]$cfg.claudeModel }
+  $allowed = 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git:*)', 'Bash(gh:*)', 'Bash(python:*)', 'Bash(python3:*)', 'Bash(pip:*)',
+    'Bash(.venv/Scripts/python:*)', 'Bash(.venv/Scripts/python.exe:*)', 'Bash(.venv/Scripts/pip:*)', 'Bash(.venv/Scripts/pytest:*)',
+    'Bash(pytest:*)', 'Bash(uv:*)', 'Bash(tox:*)', 'Bash(nox:*)', 'Bash(ruff:*)', 'Bash(cd:*)', 'Bash(ls:*)', 'Bash(cat:*)',
+    'Bash(head:*)', 'Bash(tail:*)', 'Bash(rg:*)', 'Bash(grep:*)', 'Bash(find:*)', 'Bash(mkdir:*)', 'Bash(pwd)', 'Bash(wc:*)',
+    'Bash(npm:*)', 'Bash(npx:*)', 'Bash(node:*)', 'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(go:*)', 'Bash(gofmt:*)', 'Bash(cargo:*)', 'Bash(rustc:*)', 'Bash(dotnet:*)', 'Bash(java:*)', 'Bash(mvn:*)', 'Bash(./mvnw:*)', 'Bash(mvnw.cmd:*)', 'Bash(gradle:*)', 'Bash(./gradlew:*)', 'Bash(gradlew.bat:*)', 'Bash(ruby:*)', 'Bash(bundle:*)', 'Bash(rake:*)', 'Bash(gem:*)', 'Bash(php:*)', 'Bash(composer:*)', 'Bash(vendor/bin/phpunit:*)', 'Bash(powershell -NoProfile -File:*)'
+  $denied = 'Bash(gh pr create:*)', 'Bash(gh pr merge:*)', 'Bash(gh pr close:*)', 'Bash(gh pr comment:*)', 'Bash(gh pr review:*)',
+    'Bash(gh pr edit:*)', 'Bash(gh issue comment:*)', 'Bash(gh issue close:*)', 'Bash(gh issue edit:*)', 'Bash(gh issue create:*)',
+    'Bash(gh repo delete:*)', 'Bash(gh repo edit:*)', 'Bash(gh repo archive:*)', 'Bash(gh release:*)', 'Bash(gh secret:*)',
+    'Bash(gh auth:*)', 'Bash(gh api -X:*)', 'Bash(gh api --method:*)', 'Bash(git push --force:*)', 'Bash(git push -f:*)',
+    'Bash(git push origin:*)', 'Bash(git push upstream:*)', 'Bash(git config --global:*)', 'WebSearch'
+  # project/local settings only: keeps the RTK hook, drops user-level plugins and connectors (saves ~20k tokens/session)
+  $argList = @('-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--max-budget-usd', ([string]$budget).Replace(',', '.'),
+    '--setting-sources', 'project,local', '--strict-mcp-config',
+    '--add-dir', "`"$WorkDir`"", '--allowedTools') + ($allowed | ForEach-Object { "`"$_`"" }) + @('--disallowedTools') + ($denied | ForEach-Object { "`"$_`"" })
+  if ($model) { $argList += @('--model', $model) }
+
+  Write-Log 'Starting Claude session...'
+  $claudeOut = Join-Path $runDir 'claude.json'; $claudeErr = Join-Path $runDir 'claude.err.txt'; $claudeStream = Join-Path $runDir 'claude.stream.jsonl'
+  $wp = $null; $lj = $null; try { $lj = Get-Content (Join-Path $LogDir 'live.json') -Raw | ConvertFrom-Json; $wp = $lj.workPath } catch {}
+  Set-Live @{ model = "Claude ($(if ($model) { $model } else { 'default' }))"; role = (Split-Path $promptFile -Leaf); repo = $script:curRepo; workPath = $wp; stream = $claudeStream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
+  $proc = Start-Process -FilePath 'claude' -ArgumentList ($argList -join ' ') -WorkingDirectory $Bot -NoNewWindow -PassThru `
+    -RedirectStandardInput $promptFile -RedirectStandardOutput $claudeStream -RedirectStandardError $claudeErr
+  $done = $proc.WaitForExit([int]$cfg.claudeTimeoutMinutes * 60000)
+  if (-not $done) { & taskkill /PID $proc.Id /T /F | Out-Null }
+  Complete-Stream $claudeStream $claudeOut
+  Set-Live @{ model = 'Claude'; repo = $script:curRepo; workPath = $wp; stream = $claudeStream; active = $false }
+  if (-not $done) { Write-Log 'ERROR: Claude session timed out.'; return $false }
+  try {
+    $cj = Get-Content $claudeOut -Raw | ConvertFrom-Json
+    $u = $cj.usage
+    Write-Log ("Claude finished: turns={0} cost=`${1:N2} in={2} out={3} cacheRead={4} cacheWrite={5} error={6}" -f `
+        $cj.num_turns, [double]$cj.total_cost_usd, $u.input_tokens, $u.output_tokens, $u.cache_read_input_tokens, $u.cache_creation_input_tokens, $cj.is_error)
+  } catch { Write-Log "Claude output not parseable; see $claudeErr" }
+  return $true
+}
+
+# Local coder: Claude Code harness driven by a local Ollama model (no Anthropic tokens).
+function Invoke-AgyCoder([string]$model, [string]$promptFile, [string]$workPath, [string]$outFile) {
+  $t0 = Get-Date
+  $prompt = (Get-Content $promptFile -Raw -Encoding UTF8) + "`nNever modify files outside this repository, never change global settings, never install system software, and never run git push."
+  $pf = "$outFile.prompt.txt"; [IO.File]::WriteAllText($pf, $prompt, $utf8)
+  # agy takes the prompt attached to -p (not stdin): pass a pointer to the task file
+  $short = "Read the file $pf and carry out the task it describes, exactly."
+  $argList = @("-p=`"$short`"", '--model', "`"$model`"", '--mode', 'auto', '--dangerously-skip-permissions', '--output-format', 'stream-json',
+    '--print-timeout', "$([int]$cfg.agyTimeoutMinutes)m", '--no-server', '--disable-slash-commands', '--new-project', '--add-dir', "`"$(Split-Path $pf)`"")
+  $stream = "$outFile.stream.jsonl"
+  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
+  $proc = Start-Process -FilePath 'agy' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
+    -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err"
+  $null = Wait-CoderProcess $proc $workPath ([double]$cfg.agyTimeoutMinutes + 1) "agy ($model)"
+  Complete-Stream $stream $outFile
+  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
+  $turns = $null; try { $j = Get-Content $outFile -Raw | ConvertFrom-Json; $turns = $j.num_turns; if ($j.status -ne 'SUCCESS') { Write-Log "agy: $($j.status) $($j.error)" } } catch {}
+  return [pscustomobject]@{ seconds = [int]((Get-Date) - $t0).TotalSeconds; turns = $turns }
+}
+
+# Gemini API (AI Studio key in gemini.key). Returns text or $null. Free tier: use for cheap text jobs only.
+function Invoke-Gemini([string]$prompt, [switch]$Json) {
+  $kf = Join-Path $Bot 'gemini.key'; if (-not (Test-Path $kf) -or -not $cfg.geminiModel) { return $null }
+  $gen = @{ temperature = 0 }; if ($Json) { $gen.responseMimeType = 'application/json' }
+  $body = @{ contents = @(@{ parts = @(@{ text = $prompt }) }); generationConfig = $gen } | ConvertTo-Json -Depth 8
+  if ($script:geminiCoolUntil -and (Get-Date) -lt $script:geminiCoolUntil) { return $null }   # recently rate-limited: go local
+  for ($try = 0; $try -lt 2; $try++) {
+    $tg = Get-Date
+    try {
+      $r = Invoke-RestMethod "https://generativelanguage.googleapis.com/v1beta/models/$($cfg.geminiModel):generateContent" -Method Post `
+        -Headers @{ 'x-goog-api-key' = (Get-Content $kf -Raw).Trim() } -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json' -TimeoutSec 120
+      $txt = (@($r.candidates[0].content.parts | Where-Object { -not $_.thought }) | ForEach-Object { $_.text }) -join ''
+      Add-ModelLog $cfg.geminiModel (Get-LlmTask $prompt) $prompt $txt ((Get-Date) - $tg).TotalSeconds
+      return $txt
+    } catch {
+      if ([string]$_.Exception.Message -match '429') {
+        if ($try -eq 0) { Start-Sleep 15; continue }
+        $script:geminiCoolUntil = (Get-Date).AddMinutes(10); Write-Log 'Gemini rate-limited (429); using the local model for 10 min.'
+      }
+      return $null
+    }
+  }
+  return $null
+}
+
+# Small JSON job: Gemini first (free tier), local Ollama model if Gemini is unavailable or rate-limited.
+function Invoke-SmallLlm([string]$prompt, [int]$ctx = 16384) {
+  $raw = Invoke-Gemini $prompt -Json
+  if ($raw) { return $raw }
+  try {
+    Invoke-RestMethod "$($cfg.ollamaUrl)/api/tags" -TimeoutSec 5 | Out-Null
+    $q = @{ model = $cfg.ollamaModel; stream = $false; think = $false; format = 'json'; options = @{ num_ctx = $ctx; temperature = 0 }; messages = @(@{ role = 'user'; content = $prompt }) } | ConvertTo-Json -Depth 5
+    $tg = Get-Date
+    $txt = (Invoke-RestMethod "$($cfg.ollamaUrl)/api/chat" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($q)) -ContentType 'application/json' -TimeoutSec 300).message.content
+    Add-ModelLog $cfg.ollamaModel (Get-LlmTask $prompt) $prompt $txt ((Get-Date) - $tg).TotalSeconds
+    return $txt
+  } catch { return $null }
+}
+# Short label for a small-model prompt, for the dashboard activity feed.
+function Get-LlmTask([string]$p) {
+  if ($p -match 'Rate this GitHub issue') { 'triage' } elseif ($p -match '(?i)plan|targetFiles') { 'plan' }
+  elseif ($p -match '(?i)typo|codespell|spelling') { 'typo vetting' } elseif ($p -match '(?i)lint|finding') { 'lint vetting' } else { 'small job' }
+}
+
+function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPath, [string]$outFile) {
+  if ($model -like 'agy:*') { return Invoke-AgyCoder $model.Substring(4) $promptFile $workPath $outFile }
+  $allowed = 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git:*)', 'Bash(python:*)', 'Bash(pip:*)', 'Bash(.venv/Scripts/python:*)',
+    'Bash(.venv/Scripts/python.exe:*)', 'Bash(.venv/Scripts/pip:*)', 'Bash(.venv/Scripts/pytest:*)', 'Bash(ls:*)', 'Bash(cat:*)',
+    'Bash(head:*)', 'Bash(tail:*)', 'Bash(rg:*)', 'Bash(grep:*)', 'Bash(find:*)', 'Bash(cd:*)', 'Bash(pwd)', 'Bash(npm:*)', 'Bash(npx:*)', 'Bash(node:*)', 'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(go:*)', 'Bash(gofmt:*)', 'Bash(cargo:*)', 'Bash(rustc:*)', 'Bash(dotnet:*)', 'Bash(java:*)', 'Bash(mvn:*)', 'Bash(./mvnw:*)', 'Bash(mvnw.cmd:*)', 'Bash(gradle:*)', 'Bash(./gradlew:*)', 'Bash(gradlew.bat:*)', 'Bash(ruby:*)', 'Bash(bundle:*)', 'Bash(rake:*)', 'Bash(gem:*)', 'Bash(php:*)', 'Bash(composer:*)', 'Bash(vendor/bin/phpunit:*)'
+  # rtk is denied: on 2026-12-19 a local model ran an rtk command that installed rtk-proxy and rewired ~/.claude/settings.json
+  $denied = 'Bash(git push:*)', 'Bash(git remote:*)', 'Bash(git config:*)', 'Bash(gh:*)', 'Bash(rtk:*)', 'Bash(rtk-proxy:*)',
+    'Bash(claude:*)', 'Bash(ollama:*)', 'Bash(curl:*)', 'Bash(powershell:*)', 'Bash(pwsh:*)', 'Bash(cmd:*)', 'Bash(setx:*)', 'Bash(reg:*)',
+    'Bash(schtasks:*)', 'Bash(winget:*)', 'WebFetch', 'WebSearch'
+  # explicit --settings outranks ~/.claude/settings.json, so a global ANTHROPIC_BASE_URL cannot hijack local sessions
+  $argList = @('--bare', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', $model, '--max-turns', [string]$cfg.localMaxTurns,
+    '--settings', "`"$(Join-Path $Bot 'local-coder-settings.json')`"", '--allowedTools') + ($allowed | ForEach-Object { "`"$_`"" }) +
+    @('--disallowedTools') + ($denied | ForEach-Object { "`"$_`"" })
+  $saved = @{}; foreach ($k in 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'MAX_THINKING_TOKENS') { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
+  $env:ANTHROPIC_BASE_URL = $cfg.ollamaUrl; $env:ANTHROPIC_AUTH_TOKEN = 'ollama'; $env:ANTHROPIC_API_KEY = ''
+  $env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = '16384'; $env:MAX_THINKING_TOKENS = '0'   # stop runaway thinking loops on small models
+  $t0 = Get-Date; $stream = "$outFile.stream.jsonl"
+  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
+  try {
+    $proc = Start-Process -FilePath 'claude' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
+      -RedirectStandardInput $promptFile -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err"
+  } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') } }
+  $null = Wait-CoderProcess $proc $workPath ([double]$cfg.localCoderTimeoutMinutes) "Local coder ($model)"
+  Complete-Stream $stream $outFile
+  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
+  $turns = $null; try { $turns = (Get-Content $outFile -Raw | ConvertFrom-Json).num_turns } catch {}
+  return [pscustomobject]@{ seconds = [int]((Get-Date) - $t0).TotalSeconds; turns = $turns }
+}
+
+# Only plain test-runner invocations may be re-run by the bot (no shell operators).
+function Get-SafeTestCommand($rep) {
+  $cmd = ([string]$rep.testsRun).Trim()
+  if (-not $cmd -or $cmd -match '[&|;<>`$%^]') { return $null }
+  $rx = '^(\.venv[\\/](Scripts|bin)[\\/](python(\.exe)?\s+-m\s+pytest|pytest(\.exe)?)|python3?\s+-m\s+pytest|pytest|npm\s+(run\s+)?test|npx\s+(vitest|jest)(\s+run)?|pnpm\s+(run\s+)?test|yarn\s+test|go\s+test|cargo\s+test|dotnet\s+test|(\./)?mvnw(\.cmd)?\s+(-\S+\s+)*test|mvn\s+(-\S+\s+)*test|(\./)?gradlew(\.bat)?\s+(\S+\s+)*test|gradle\s+(\S+\s+)*test|bundle\s+exec\s+(rspec|rake\s+test)|rspec|vendor[\\/]bin[\\/]phpunit|composer\s+test)(\s[\w\s\-./\\:=\[\],@]*)?$'
+  if ($cmd -match $rx) { return $cmd } else { return $null }
+}
+
+function Invoke-TestCommand([string]$cmd, [string]$path, [string]$outFile) {
+  $p = Start-Process cmd.exe -ArgumentList "/c $cmd > `"$outFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru
+  $null = $p.Handle
+  if (-not $p.WaitForExit(10 * 60000)) { & taskkill /PID $p.Id /T /F | Out-Null; return [pscustomobject]@{ passed = $false; tail = '[tests timed out after 10 min]' } }
+  $tail = (Get-Content $outFile -Tail 80 -ErrorAction SilentlyContinue) -join "`n"
+  return [pscustomobject]@{ passed = ($p.ExitCode -eq 0); tail = $tail }
+}
+
+function Get-CoderOutcome([string]$path, [string]$lr, [string]$defBranch, [bool]$needTests) {
+  $ErrorActionPreference = 'Continue'   # a git error here must not crash the run (PS 5.1 turns native stderr into terminating errors under Stop)
+  if (-not (Test-Path (Join-Path $path '.git'))) { return [pscustomobject]@{ ok = $false; rep = $null; commits = 0 } }
+  $br0 = Join-Path $path 'BOT_RESULT.json'; if (Test-Path $br0) { Move-Item $br0 $lr -Force }
+  $commits = [int](& git -C $path rev-list --count "origin/$defBranch..HEAD" 2>$null)
+  $rep = $null; if (Test-Path $lr) { try { $rep = Get-Content $lr -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+  $ok = [bool]($rep -and $rep.ok -and $commits -gt 0 -and (-not $needTests -or $rep.testsPassed))
+  return [pscustomobject]@{ ok = $ok; rep = $rep; commits = $commits }
+}
+
+# One coder model on one task, with a single retry that feeds back the failing test output.
+function Invoke-CoderAttempt([string]$m, [string]$lpf, [string]$path, [string]$lr, [string]$defBranch, [string]$tag, [bool]$needTests) {
+  $base = Join-Path $RunDir "local-$tag-$($m -replace '[^\w]','_')"
+  $stat = Invoke-LocalCoder $m $lpf $path "$base.json"
+  $o = Get-CoderOutcome $path $lr $defBranch $needTests
+  Write-Log "Coder: $m finished in $($stat.seconds)s, $($stat.turns) turns, commits=$($o.commits), ok=$($o.ok)"
+  if (-not $o.ok -and $o.commits -gt 0 -and $o.rep -and $cfg.coderRetry) {
+    $cmd = Get-SafeTestCommand $o.rep
+    if ($cmd) {
+      $tr = Invoke-TestCommand $cmd $path "$base.tests.txt"
+      if ($tr.passed) {
+        $o.rep | Add-Member -Force testsPassed $true; $o.rep | Add-Member -Force ok $true; $o.ok = $true
+        Write-Log "Coder: tests actually pass when re-run by the bot ($cmd)."
+      } else {
+        Write-Log "Coder: tests fail ($cmd); retrying $m once with the failure output."
+        $retry = (Get-Content $lpf -Raw -Encoding UTF8) + "`n`nPREVIOUS ATTEMPT: your earlier changes are already committed on this branch, but the tests fail.`nOutput of ``$cmd``:`n``````n$($tr.tail)`n```````nFind the cause and fix the code (never weaken or delete tests), re-run the tests, commit the fix, and write BOT_RESULT.json again."
+        $rpf = "$base.retry-prompt.md"; [IO.File]::WriteAllText($rpf, $retry, $utf8)
+        Remove-Item $lr -ErrorAction SilentlyContinue
+        $stat2 = Invoke-LocalCoder $m $rpf $path "$base.retry.json"
+        $o = Get-CoderOutcome $path $lr $defBranch $needTests
+        if ($o.ok) { $c2 = Get-SafeTestCommand $o.rep; if ($c2) { $t2 = Invoke-TestCommand $c2 $path "$base.tests2.txt"; if (-not $t2.passed) { $o.ok = $false } } }
+        $stat = [pscustomobject]@{ seconds = $stat.seconds + $stat2.seconds; turns = [int]$stat.turns + [int]$stat2.turns }
+        Write-Log "Coder: $m retry done, commits=$($o.commits), ok=$($o.ok)"
+      }
+    }
+  }
+  [IO.File]::WriteAllText((Join-Path $RunDir 'local-coder.json'), (@{ model = $m; num_turns = $stat.turns; seconds = $stat.seconds; ok = [bool]$o.ok } | ConvertTo-Json), $utf8)
+  Add-Ledger @{ ev = 'coder'; run = $RunId; tag = $tag; model = $m; ok = [bool]$o.ok; commits = $o.commits; seconds = $stat.seconds; turns = $stat.turns; repo = $script:curRepo; lang = $script:curLang; source = $script:curSource }
+  return $o
+}
+
+function Get-SetupText([string]$lang) {
+  switch -regex ($lang) {
+    '^(JavaScript|TypeScript)$' { return "Install dependencies with the project's package manager: ``npm ci`` (or ``pnpm install`` / ``yarn install`` if that lockfile exists). Run tests with the project's test script, e.g. ``npm test -- <file>`` or ``npx vitest run <file>`` / ``npx jest <file>``." }
+    '^Go$' { return "Go modules: ``go build ./...`` downloads dependencies. Run tests for the touched package only, e.g. ``go test ./path/to/pkg/``. Format changed files with ``gofmt -w <file>``." }
+    '^Rust$' { return "Cargo: ``cargo build`` fetches dependencies. Run related tests, e.g. ``cargo test <test_name_or_module>``. Format with ``cargo fmt`` only if the project already uses rustfmt." }
+    '^(Java|Kotlin)$' { return "Use the build wrapper if present: ``gradlew.bat`` (Gradle) or ``mvnw.cmd`` (Maven), otherwise ``gradle`` / ``mvn``. Run only the related tests, e.g. ``gradlew.bat test --tests <ClassName>`` or ``mvnw.cmd -q test -Dtest=<ClassName>``." }
+    '^C#$' { return ".NET: ``dotnet restore`` then ``dotnet build``. Run related tests with ``dotnet test <TestProject> --filter <Name>``." }
+    '^Ruby$' { return "Ruby: ``bundle install``. Run related tests with ``bundle exec rspec <spec_file>`` or ``bundle exec rake test TEST=<file>``." }
+    '^PHP$' { return "PHP: ``composer install``. Run related tests with ``vendor/bin/phpunit <test_file>``." }
+  }
+  return "Create a virtual env: ``python -m venv .venv``, then install the project with ``.venv/Scripts/python -m pip install -e .`` plus its test extras or requirements (for example ``-e .[test]`` or ``-r requirements-dev.txt``) and pytest. Run tests with ``.venv/Scripts/python -m pytest <path> -q``."
+}
+
+# Results ledger: one JSON line per event (coder attempt, review verdict, PR opened). Summarise with stats.ps1.
+function Add-Ledger([hashtable]$e) {
+  try { $e['at'] = (Get-Ist).ToString('s'); [IO.File]::AppendAllText((Join-Path $Bot 'ledger.jsonl'), (($e | ConvertTo-Json -Compress -Depth 4) + "`n"), $utf8) } catch {}
+}
+
+# Dashboard feeds. models.jsonl: every small-model call (prompt + reply, truncated). live.json: the coding session running now.
+function Add-ModelLog([string]$model, [string]$task, [string]$prompt, [string]$reply, [double]$seconds) {
+  $cut = { param($s, $n) if (-not $s) { '' } elseif ($s.Length -gt $n) { $s.Substring(0, $n) + ' …' } else { $s } }
+  $e = [ordered]@{ at = (Get-Date).ToUniversalTime().ToString('o'); model = $model; task = $task; seconds = [math]::Round($seconds, 1)
+    repo = $script:curRepo; prompt = (& $cut $prompt 1500); reply = (& $cut $reply 3000) }
+  try { [IO.File]::AppendAllText((Join-Path $LogDir 'models.jsonl'), (($e | ConvertTo-Json -Compress -Depth 3) + "`n"), $utf8) } catch {}
+}
+function Set-Live([hashtable]$e) {
+  try { $e['updated'] = (Get-Date).ToUniversalTime().ToString('o'); [IO.File]::WriteAllText((Join-Path $LogDir 'live.json'), ($e | ConvertTo-Json -Compress -Depth 3), $utf8) } catch {}
+}
+# Coders stream NDJSON for the live view; the bot itself still reads one final result object, as before.
+function Complete-Stream([string]$stream, [string]$outFile) {
+  $res = $null
+  try {
+    foreach ($l in [IO.File]::ReadAllLines($stream)) {
+      if ($l -match '^\{"type":"result"' -or $l -match '"total_cost_usd"') { $res = $l }
+      elseif ($l -match '^\{"event":"result"') { try { $res = (($l | ConvertFrom-Json).result | ConvertTo-Json -Compress -Depth 8) } catch {} }
+    }
+  } catch {}
+  if ($res) { [IO.File]::WriteAllText($outFile, $res, $utf8) }
+}
+
+# Waits for a coder process; kills it on timeout, or early if it has not edited anything after noEditAbortMinutes.
+function Wait-CoderProcess($proc, [string]$workPath, [double]$timeoutMin, [string]$label) {
+  $ErrorActionPreference = 'Continue'
+  $head0 = (& git -C $workPath rev-parse HEAD 2>$null); $t0 = Get-Date; $noEdit = [double]$cfg.noEditAbortMinutes
+  while (-not $proc.WaitForExit(20000)) {
+    $el = ((Get-Date) - $t0).TotalMinutes
+    if ($el -gt $timeoutMin) { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null; Write-Log "$label timed out after $timeoutMin min."; return 'timeout' }
+    if ($noEdit -gt 0 -and $el -gt $noEdit) {
+      $dirty = @(& git -C $workPath status --porcelain 2>$null | Where-Object { $_ -and $_ -notmatch '\.venv|node_modules|BOT_RESULT|__pycache__|\.pytest_cache|\.egg-info|target/|bin/|obj/' })
+      $head = (& git -C $workPath rev-parse HEAD 2>$null)
+      if ($dirty.Count -eq 0 -and $head -eq $head0) { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null; Write-Log "$label made no edits in $noEdit min; stopped early."; return 'noedit' }
+      $noEdit = 0   # progress seen: stop checking
+    }
+  }
+  return 'exited'
+}
+
+# Deterministic dependency setup (no LLM): the coder then starts with a working environment. Returns a note for the prompt.
+function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
+  $ErrorActionPreference = 'Continue'
+  $cmds = @()
+  switch -regex ($lang) {
+    '^(JavaScript|TypeScript)$' {
+      if (Test-Path "$path\package-lock.json") { $cmds += 'npm ci --no-audit --no-fund' }
+      elseif (Test-Path "$path\pnpm-lock.yaml") { $cmds += 'npx --yes pnpm install --frozen-lockfile' }
+      elseif (Test-Path "$path\yarn.lock") { $cmds += 'npx --yes yarn install --frozen-lockfile' }
+      elseif (Test-Path "$path\package.json") { $cmds += 'npm install --no-audit --no-fund' } }
+    '^Go$' { if (Test-Path "$path\go.mod") { $cmds += 'go mod download' } }
+    '^Rust$' { if (Test-Path "$path\Cargo.toml") { $cmds += 'cargo fetch' } }
+    '^Python$' {
+      $pip = '.venv\Scripts\python -m pip install -q --disable-pip-version-check'
+      $cmds += 'python -m venv .venv'
+      if ((Test-Path "$path\pyproject.toml") -or (Test-Path "$path\setup.py")) { $cmds += "$pip -e .[test] || $pip -e .[tests] || $pip -e .[dev] || $pip -e ." }
+      foreach ($rq in 'requirements-dev.txt', 'requirements-test.txt', 'requirements_dev.txt', 'requirements_test.txt', 'test-requirements.txt', 'dev-requirements.txt', 'requirements\test.txt', 'requirements\dev.txt', 'requirements.txt') {
+        if (Test-Path (Join-Path $path $rq)) { $cmds += "$pip -r $rq" } }
+      $cmds += "$pip pytest" }
+  }
+  if ($cmds.Count -eq 0) { return '' }
+  $t0 = Get-Date; $done = @(); $failed = @()
+  foreach ($c in $cmds) {
+    $left = [int]$cfg.setupTimeoutMinutes * 60 - ((Get-Date) - $t0).TotalSeconds; if ($left -lt 20) { $failed += "$c (no time left)"; continue }
+    $p = Start-Process cmd.exe -ArgumentList "/c $c >> `"$logFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru; $null = $p.Handle
+    if (-not $p.WaitForExit([int]($left * 1000))) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; $failed += "$c (timed out)"; continue }
+    if ($p.ExitCode -eq 0) { $done += $c } else { $failed += $c }
+  }
+  Write-Log "Setup ($lang): $($done.Count) ok, $($failed.Count) failed in $([int]((Get-Date) - $t0).TotalSeconds)s."
+  $note = "`n   The bot ALREADY ran these setup commands for you (do not repeat them unless they failed):"
+  foreach ($c in $done) { $note += "`n   - OK: $c" }; foreach ($c in $failed) { $note += "`n   - FAILED: $c" }
+  return $note
+}
+
+# Free planning pass (Gemini, Ollama fallback): repo tree + ripgrep hits for names in the issue -> where/what to change.
+function Get-FixPlan($cand, [string]$body, [string]$path) {
+  $ErrorActionPreference = 'Continue'
+  $files = @(& git -C $path ls-files 2>$null | Where-Object { $_ -notmatch '(^|/)(node_modules|vendor|dist|build|third_party|\.github)/|\.(png|jpg|gif|svg|ico|lock|min\.js)$' })
+  $tree = ($files | Select-Object -First 700) -join "`n"
+  $txt = "$($cand.title)`n$body"
+  $tokens = @([regex]::Matches($txt, '`([^`\n]{3,60})`|\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[a-z][a-z0-9]*_[a-z0-9_]+|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+|[A-Za-z]+(?:Error|Exception))\b') |
+      ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } } | Where-Object { $_.Length -ge 4 -and $_ -notmatch '^https?|\.(com|org|io)$' } | Select-Object -Unique -First 10)
+  $hits = @()
+  foreach ($t in $tokens) { $hits += @(& rg -n -F --max-count 2 --max-columns 200 -g '!*.min.*' -g '!*lock*' -g '!*.svg' -- $t $path 2>$null | Select-Object -First 4 | ForEach-Object { $_.Replace("$path\", '').Replace("$path/", '') }) }
+  $b = $body; if ($b.Length -gt 5000) { $b = $b.Substring(0, 5000) }
+  $prompt = "You are planning a SMALL bug fix in the GitHub repo $($cand.repo) (language: $($cand.language)). A junior coding model will implement your plan, so be concrete.`nIssue #$($cand.issue): $($cand.title)`n---`n$b`n---`nRepository files (partial):`n$tree`n`nCode search hits for names in the issue (file:line:text):`n$(($hits | Select-Object -First 40) -join "`n")`n`nReply as JSON only: {`"feasible`": true|false (false if it needs a design decision, more than ~3 files / ~150 changed lines, special hardware/services, or the issue is unclear), `"reason`": `"one sentence`", `"targetFiles`": [`"path`"], `"rootCause`": `"2 sentences`", `"editPlan`": `"numbered concrete steps naming functions`", `"testCmd`": `"one plain test command for the related tests only, no && or pipes`", `"estChangedLines`": number}"
+  $raw = Invoke-SmallLlm $prompt 24576
+  if (-not $raw) { return $null }
+  try { return ($raw | ConvertFrom-Json) } catch { return $null }
+}
+
+# Error-class static analysis per language (never style): Python ruff, Go vet, TypeScript tsc. Returns @{tool; finds=[{file,line,code,msg}]} or $null.
+function Invoke-Capture([string]$cmd, [string]$path, [string]$outFile, [int]$minutes) {
+  $p = Start-Process cmd.exe -ArgumentList "/c $cmd > `"$outFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru; $null = $p.Handle
+  if (-not $p.WaitForExit($minutes * 60000)) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; return $null }
+  return @(Get-Content $outFile -ErrorAction SilentlyContinue)
+}
+function Get-LintFindings([string]$lang, [string]$path, [string]$logBase) {
+  $ErrorActionPreference = 'Continue'
+  $skipDir = '(^|[\\/])(tests?|docs?|examples?|vendor|third_party|_vendor|build|dist|migrations|notebooks|benchmarks|node_modules|testdata|fixtures|__tests__|e2e)[\\/]|(_test\.go|\.test\.tsx?|\.spec\.tsx?|\.d\.ts)$'
+  $finds = @()
+  switch -regex ($lang) {
+    '^Python$' {
+      $rules = 'F821,F811,F632,F601,F702,F704,F706,F707,PLE'   # undefined names, redefinitions, `is` with literals, dup keys, misplaced statements, pylint errors
+      $raw = & python -m ruff check $path --select $rules --output-format json --no-cache --exit-zero `
+        --extend-exclude 'tests,test,docs,examples,example,vendor,third_party,_vendor,build,dist,migrations,notebooks,benchmarks' 2>$null
+      try { foreach ($f in @(($raw -join "`n") | ConvertFrom-Json)) { $finds += [pscustomobject]@{ file = $f.filename.Replace($path + '\', ''); line = $f.location.row; code = $f.code; msg = $f.message } } } catch {}
+      return [pscustomobject]@{ tool = 'ruff'; finds = $finds } }
+    '^Go$' {
+      if (-not (Test-Path "$path\go.mod")) { return $null }
+      $out = Invoke-Capture 'go vet ./...' $path "$logBase.govet.txt" 6
+      if ($null -eq $out) { return $null }
+      foreach ($l in $out) {
+        if ($l -match '^(?<f>[^\s#][^:]*\.go):(?<n>\d+)(:\d+)?: (?<m>.+)$' -and $l -notmatch '(?i)could not import|cannot find|build constraint|undefined: |cgo|no required module|missing go.sum') {
+          $finds += [pscustomobject]@{ file = $Matches.f.TrimStart('.', '\', '/'); line = [int]$Matches.n; code = 'govet'; msg = $Matches.m } } }
+      return [pscustomobject]@{ tool = 'go vet'; finds = @($finds | Where-Object { $_.file -notmatch $skipDir }) } }
+    '^TypeScript$' {
+      if (-not (Test-Path "$path\tsconfig.json") -or -not (Test-Path "$path\package-lock.json")) { return $null }
+      $null = Invoke-Capture 'npm ci --ignore-scripts --no-audit --no-fund' $path "$logBase.npm.txt" 6
+      if (-not (Test-Path "$path\node_modules\typescript")) { return $null }
+      $out = Invoke-Capture 'npx --no-install tsc --noEmit --pretty false -p tsconfig.json' $path "$logBase.tsc.txt" 6
+      if ($null -eq $out) { return $null }
+      # codes that usually mean "environment/config", not a code defect
+      $envCodes = 'TS2307|TS2304|TS7016|TS2688|TS2305|TS2614|TS2724|TS6053|TS5023|TS5083|TS18003|TS2792|TS2580|TS2503|TS2875|TS5110|TS5095|TS1259|TS2732|TS7026'
+      foreach ($l in $out) {
+        if ($l -match '^(?<f>[^(]+)\((?<n>\d+),\d+\): error (?<c>TS\d+): (?<m>.+)$' -and $Matches.c -notmatch "^($envCodes)$") {
+          $finds += [pscustomobject]@{ file = $Matches.f; line = [int]$Matches.n; code = $Matches.c; msg = $Matches.m } } }
+      # many errors = a broken/partial build environment, not real bugs: caller rejects counts above the max
+      return [pscustomobject]@{ tool = 'tsc'; finds = @($finds | Where-Object { $_.file -notmatch $skipDir }) } }
+  }
+  return $null
+}
+
+function Expand-Template([string]$name, [hashtable]$vars) {
+  $t = Get-Content (Join-Path $Bot $name) -Raw -Encoding UTF8
+  foreach ($k in $vars.Keys) { $t = $t.Replace("{{$k}}", [string]$vars[$k]) }
+  return $t
+}
+
+# ---------- single-instance lock ----------
+$mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
+if (-not $mutex.WaitOne(0)) { Write-Log 'Another run is in progress; exiting.'; exit 0 }
+
+try {
+  $now = Get-Ist
+  $runStart = Get-Date
+  $win = Get-Window $now
+  $state = Read-State
+  $runId = $now.ToString('yyyyMMdd-HHmmss')
+  $RunDir = Join-Path $RunsDir $runId; New-Item -ItemType Directory $RunDir | Out-Null
+  Write-Log "=== Run $runId, window $($win.Id) ($($win.Start.ToString('HH:mm'))-$($win.End.ToString('HH:mm')) IST)$(if($DryRun){' [dry run]'})"
+
+  # ---------- window gate: one PR max per window, no catch-up ----------
+  $w = @($state.windows | Where-Object { $_.id -eq $win.Id })
+  if ($w.Count -gt 0 -and -not $DryRun) {
+    if ($w[0].outcome -eq 'pr') { Write-Log "PR already made this window ($($w[0].detail)); exiting."; exit 0 }
+    if (-not $Force -and $w[0].outcome -eq 'followup') { Write-Log 'Window used for a review follow-up; exiting.'; exit 0 }
+    if (-not $Force -and $w[0].outcome -eq 'none' -and [int]$w[0].attempts -ge [int]$cfg.maxAttemptsPerWindow) { Write-Log "Already tried $($w[0].attempts)x this window; waiting for the next one."; exit 0 }
+    if (-not $Force -and [int]$w[0].errors -ge 2) { Write-Log 'Two errors already this window; waiting for the next one.'; exit 0 }
+  }
+
+  $ghUser = Invoke-Gh api user --jq .login
+  # commit identity per clone (no global git config): the account's GitHub noreply address
+  $ghId = Invoke-Gh api user --jq .id
+  $gitMail = "$ghId+$ghUser@users.noreply.github.com"
+  function Set-GitIdentity([string]$p) { & git -C $p config user.name $ghUser 2>$null; & git -C $p config user.email $gitMail 2>$null }
+  if (-not $ghUser) { Write-Log 'ERROR: gh is not authenticated.'; if (-not $DryRun) { Set-WindowOutcome $state $win 'error' 'gh auth' }; exit 1 }
+
+  # clean clones from earlier runs (never during a dry/prefetch run: a real run may be using them right now)
+  if (-not $DryRun) { Get-ChildItem $WorkDir -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+
+  # ---------- refresh tracked PRs; block repos that rejected us ----------
+  $openPrs = @()
+  foreach ($p in $state.prs) {
+    if ($p.state -in @('MERGED', 'CLOSED')) { continue }
+    $info = Invoke-GhJson pr view $p.url --json 'state,mergedAt'
+    if ($info) {
+      $p.state = $info.state
+      if ($info.state -eq 'CLOSED' -and -not $info.mergedAt -and $state.blockedRepos -notcontains $p.repo) {
+        $state.blockedRepos = @($state.blockedRepos) + $p.repo
+        Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again."
+      }
+    }
+    if ($p.state -eq 'OPEN') { $openPrs += $p }
+  }
+  Save-State $state
+  Write-Log "Open bot PRs: $($openPrs.Count) / $($cfg.maxOpenBotPRs)"
+
+  # ---------- follow-up: answer maintainer feedback on our open PRs first (max maxFollowupsPerPr rounds per PR; bots ignored) ----------
+  $needs = $null
+  foreach ($p in $openPrs) {
+    if ([int]$p.followups -ge [int]$cfg.maxFollowupsPerPr) { continue }
+    $o, $n = $p.repo.Split('/'); $num = ($p.url -split '/')[-1]
+    $v = Invoke-GhJson pr view $p.url --json 'commits,comments,reviews'
+    if (-not $v) { continue }
+    $since = [datetime]::Parse(@($v.commits)[-1].committedDate.ToString()).ToUniversalTime()
+    if ($p.lastFollowup) { $lf = [datetime]::Parse($p.lastFollowup).ToUniversalTime(); if ($lf -gt $since) { $since = $lf } }
+    $fb = @()
+    # ignore bots (CLA, Codecov, Netlify, stale, review bots) and automated boilerplate; only real maintainers trigger a paid follow-up
+    $botRx = '(?i)\[bot\]$|-bot$|bot$|^(codecov|netlify|vercel|coderabbitai|sonarcloud|cla-?assistant|claassistant|allcontributors|dependabot|renovate|github-actions|copilot)'
+    $noiseRx = '(?i)^\s*(thanks?( you)?( for (the|your) (pr|contribution|pull request))?[.!]*|lgtm[.!]*|\+1)\s*$|CLA|contributor license|codecov|deploy preview'
+    foreach ($c in @($v.comments)) { if ($c.author.login -ne $ghUser -and $c.author.login -notmatch $botRx -and $c.body -notmatch $noiseRx) { $fb += [pscustomobject]@{ at = $c.createdAt; who = $c.author.login } } }
+    foreach ($r in @($v.reviews)) { if ($r.author.login -ne $ghUser -and $r.author.login -notmatch $botRx -and (($r.body -and $r.body -notmatch $noiseRx) -or $r.state -eq 'CHANGES_REQUESTED')) { $fb += [pscustomobject]@{ at = $r.submittedAt; who = $r.author.login } } }
+    foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
+    if (@($fb | Where-Object { [datetime]::Parse($_.at.ToString()).ToUniversalTime() -gt $since }).Count -gt 0) { $needs = $p; break }
+  }
+  if ($needs -and -not $DryRun) {
+    Write-Log "Follow-up needed on $($needs.url)."
+    $fuResult = Join-Path $RunDir 'followup.json'
+    $fuPrompt = Expand-Template 'FOLLOWUP.md' @{ GH_USER = $ghUser; PR_URL = $needs.url; REPO = $needs.repo; BRANCH = $needs.branch; WORK = $WorkDir; RESULT = $fuResult; BOT = $Bot }
+    $fuFile = Join-Path $RunDir 'followup-prompt.md'; [IO.File]::WriteAllText($fuFile, $fuPrompt, $utf8)
+    if (-not (Invoke-ClaudeSession $fuFile $RunDir ([double]$cfg.followupBudgetUsd))) { Set-WindowOutcome $state $win 'error' 'follow-up timeout'; exit 1 }
+    if (-not (Test-Path $fuResult)) { Write-Log 'ERROR: follow-up wrote no result.'; Set-WindowOutcome $state $win 'error' 'follow-up no result'; exit 1 }
+    $fr = Get-Content $fuResult -Raw -Encoding UTF8 | ConvertFrom-Json
+    $bf = Join-Path $RunDir 'followup-reply.md'; [IO.File]::WriteAllText($bf, [string]$fr.reply, $utf8)
+    if ($fr.status -eq 'withdraw') {
+      Invoke-Gh pr comment $needs.url --body-file $bf | Out-Null
+      Invoke-Gh pr close $needs.url | Out-Null
+      $state.blockedRepos = @($state.blockedRepos) + $needs.repo
+      Write-Log "Withdrew $($needs.url): $($fr.reply)"
+    } elseif ($fr.status -eq 'replied' -and $fr.reply) {
+      Invoke-Gh pr comment $needs.url --body-file $bf | Out-Null
+      Write-Log "Replied on $($needs.url) (pushed: $($fr.pushed))."
+    } else { Write-Log "Follow-up: nothing to do ($($fr.reason))." }
+    foreach ($p in $state.prs) { if ($p.url -eq $needs.url) {
+        $p | Add-Member -Force followups (1 + [int]$p.followups); $p | Add-Member -Force lastFollowup ([DateTime]::UtcNow.ToString('o')) } }
+    Set-WindowOutcome $state $win 'followup' $needs.url
+    exit 0
+  }
+  if ($openPrs.Count -ge $cfg.maxOpenBotPRs -and -not $DryRun) {
+    Write-Log 'Open-PR cap reached; not opening another until some are merged/closed.'
+    Set-WindowOutcome $state $win 'capped' "open=$($openPrs.Count)"; exit 0
+  }
+  # daily ramp cap (account safety while the merge rate is unproven)
+  $prsToday = @($state.prs | Where-Object { ([string]$_.at).StartsWith((Get-Ist).ToString('yyyy-MM-dd')) }).Count
+  if ($prsToday -ge [int]$cfg.maxPrsPerDay -and -not $DryRun) {
+    Write-Log "Daily PR cap reached ($prsToday/$($cfg.maxPrsPerDay)); next PR tomorrow."
+    Set-WindowOutcome $state $win 'capped' "daily=$prsToday"; exit 0
+  }
+
+  # ---------- prefetched queue: skip discovery + triage if a fresh one exists ----------
+  $usedQueue = $false; $queueFile = Join-Path $Bot 'queue.json'
+  if (-not $DryRun -and (Test-Path $queueFile)) {
+    $q = $null; try { $q = Get-Content $queueFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+    Remove-Item $queueFile -ErrorAction SilentlyContinue   # a queue is used at most once
+    if ($q -and [datetime]::Parse([string]$q.at) -gt (Get-Date).AddMinutes(-[int]$cfg.queueMaxAgeMinutes)) {
+      $openRepos = @($openPrs | ForEach-Object { $_.repo })
+      $repoInfo = @{}; $q.repoInfo.PSObject.Properties | ForEach-Object { $repoInfo[$_.Name] = $_.Value }
+      $skipRepo = { param($r) $state.blockedRepos -contains $r -or $openRepos -contains $r }
+      $cands = @($q.cands | Where-Object { -not (& $skipRepo $_.repository.nameWithOwner) -and $state.attemptedIssues -notcontains "$($_.repository.nameWithOwner)#$($_.number)" })
+      $top = @($q.top | Where-Object { -not (& $skipRepo $_.repo) -and $state.attemptedIssues -notcontains "$($_.repo)#$($_.issue)" -and -not (Test-LinkedPr $_.repo $_.issue) })
+      if ($top.Count -gt 0) {
+        $usedQueue = $true
+        $candFile = Join-Path $RunDir 'candidates.json'; [IO.File]::WriteAllText($candFile, (ConvertTo-Json @($top) -Depth 6), $utf8)
+        Write-Log "Using prefetched queue from $(([datetime]::Parse([string]$q.at)).ToString('HH:mm')): $(($top | ForEach-Object { "$($_.repo)#$($_.issue)" }) -join ', ')"
+      }
+    }
+  }
+
+  if (-not $usedQueue) {
+  # ---------- discovery (GitHub API only, no LLM tokens) ----------
+  # 1) reputable repos: >= minStars, not archived/fork, recently updated, with labelled newcomer issues
+  $since = (Get-Date).AddDays(-[int]$cfg.maxDaysSincePush).ToString('yyyy-MM-dd')
+  $createdBefore = (Get-Date).AddDays(-[int]$cfg.minRepoAgeDays).ToString('yyyy-MM-dd')
+  $repoPool = @{}; $globalIssues = @{}
+  # 1a) GLOBAL issue-first search (GraphQL: issue + its repo's stars/size/licence in one call; query text is a
+  #     variable sent via --input, so PowerShell quoting can't mangle labels or -linked:pr)
+  $gq = 'query($q:String!,$c:String){search(type:ISSUE,query:$q,first:100,after:$c){pageInfo{endCursor hasNextPage} nodes{... on Issue{number title url body createdAt assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body}} repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt licenseInfo{key} defaultBranchRef{name} primaryLanguage{name}}}}}}'
+  $iFrom = $now.AddDays(-[int]$cfg.maxIssueAgeDays).ToString('yyyy-MM-dd'); $iTo = $now.AddDays(-[int]$cfg.minIssueAgeDays).ToString('yyyy-MM-dd')
+  $gqFile = Join-Path $RunDir 'gq.json'; $searchCalls = 0; $rawIssues = 0
+  $langRank = @{}; $li = 0; foreach ($l in $cfg.languages) { $langRank[[string]$l] = $li; $li++ }
+  foreach ($lang in $cfg.languages) {
+    $labels = if (@($cfg.priorityLanguages) -contains $lang) { @($cfg.searchLabels) } else { @($cfg.searchLabels | Select-Object -First 2) }
+    foreach ($lbl in $labels) {
+      $sort = if ($lbl -eq 'bug') { 'sort:reactions-desc' } else { 'sort:interactions-desc' }
+      $s = "is:issue is:open no:assignee -linked:pr archived:false language:$lang label:`"$lbl`" comments:<=$($cfg.maxIssueComments) created:$iFrom..$iTo $sort"
+      $cur = $null
+      for ($pg = 0; $pg -lt [int]$cfg.searchPages; $pg++) {
+        [IO.File]::WriteAllText($gqFile, (@{ query = $gq; variables = @{ q = $s; c = $cur } } | ConvertTo-Json -Depth 5 -Compress), $utf8)
+        $j = Invoke-GhJson api graphql --input $gqFile; $searchCalls++
+        if (-not $j) { Start-Sleep 5; break }
+        foreach ($n in @($j.data.search.nodes)) {
+          $rp = $n.repository; if (-not $n -or -not $rp) { continue }
+          $rawIssues++
+          if ($rp.stargazerCount -lt [int]$cfg.minStars -or $rp.isFork -or $rp.isArchived -or -not $rp.licenseInfo -or [int]$rp.diskUsage -gt [int]$cfg.maxRepoSizeKb) { continue }
+          if ([datetime]$rp.createdAt -gt [datetime]$createdBefore -or [datetime]$rp.pushedAt -lt [datetime]$since) { continue }
+          $rn = $rp.nameWithOwner
+          if (-not $repoPool.ContainsKey($rn)) {
+            $repoPool[$rn] = [pscustomobject]@{ fullName = $rn; stargazersCount = $rp.stargazerCount; license = [pscustomobject]@{ key = $rp.licenseInfo.key }
+              defaultBranch = $rp.defaultBranchRef.name; language = [string]$rp.primaryLanguage.name; size = $rp.diskUsage }
+            $globalIssues[$rn] = @()
+          }
+          if (@($globalIssues[$rn] | Where-Object { $_.number -eq $n.number }).Count -eq 0) {
+            $globalIssues[$rn] += [pscustomobject]@{ number = $n.number; title = $n.title; url = $n.url; createdAt = $n.createdAt; body = $n.body
+              comments = @($n.comments.nodes); labels = @($n.labels.nodes); assignees = $(if ([int]$n.assignees.totalCount -gt 0) { @('assigned') } else { @() }) }
+          }
+        }
+        if (-not $j.data.search.pageInfo.hasNextPage) { break }
+        $cur = $j.data.search.pageInfo.endCursor; Start-Sleep -Milliseconds 700
+      }
+    }
+  }
+  Write-Log "Global issue search: $searchCalls queries, $rawIssues issues, $($repoPool.Count) repos pass stars/size/licence/activity."
+  # 1b) fallback: the old repo-first search, only if the global search came back thin
+  if ($repoPool.Count -lt [int]$cfg.minGlobalRepos) {
+    foreach ($lang in $cfg.languages) {
+      foreach ($flag in '--good-first-issues', '--help-wanted-issues') {
+        $res = Invoke-GhJson search repos --language $lang --stars ">=$($cfg.minStars)" $flag '>=2' --archived=false --updated ">=$since" --created "<=$createdBefore" `
+          --sort updated --limit 100 --json 'fullName,stargazersCount,license,isFork,defaultBranch,language,size'
+        foreach ($r in @($res)) { if ($r -and -not $r.isFork -and $r.license -and [int]$r.size -le [int]$cfg.maxRepoSizeKb -and -not $repoPool.ContainsKey($r.fullName)) { $repoPool[$r.fullName] = $r } }
+      }
+    }
+    Write-Log "Repo-first fallback search: $($repoPool.Count) repos in pool."
+  }
+  $openRepos = @($openPrs | ForEach-Object { $_.repo })
+  # global-search repos first (preferred languages first, random within a language), then fallback repos
+  $repoList = @($repoPool.Keys | Where-Object { $state.blockedRepos -notcontains $_ -and $openRepos -notcontains $_ } |
+      Sort-Object @{ Expression = { if ($globalIssues.ContainsKey($_)) { 0 } else { 1 } } }, @{ Expression = { $l = ([string]$repoPool[$_].language).ToLower().Replace('c#', 'csharp'); if ($langRank.ContainsKey($l)) { $langRank[$l] } else { 99 } } }, @{ Expression = { Get-Random } })
+  Write-Log "Repo pool: $($repoPool.Count) repos ($($globalIssues.Count) with search-matched issues), $($repoList.Count) eligible."
+
+  $aiTerm = '(?i)(\bAI\b|\bLLMs?\b|chatgpt|copilot|claude|generative|language model|machine[- ]generated|AI[- ](generated|assisted|tools?))'
+  $banTerm = '(?i)(not (be )?accept|prohibit|\bban(ned)?\b|forbid|not allowed|not permitted|do not (submit|use|open|send)|don''t (submit|use|open|send)|will be (closed|rejected)|must not|\breject|disallow|refrain)'
+  $repoInfo = @{}; $why = @{}; $pre = @(); $checked = 0
+  function Add-Why($k) { if ($why.ContainsKey($k)) { $why[$k]++ } else { $why[$k] = 1 } }
+  $minCreated = $now.AddDays(-[int]$cfg.maxIssueAgeDays); $maxCreated = $now.AddDays(-[int]$cfg.minIssueAgeDays)
+
+  # policy results (CONTRIBUTING / AI policy) are cached per repo for repoCacheHours: saves ~4 min per run
+  $cacheFile = Join-Path $Bot 'repo-cache.json'; $cache = @{}
+  if (Test-Path $cacheFile) { try { (Get-Content $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cache[$_.Name] = $_.Value } } catch {} }
+  $cacheCut = (Get-Date).AddHours(-[int]$cfg.repoCacheHours); $fetched = 0
+  foreach ($r in $repoList) {
+    if ($fetched -ge 60 -or $checked -ge 300 -or $pre.Count -ge [int]$cfg.candidatesToTriage) { break }
+    $checked++
+    $ce = $cache[$r]
+    $ttlCut = if ($ce -and -not $ce.ok) { (Get-Date).AddHours(-[int]$cfg.repoRejectCacheHours) } else { $cacheCut }   # rejections are kept longer
+    if ($ce -and [datetime]::Parse([string]$ce.at) -gt $ttlCut -and [string]$ce.why -ne 'no CONTRIBUTING' -and ((-not $ce.ok) -or $ce.PSObject.Properties.Name -contains 'needsAssign')) {
+      if (-not $ce.ok) { Add-Why ([string]$ce.why); continue }
+      $snips = @($ce.snips); $issueFirst = [bool]$ce.issueFirst; $noTypo = [bool]$ce.noTypo; $needsAssign = [bool]$ce.needsAssign
+    } else {
+      $fetched++
+      # 2) contribution policy: CONTRIBUTING optional (README is checked instead); any AI-restricting language excludes the repo
+      $cp = Invoke-GhJson api "repos/$r/community/profile"
+      $texts = @()
+      if ($cp -and $cp.files.contributing) {
+        $t = Invoke-Gh api $cp.files.contributing.url -H 'Accept: application/vnd.github.raw'
+        if ($t) { $texts += $t }
+      } else { Add-Why 'no CONTRIBUTING (allowed)' }
+      foreach ($pth in 'AI_POLICY.md', '.github/AI_POLICY.md', 'AI.md', 'docs/AI_POLICY.md', 'AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md', 'CODE_OF_CONDUCT.md', 'README.md', '.github/PULL_REQUEST_TEMPLATE.md') {
+        $t = Invoke-Gh api "repos/$r/contents/$pth" -H 'Accept: application/vnd.github.raw'
+        if ($t) { $texts += $t }
+      }
+      $snips = @(); $banned = $false
+      foreach ($line in (($texts -join "`n") -split "`n")) {
+        if ($line -match $aiTerm) { $snips += $line.Trim(); if ($line -match $banTerm) { $banned = $true } }
+      }
+      if ($banned) { Add-Why 'AI restricted'; Write-Log "Skip $r : contribution docs restrict AI."; $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $false; why = 'AI restricted' }; continue }
+      $issueFirst = ($texts -join "`n") -match '(?i)((open|create|file|raise) an issue (first|before)|discuss\w*.{0,60}before (opening|submitting|sending|making) (a |any )?(pull request|PR)|(pull requests?|PRs?) (without|must (have|reference|link)|need|require\w*).{0,40}issue)'
+      # repos that say they don't want typo-only / cosmetic PRs are excluded from typo mode
+      $noTypo = ($texts -join "`n") -match '(?i)((typo|spelling|cosmetic|whitespace)[^.\n]{0,80}(not (be )?accept|will be closed|discourag|do not|don''t|avoid|reject)|(do not|don''t|please don''t|avoid)[^.\n]{0,40}(typo|spelling|cosmetic))'
+      # repos that want contributors assigned before a PR: no drive-by PRs of any kind
+      $needsAssign = ($texts -join "`n") -match '(?i)(assigned (to you )?before (you )?(start|open|submit|work)|wait (to be|until you are|until) assigned|must be assigned|only (work on|submit|open).{0,30}assigned|ask (a maintainer )?to be assigned)'
+      if ($needsAssign) { $issueFirst = $true }
+      $snips = @($snips | Select-Object -First 8)
+      $m0 = $repoPool[$r]
+      $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $true; snips = $snips; issueFirst = [bool]$issueFirst; noTypo = [bool]$noTypo; needsAssign = [bool]$needsAssign
+        stars = $m0.stargazersCount; license = $m0.license.key; defaultBranch = $m0.defaultBranch; language = [string]$m0.language }
+    }
+    $m = $repoPool[$r]
+    $repoInfo[$r] = [pscustomobject]@{ stars = $m.stargazersCount; license = $m.license.key; defaultBranch = $m.defaultBranch; language = [string]$m.language; aiPolicySnippets = $snips; issueFirst = [bool]$issueFirst; noTypo = [bool]$noTypo }
+    if ($needsAssign) { Add-Why 'repo requires assignment'; continue }
+
+    # 3) unassigned, recent-enough, quiet issues: from the global search if we have them, else per-label listing
+    $found = 0
+    if ($globalIssues.ContainsKey($r)) { $issSets = @(, @($globalIssues[$r])) }
+    else { $issSets = @(foreach ($label in $cfg.issueLabels) { , @(Invoke-GhJson issue list -R $r --state open --label $label --limit 30 --json 'number,title,url,createdAt,comments,labels,body,assignees') }) }
+    foreach ($iss in $issSets) {
+      foreach ($i in @($iss)) {
+        if (-not $i -or @($i.assignees).Count -gt 0) { continue }
+        $key = "$r#$($i.number)"
+        $c = [datetime]::Parse($i.createdAt.ToString())
+        if (@($i.comments).Count -gt $cfg.maxIssueComments -or $c -lt $minCreated -or $c -gt $maxCreated) { continue }
+        if ($state.attemptedIssues -contains $key -or @($pre | Where-Object { $_.url -eq $i.url }).Count -gt 0) { continue }
+        if ($found -ge 3) { continue }
+        $claimRx = '(?i)(work(ing)? on (this|it)|take (this|it)( on| over)?|assign (this |it )?(to )?me|can i (take|pick|work)|i''d like to (work|take|try|contribute)|i will (work|take|pick)|i''ll (work|take|pick|submit|open)|picking (this|it) up|i am interested in (working|taking)|let me (work|take))'
+        $claimRx2 = '(?i)(i (can|could|would|will|''ll|am happy to|''d be happy to) (open|submit|send|make|create|raise) (a |the )?(pr|pull request|fix)|happy to (open|submit|send|make) (a |the )?(pr|pull request)|(opened|submitted|created) (a |the )?(pr|pull request))'
+        if (@($i.comments | Where-Object { $_.body -match $claimRx -or $_.body -match $claimRx2 }).Count -gt 0) { Add-Why 'issue claimed in comments'; continue }
+        $ilbl = (@($i.labels | ForEach-Object { $_.name }) -join ' | ')
+        if ($ilbl -match '(?i)feedback|needs[- ]?(design|discussion|decision|info|triage|repro|confirmation)|question|blocked|wontfix|won''t fix|on[- ]hold|waiting|duplicate|invalid|stale|in progress|claimed|assigned') { Add-Why 'issue label needs decision'; continue }
+        if (Test-LinkedPr $r $i.number) { Add-Why 'issue has linked PR'; continue }
+        $pre += [pscustomobject]@{ repository = [pscustomobject]@{ nameWithOwner = $r }; number = $i.number; title = $i.title; url = $i.url
+          createdAt = $i.createdAt; commentsCount = @($i.comments).Count; labels = $i.labels; body = $i.body }
+        $found++
+      }
+    }
+    if ($found -eq 0) { Add-Why 'no suitable issues' }
+  }
+  [IO.File]::WriteAllText($cacheFile, ($cache | ConvertTo-Json -Depth 6), $utf8)
+  # widen the proactive/typo pool with repos vetted OK in earlier runs (policy cached, metadata stored)
+  $poolCut = (Get-Date).AddHours(-[int]$cfg.repoRejectCacheHours)
+  foreach ($k in @($cache.Keys)) {
+    $ce = $cache[$k]
+    if ($repoInfo.ContainsKey($k) -or -not $ce.ok -or -not $ce.defaultBranch -or $state.blockedRepos -contains $k -or $openRepos -contains $k) { continue }
+    if ([datetime]::Parse([string]$ce.at) -lt $poolCut) { continue }
+    $repoInfo[$k] = [pscustomobject]@{ stars = $ce.stars; license = $ce.license; defaultBranch = $ce.defaultBranch; language = [string]$ce.language; aiPolicySnippets = @($ce.snips); issueFirst = [bool]$ce.issueFirst; noTypo = [bool]$ce.noTypo }
+  }
+  Write-Log "Vetted $checked repos ($fetched fetched, $($checked - $fetched) from cache); $($pre.Count) candidate issues. Rejected: $(($why.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')"
+
+  $cands = @($pre | Select-Object -First ([int]$cfg.candidatesToTriage))
+
+  if ($cands.Count -eq 0 -and -not $cfg.proactive) {
+    Write-Log 'No candidates this window.'
+    if (-not $DryRun) { Set-WindowOutcome $state $win 'none' 'no candidates after vetting' }
+    exit 0
+  }
+
+  # ---------- local triage with Ollama (no Anthropic tokens) ----------
+  $ollamaUp = $false
+  try { Invoke-RestMethod "$($cfg.ollamaUrl)/api/tags" -TimeoutSec 5 | Out-Null; $ollamaUp = $true } catch {
+    try { Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden; Start-Sleep 8; Invoke-RestMethod "$($cfg.ollamaUrl)/api/tags" -TimeoutSec 5 | Out-Null; $ollamaUp = $true } catch {}
+  }
+  $scored = @()
+  foreach ($c in $cands) {
+    # heuristic baseline (used alone if Ollama is down): favour bugs/docs, short focused issues; avoid features
+    $lbl = (@($c.labels | ForEach-Object { $_.name }) -join ' ').ToLower()
+    # rank by EASINESS (what a small model can finish and verify), not by how interesting the bug is
+    $score = 5 - [int]$c.commentsCount * 0.5; $tri = $null
+    # "good first issue" is often reserved for human newcomers (and is claimed fast): small boost only
+    if ($lbl -match 'easy|trivial|low[- ]hanging|starter') { $score += 3 } elseif ($lbl -match 'good first|beginner') { $score += 1 }
+    if ($lbl -match 'doc|typo|test|lint|chore') { $score += 3 } elseif ($lbl -match 'bug') { $score += 2 }
+    # a concrete error trace/repro makes a bug locatable and verifiable
+    if ([string]$c.body -match '(?i)Traceback \(most recent call last\)|\b\w+(Error|Exception): |panic: |stack trace|at [\w.$<>]+\([\w.]+:\d+\)|steps to reproduce|minimal (repro|example)') { $score += 3 }
+    if ($lbl -match 'enhancement|feature|proposal|design|discussion|rfc|refactor|performance|epic|breaking') { $score -= 3 }
+    if ($c.title -match '(?i)refactor|redesign|architecture|migrat|rewrite|support for|integrat|overhaul|performance|memory leak|race|deadlock|flaky') { $score -= 3 }
+    $bl = ([string]$c.body).Length
+    if ($bl -gt 4000) { $score -= 3 } elseif ($bl -gt 2000) { $score -= 1 } elseif ($bl -gt 0 -and $bl -lt 800) { $score += 1 }
+    if ($ollamaUp) {
+      $bodyText = [string]$c.body; if ($bodyText.Length -gt 3000) { $bodyText = $bodyText.Substring(0, 3000) }
+      $q = @{
+        model = $cfg.ollamaModel; stream = $false; think = $false; format = 'json'
+        options = @{ num_ctx = 8192; temperature = 0 }
+        messages = @(@{ role = 'user'; content = "Rate this GitHub issue for a newcomer making a small pull request. size: small = one file and under ~30 changed lines, medium = 2-3 files, large = anything bigger or needing design. Reply as JSON: {`"clarity`":1-5,`"size`":`"small|medium|large`",`"filesTouched`":number,`"needsMaintainerDecision`":true|false,`"summary`":`"one sentence`"}`n`nRepository: $($c.repository.nameWithOwner)`nTitle: $($c.title)`n`n$bodyText" })
+      } | ConvertTo-Json -Depth 5
+      try {
+        $script:curRepo = $c.repository.nameWithOwner
+        $gt = Invoke-Gemini (($q | ConvertFrom-Json).messages[0].content) -Json
+        if ($gt) { $tri = $gt | ConvertFrom-Json } else {
+          $tg = Get-Date
+          $r = Invoke-RestMethod "$($cfg.ollamaUrl)/api/chat" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($q)) -ContentType 'application/json' -TimeoutSec 300
+          Add-ModelLog $cfg.ollamaModel 'triage' (($q | ConvertFrom-Json).messages[0].content) $r.message.content ((Get-Date) - $tg).TotalSeconds
+          $tri = $r.message.content | ConvertFrom-Json }
+        $score += [int]$tri.clarity * 2 + $(switch ($tri.size) { 'small' { 6 } 'medium' { 0 } default { -8 } }) - $(if ($tri.needsMaintainerDecision) { 6 } else { 0 })
+      } catch { }
+    }
+    $rn = $c.repository.nameWithOwner
+    $scored += [pscustomobject]@{
+      repo = $rn; issue = $c.number; title = $c.title; url = $c.url; comments = $c.commentsCount
+      labels = @($c.labels | ForEach-Object { $_.name }); score = $score; localTriage = $tri
+      stars = $repoInfo[$rn].stars; license = $repoInfo[$rn].license; defaultBranch = $repoInfo[$rn].defaultBranch; language = $repoInfo[$rn].language
+      aiPolicySnippets = $repoInfo[$rn].aiPolicySnippets
+    }
+  }
+  $perRepo = @{}; $top = @()
+  foreach ($s in ($scored | Sort-Object score -Descending)) {
+    if ($perRepo[$s.repo] -ge 2) { continue }
+    $perRepo[$s.repo] = 1 + [int]$perRepo[$s.repo]; $top += $s
+    if ($top.Count -ge [int]$cfg.candidatesForClaude) { break }
+  }
+  $candFile = Join-Path $RunDir 'candidates.json'
+  [IO.File]::WriteAllText($candFile, (ConvertTo-Json @($top) -Depth 6), $utf8)
+  Write-Log "Local triage: $(if($ollamaUp){'Ollama ' + $cfg.ollamaModel}else{'Ollama unavailable, heuristic'}). Top: $(($top | ForEach-Object { "$($_.repo)#$($_.issue)[$($_.score)]" }) -join ', ')"
+
+  }   # end of fresh discovery
+
+  if ($Prefetch) {
+    $qobj = [pscustomobject]@{ at = (Get-Date).ToString('o'); cands = @($cands); top = @($top); repoInfo = $repoInfo }
+    [IO.File]::WriteAllText($queueFile, ($qobj | ConvertTo-Json -Depth 10), $utf8)
+    Write-Log "Prefetch saved: $($top.Count) ranked candidates, $($repoInfo.Count) vetted repos."
+    exit 0
+  }
+  if ($DryRun) { Write-Log "Dry run finished. Candidates: $candFile"; exit 0 }
+
+  $resultFile = Join-Path $RunDir 'result.json'
+
+  # ---------- Stage 1: local model codes the fix (free); Claude only reviews ----------
+  $localOk = $null; $tried = 0
+  foreach ($cand in $top) {
+    if ($tried -ge [int]$cfg.localCoderMaxCandidates) { break }
+    if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { Write-Log 'Local coding time budget used up.'; break }
+    $tried++
+    $src = @($cands | Where-Object { $_.repository.nameWithOwner -eq $cand.repo -and $_.number -eq $cand.issue })[0]
+    $repoName = $cand.repo.Split('/')[1]
+    $path = Join-Path $WorkDir "$repoName-$($cand.issue)"
+    $branch = "$($cfg.branchPrefix)issue-$($cand.issue)"
+    Write-Log "Local coder: preparing $($cand.repo)#$($cand.issue) ($($cand.title))"
+    # deterministic prep: fork, clone upstream, add fork remote, branch
+    $ErrorActionPreference = 'Continue'
+    & git clone --quiet --depth 20 --single-branch --no-tags "https://github.com/$($cand.repo).git" $path 2>$null
+    if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = 'Stop'; Write-Log 'Clone failed; next candidate.'; continue }
+    & git -C $path remote add fork "https://github.com/$ghUser/$repoName.git" 2>$null
+    & git -C $path checkout --quiet -b $branch 2>$null
+    Set-GitIdentity $path
+    $ErrorActionPreference = 'Stop'
+    $body = [string]$src.body; if ($body.Length -gt 6000) { $body = $body.Substring(0, 6000) + "`n[...truncated]" }
+    $script:curRepo = $cand.repo; $script:curLang = $cand.language; $script:curSource = 'issue'
+    # free planning pass: where to change what; also a cheap feasibility gate before spending coder time
+    $plan = Get-FixPlan $cand $body $path
+    $planText = ''
+    if ($plan) {
+      Add-Ledger @{ ev = 'plan'; run = $runId; repo = $cand.repo; issue = $cand.issue; lang = $cand.language; feasible = [bool]$plan.feasible; est = $plan.estChangedLines }
+      if ($plan.feasible -eq $false) {
+        Write-Log "Planner: not feasible for a small PR ($($plan.reason)); next candidate."
+        $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
+        $tried--; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue
+      }
+      $planText = "PLANNER NOTES (an automated first look; verify against the code, it can be wrong):`n- Likely files: $((@($plan.targetFiles) | Select-Object -First 6) -join ', ')`n- Root cause: $($plan.rootCause)`n- Plan: $($plan.editPlan)`n- Suggested test command: $($plan.testCmd)"
+      Write-Log "Planner: $((@($plan.targetFiles) | Select-Object -First 3) -join ', ') (~$($plan.estChangedLines) lines)."
+    }
+    $setupNote = Invoke-ProjectSetup $cand.language $path (Join-Path $RunDir "setup-$($cand.issue).log")
+    $lr = Join-Path $RunDir "local-result-$($cand.issue).json"
+    $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; PLAN = $planText; PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
+    $lpf = Join-Path $RunDir "local-prompt-$($cand.issue).md"; [IO.File]::WriteAllText($lpf, $lp, $utf8)
+    $ok = $false; $usedModel = $null
+    # small one-file fixes: local model first (free, fast); anything bigger: Gemini (agy) first, the 9B model rarely finishes those
+    $coderOrder = @($cfg.coders | Where-Object { $_ })
+    $sz = if ($cand.localTriage) { [string]$cand.localTriage.size } else { '' }
+    if ($sz -ne 'small') { $coderOrder = @($coderOrder | Where-Object { $_ -like 'agy:*' }) + @($coderOrder | Where-Object { $_ -notlike 'agy:*' }) }
+    Write-Log "Coder order (size=$(if($sz){$sz}else{'?'})): $($coderOrder -join ' -> ')"
+    foreach ($m in $coderOrder) {
+      if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { break }
+      Write-Log "Local coder: $m working on $($cand.repo)#$($cand.issue)..."
+      $o = Invoke-CoderAttempt $m $lpf $path $lr $cand.defaultBranch "$($cand.issue)" $true
+      $ok = $o.ok; $rep = $o.rep
+      if ($ok) { $usedModel = $m; break }
+      & git -C $path reset --quiet --hard "origin/$($cand.defaultBranch)" 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
+    }
+    if ($ok) { $localOk = [pscustomobject]@{ cand = $cand; path = $path; branch = $branch; repoName = $repoName; report = $rep; model = $usedModel }; break }
+    $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
+  }
+
+  # ---------- Stage 1b: proactive mode - provable defects found by a linter, no issue needed ----------
+  if (-not $localOk -and $cfg.proactive) {
+    $pLangs = @($cfg.proactiveLanguages)
+    $pool = @($repoInfo.Keys | Where-Object { $pLangs -contains $repoInfo[$_].language -and -not $repoInfo[$_].issueFirst -and $state.attemptedIssues -notcontains "$_#proactive" } | Get-Random -Count 1000 | Select-Object -First ([int]$cfg.proactiveRepos))
+    Write-Log "Proactive: scanning $($pool.Count) vetted repos ($($pLangs -join '/'); error-class checks only)."
+    foreach ($r in $pool) {
+      if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { Write-Log 'Local coding time budget used up.'; break }
+      $repoName = $r.Split('/')[1]; $path = Join-Path $WorkDir "$repoName-proactive"; $plang = [string]$repoInfo[$r].language
+      $ErrorActionPreference = 'Continue'
+      & git clone --quiet --depth 1 "https://github.com/$r.git" $path 2>$null
+      if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = 'Stop'; continue }
+      $ErrorActionPreference = 'Stop'
+      $state.attemptedIssues = @($state.attemptedIssues) + "$r#proactive"; Save-State $state
+      $lint = Get-LintFindings $plang $path (Join-Path $RunDir "lint-$repoName")
+      $finds = if ($lint) { @($lint.finds) } else { @() }
+      $tool = if ($lint) { $lint.tool } else { 'n/a' }
+      if ($finds.Count -lt 1 -or $finds.Count -gt [int]$cfg.proactiveMaxFindings) {
+        Write-Log "Proactive: $r ($tool) -> $($finds.Count) findings (want 1-$($cfg.proactiveMaxFindings)); skip."
+        Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue
+      }
+      $list = ($finds | ForEach-Object { "- $($_.file):$($_.line) [$($_.code)] $($_.msg)" }) -join "`n"
+      Write-Log "Proactive: $r ($tool) -> $($finds.Count) findings: $((($finds | ForEach-Object { $_.code }) | Sort-Object -Unique) -join ', ')"
+      $script:curRepo = $r; $script:curLang = $plang; $script:curSource = "lint:$tool"
+      $ErrorActionPreference = 'Continue'
+      & git -C $path fetch --quiet --depth 200 origin 2>$null
+      $branch = "$($cfg.branchPrefix)fix-$((($finds | ForEach-Object { $_.code }) | Sort-Object -Unique | Select-Object -First 2) -join '-')".ToLower()
+      & git -C $path remote add fork "https://github.com/$ghUser/$repoName.git" 2>$null
+      & git -C $path checkout --quiet -b $branch 2>$null
+      Set-GitIdentity $path
+      $ErrorActionPreference = 'Stop'
+      $lr = Join-Path $RunDir 'local-result-proactive.json'
+      $body = "A static analyser ($tool) reported these possible defects on the default branch. For each one, decide whether it is a REAL bug (it would fail or misbehave at runtime). Fix only the real ones, minimally; leave false positives (e.g. names defined dynamically, intentional patterns, environment/config problems) untouched and mention them in your summary. If none are real, set ok=false.`n`n$list"
+      $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); PLAN = ''; PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
+      $lp = $lp.Replace('ISSUE #0 in', 'TASK in').Replace(' (#0)', '')
+      $lpf = Join-Path $RunDir 'local-prompt-proactive.md'; [IO.File]::WriteAllText($lpf, $lp, $utf8)
+      $defBranch = $repoInfo[$r].defaultBranch
+      foreach ($m in @($cfg.coders) | Where-Object { $_ }) {
+        if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { break }
+        Write-Log "Proactive: $m fixing $r..."
+        $o = Invoke-CoderAttempt $m $lpf $path $lr $defBranch 'proactive' $false
+        $ok = $o.ok; $rep = $o.rep
+        if ($ok) {
+          $localOk = [pscustomobject]@{ mode = 'proactive'; tool = $tool; findings = $list; path = $path; branch = $branch; repoName = $repoName; report = $rep; model = $m
+            cand = [pscustomobject]@{ repo = $r; issue = 0; defaultBranch = $defBranch } }
+          break
+        }
+        & git -C $path reset --quiet --hard "origin/$defBranch" 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
+      }
+      if ($localOk) { break }
+    }
+  }
+
+  # ---------- Stage 1c: typo fixes in docs (codespell finds them, Gemini/Ollama vets each one; no coder, no Claude) ----------
+  if (-not $localOk -and $cfg.typoMode) {
+    if (-not ($state.PSObject.Properties.Name -contains 'typoRepos')) { $state | Add-Member typoRepos @() }
+    $cut = (Get-Date).AddDays(-[int]$cfg.typoRepoCooldownDays)
+    $recent = @($state.typoRepos | Where-Object { $_ -and [datetime]::Parse([string]$_.at) -gt $cut } | ForEach-Object { $_.repo })
+    $todayIst = (Get-Ist).ToString('yyyy-MM-dd')
+    $typoToday = @($state.prs | Where-Object { $_.kind -eq 'typo' -and ([string]$_.at).StartsWith($todayIst) }).Count
+    if ($typoToday -ge [int]$cfg.maxTypoPrsPerDay) { Write-Log "Typo mode: daily cap reached ($typoToday/$($cfg.maxTypoPrsPerDay)); skipped." }
+    $pool = if ($typoToday -ge [int]$cfg.maxTypoPrsPerDay) { @() } else { @($repoInfo.Keys | Where-Object { -not $repoInfo[$_].issueFirst -and -not $repoInfo[$_].noTypo -and $recent -notcontains $_ } | Get-Random -Count 1000 | Select-Object -First ([int]$cfg.typoRepos)) }
+    if ($pool.Count) { Write-Log "Typo scan: $($pool.Count) vetted repos with codespell." }
+    # English prose docs only: no changelogs, licences, translations, vendored or test fixtures
+    $typoSkip = '(?i)((^|/)(changelog|changes|history|news|release[-_ ]?notes|authors|contributors|license|copying|notice|third[-_ ]?party|vendor|node_modules|locales?|i18n|l10n|translations?|tests?|fixtures|testdata)([./_-]|$)|[._-](zh|cn|tw|ja|jp|ko|kr|ru|es|fr|de|pt|br|it|tr|vi|fa|ar|he|pl|uk|id|th|hi)([-_.][a-z]+)?\.(md|rst)$)'
+    $ignore = 'nd,te,ue,ot,fo,ba,ser,som,ans,ist,ro,iff,crate,mis,afile,hist,datas,ure,thru,master,files,ser,wit,aas,ned,inout,fpr,pres'
+    foreach ($r in $pool) {
+      $state.typoRepos = @($state.typoRepos) + [pscustomobject]@{ repo = $r; at = (Get-Date).ToString('o') }; Save-State $state
+      $repoName = $r.Split('/')[1]; $path = Join-Path $WorkDir "$repoName-typo"
+      Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue
+      $ErrorActionPreference = 'Continue'
+      & git clone --quiet --depth 1 "https://github.com/$r.git" $path 2>$null
+      if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = 'Stop'; continue }
+      $docs = @(& git -C $path ls-files -- '*.md' '*.rst' 2>$null | Where-Object { $_ -and $_ -notmatch $typoSkip } | Select-Object -First 400)
+      $hits = @()
+      Push-Location $path
+      for ($i = 0; $i -lt $docs.Count; $i += 80) {
+        $chunk = $docs[$i..([Math]::Min($i + 79, $docs.Count - 1))]
+        $hits += @(& python -m codespell_lib --builtin clear --quiet-level 3 --ignore-words-list $ignore @chunk 2>$null | Where-Object { $_ -match ' ==> ' -and $_ -notmatch '==> .*,' })
+      }
+      Pop-Location
+      $ErrorActionPreference = 'Stop'
+      # drop hits inside code: fenced/indented blocks, inline `code`, URLs, link targets, HTML tags
+      $maskRx = '(`[^`]*`|https?://\S+|\]\([^)]*\)|<[^>]+>|\{\{[^}]*\}\})'
+      $byFile = @{}; $hits2 = @()
+      foreach ($h in $hits) {
+        if ($h -notmatch '^(?<f>.+?):(?<n>\d+): (?<w>.+?) ==> (?<r>.+)$') { continue }
+        $f = $Matches.f; $n = [int]$Matches.n; $w = $Matches.w.Trim(); $rt = $Matches.r.Trim()
+        if (-not $byFile.ContainsKey($f)) {
+          $lines = @([IO.File]::ReadAllText((Join-Path $path $f)) -split "`n"); $code = New-Object bool[] ($lines.Count + 1); $inF = $false; $isRst = $f -like '*.rst'
+          for ($k = 0; $k -lt $lines.Count; $k++) {
+            $ln = $lines[$k].TrimEnd("`r")
+            if ($ln -match '^\s*(```|~~~)') { $inF = -not $inF; $code[$k + 1] = $true; continue }
+            $code[$k + 1] = $inF -or ($ln -match '^(\t| {4,})(?![-*+] |\d+\. )') -or ($isRst -and $ln -match '^\s{3,}\S')
+          }
+          $byFile[$f] = [pscustomobject]@{ lines = $lines; code = $code }
+        }
+        $fi = $byFile[$f]; if ($n -lt 1 -or $n -gt $fi.lines.Count -or $fi.code[$n]) { continue }
+        $masked = [regex]::Replace($fi.lines[$n - 1], $maskRx, ' ')
+        if ($masked -notmatch ('(?<![\w-])' + [regex]::Escape($w) + '(?![\w-])')) { continue }
+        if (@($hits2 | Where-Object { $_.f -eq $f -and $_.n -eq $n -and $_.w -eq $w }).Count) { continue }
+        $hits2 += [pscustomobject]@{ f = $f; n = $n; w = $w; r = $rt; text = "${f}:${n}: $w ==> $rt" }
+      }
+      $hits = @($hits2 | ForEach-Object { $_.text })
+      if ($hits.Count -lt [int]$cfg.typoMinFixes -or $hits.Count -gt [int]$cfg.typoMaxFixes) {
+        Write-Log "Typo: $r -> $($hits.Count) prose typos (want $($cfg.typoMinFixes)-$($cfg.typoMaxFixes)); skip."
+        Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue
+      }
+      # second opinion: a model rejects identifiers, names, URLs, foreign/intentional words
+      $judge = "A spell checker proposes these fixes in the English documentation of the GitHub project $r (format file:line: wrong ==> right).`nFor each, decide if it is a genuine misspelling in prose. Reject any that would change a code identifier, API/function/variable name, CLI flag, file name, URL, proper noun, product name, quoted program output, non-English text, or an intentional spelling.`nReply as JSON: {`"reject`":[`"wrong word`", ...]} (empty list if all are genuine).`n`n" + ($hits -join "`n")
+      $verdict = Invoke-SmallLlm $judge 8192
+      if (-not $verdict) { Write-Log "Typo: $r -> no model available to vet the fixes; skip."; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue }
+      $rej = @(); try { $rej = @(($verdict | ConvertFrom-Json).reject | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().ToLower() }) } catch { Write-Log "Typo: $r -> unreadable verdict; skip."; continue }
+      $keepObj = @($hits2 | Where-Object { $rej -notcontains $_.w.ToLower() })
+      $keep = @($keepObj | ForEach-Object { $_.text })
+      if ($keep.Count -lt [int]$cfg.typoMinFixes) { Write-Log "Typo: $r -> only $($keep.Count) left after the reviewer model rejected $($rej.Count); skip."; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue }
+      # apply exactly the vetted fixes ourselves, on their lines only and outside code spans (no blanket codespell -w)
+      $files = @($keepObj | ForEach-Object { $_.f } | Sort-Object -Unique)
+      foreach ($f in $files) {
+        $full = Join-Path $path $f; $bytes = [IO.File]::ReadAllBytes($full)
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        $lines = @([IO.File]::ReadAllText($full) -split "`n")
+        foreach ($h in @($keepObj | Where-Object { $_.f -eq $f })) {
+          $parts = [regex]::Split($lines[$h.n - 1], $maskRx)
+          for ($k = 0; $k -lt $parts.Count; $k += 2) { $parts[$k] = [regex]::Replace($parts[$k], '(?<![\w-])' + [regex]::Escape($h.w) + '(?![\w-])', $h.r.Replace('$', '$$')) }
+          $lines[$h.n - 1] = -join $parts
+        }
+        [IO.File]::WriteAllText($full, ($lines -join "`n"), (New-Object System.Text.UTF8Encoding $bom))
+      }
+      $ErrorActionPreference = 'Continue'
+      $branch = "$($cfg.branchPrefix)fix-typos"
+      & git -C $path checkout --quiet -b $branch 2>$null
+      Set-GitIdentity $path
+      & git -C $path remote add fork "https://github.com/$ghUser/$repoName.git" 2>$null
+      & git -C $path add -A -- $files 2>$null
+      & git -C $path commit --quiet -m 'docs: fix typos' -m 'Spelling mistakes found with codespell; each change was checked before committing.' 2>$null
+      $ErrorActionPreference = 'Stop'
+      $changed = @(& git -C $path diff --name-only HEAD~1 HEAD 2>$null | Where-Object { $_ })
+      if ($LASTEXITCODE -ne 0 -or $changed.Count -eq 0) { Write-Log "Typo: $r -> nothing committed; skip."; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue }
+      $table = ($keep | ForEach-Object { $f, $rest = $_ -split ':', 3; $pair = ($_ -split ': ', 2)[1]; "| ``$f`` | $($pair.Replace(' ==> ', ' → ')) |" }) -join "`n"
+      Write-Log "Typo: $r -> $($keep.Count) fixes in $($changed.Count) file(s) (rejected $($rej.Count))."
+      $localOk = [pscustomobject]@{ mode = 'typo'; path = $path; branch = $branch; repoName = $repoName; table = $table; count = $keep.Count; model = 'codespell'
+        cand = [pscustomobject]@{ repo = $r; issue = 0; defaultBranch = $repoInfo[$r].defaultBranch } }
+      break
+    }
+  }
+
+  # fork only now that there is a tested fix: failed attempts no longer leave forks on the account
+  if ($localOk) { Invoke-Gh repo fork $localOk.cand.repo --clone=false | Out-Null; Start-Sleep 5 }
+
+  if ($localOk -and $localOk.mode -eq 'typo') {
+    # deterministic: push the commit to the fork and write the result ourselves (no Claude tokens)
+    $c = $localOk.cand; $pushed = $false
+    for ($k = 0; $k -lt 3 -and -not $pushed; $k++) {
+      $ErrorActionPreference = 'Continue'
+      & git -C $localOk.path push --quiet fork $localOk.branch 2>$null; $pushed = ($LASTEXITCODE -eq 0)
+      $ErrorActionPreference = 'Stop'
+      if (-not $pushed) { Start-Sleep 15 }
+    }
+    if (-not $pushed) { Write-Log "Typo: push to fork failed for $($c.repo)."; Set-WindowOutcome $state $win 'error' 'typo push failed'; exit 1 }
+    $tbody = "Fixes $($localOk.count) spelling mistake$(if($localOk.count -ne 1){'s'}) in the documentation. Documentation only; no code is changed.`n`n| File | Fix |`n|---|---|`n$($localOk.table)"
+    $resObj = [pscustomobject]@{ status = 'ready'; repo = $c.repo; issue = 0; branch = $localOk.branch; fork = "$ghUser/$($localOk.repoName)"; baseBranch = $c.defaultBranch
+      title = 'docs: fix typos'; body = $tbody; testsRun = 'codespell (documentation-only change)'; testsPassed = $true; localPath = $localOk.path
+      footer = "`n`n---`n<sub>Typos found with codespell and each one double-checked with AI assistance. Happy to adjust, or feel free to close if not wanted.</sub>" }
+    [IO.File]::WriteAllText($resultFile, ($resObj | ConvertTo-Json -Depth 4), $utf8)
+  } elseif ($localOk -and $localOk.mode -eq 'proactive') {
+    $c = $localOk.cand
+    $rp = Expand-Template 'REVIEW_PROACTIVE.md' @{ GH_USER = $ghUser; TOOL = $localOk.tool; REPO = $c.repo; REPO_NAME = $localOk.repoName; BRANCH = $localOk.branch; PATH = $localOk.path
+      BASE = $c.defaultBranch; RESULT = $resultFile; FINDINGS = $localOk.findings; LOCAL_SUMMARY = "($($localOk.model)) $($localOk.report.summary) Tests: $($localOk.report.testsRun)" }
+    $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
+    Write-Log "Reviewer: Claude reviewing proactive fix in $($c.repo)"
+    if (-not (Invoke-ClaudeSession $promptFile $RunDir)) { Set-WindowOutcome $state $win 'error' 'review timeout'; exit 1 }
+  } elseif ($localOk) {
+    # ---------- Stage 2: Claude reviews (and may lightly fix) the local diff ----------
+    $c = $localOk.cand
+    $rp = Expand-Template 'REVIEW.md' @{ GH_USER = $ghUser; ISSUE = $c.issue; REPO = $c.repo; REPO_NAME = $localOk.repoName; BRANCH = $localOk.branch
+      PATH = $localOk.path; BASE = $c.defaultBranch; RESULT = $resultFile; LOCAL_SUMMARY = "($($localOk.model)) $($localOk.report.summary) Tests: $($localOk.report.testsRun)" }
+    $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
+    Write-Log "Reviewer: Claude reviewing $($c.repo)#$($c.issue)"
+    if (-not (Invoke-ClaudeSession $promptFile $RunDir)) { Set-WindowOutcome $state $win 'error' 'review timeout'; exit 1 }
+  } elseif ($cfg.claudeFallback -and $top.Count -gt 0) {
+    Write-Log 'Local coder found no fix; Claude fallback enabled.'
+    $prompt = Expand-Template 'PROMPT.md' @{ GH_USER = $ghUser; GIT_MAIL = $gitMail; CANDIDATES = $candFile; WORK = $WorkDir; RESULT = $resultFile; BOT = $Bot
+      BRANCH_PREFIX = $cfg.branchPrefix; MAX_DIFF = $cfg.maxDiffLines; MAX_FILES = $cfg.maxChangedFiles }
+    $promptFile = Join-Path $RunDir 'prompt.md'; [IO.File]::WriteAllText($promptFile, $prompt, $utf8)
+    Write-Log "Claude fallback: model=$($cfg.claudeFallbackModel) cap=`$$($cfg.claudeFallbackBudgetUsd)"
+    if (-not (Invoke-ClaudeSession $promptFile $RunDir ([double]$cfg.claudeFallbackBudgetUsd) ([string]$cfg.claudeFallbackModel))) { Set-WindowOutcome $state $win 'error' 'timeout'; exit 1 }
+  } else {
+    Write-Log "No PR this window: no tested fix from the local coder ($tried issue candidate(s) + proactive scan) and no Claude fallback."
+    Set-WindowOutcome $state $win 'none' 'local coder found no tested fix'; exit 0
+  }
+
+  if (-not (Test-Path $resultFile)) { Write-Log 'ERROR: Claude wrote no result file.'; Set-WindowOutcome $state $win 'error' 'no result'; exit 1 }
+  $res = Get-Content $resultFile -Raw -Encoding UTF8 | ConvertFrom-Json
+  $prKind = if ($localOk) { if ($localOk.mode) { [string]$localOk.mode } else { 'issue' } } else { 'fallback' }
+  Add-Ledger @{ ev = 'review'; run = $runId; kind = $prKind; status = [string]$res.status; repo = [string]$res.repo; issue = $res.issue; reason = ([string]$res.reason).Substring(0, [Math]::Min(200, ([string]$res.reason).Length)) }
+
+  if ($res.status -ne 'ready') {
+    Write-Log "No PR this window: $($res.reason)"
+    foreach ($sk in @($res.skipped)) { if ($sk.repo) { $state.attemptedIssues = @($state.attemptedIssues) + "$($sk.repo)#$($sk.issue)" } }
+    Set-WindowOutcome $state $win 'none' ([string]$res.reason); exit 0
+  }
+
+  # ---------- deterministic validation before any outward action ----------
+  $key = "$($res.repo)#$($res.issue)"
+  $state.attemptedIssues = @($state.attemptedIssues) + $key; Save-State $state
+  $problems = @()
+  $proactive = [int]$res.issue -eq 0
+  if ($proactive) {
+    if (-not $repoInfo.ContainsKey([string]$res.repo) -or $repoInfo[[string]$res.repo].issueFirst) { $problems += 'repo not vetted for proactive PRs' }
+  } elseif (@($top | Where-Object { $_.repo -eq $res.repo -and $_.issue -eq [int]$res.issue }).Count -eq 0) { $problems += 'issue not in vetted candidate list' }
+  if (-not $res.testsPassed) { $problems += 'tests not passing' }
+  if (-not ([string]$res.branch).StartsWith($cfg.branchPrefix)) { $problems += 'bad branch name' }
+  if (-not ([string]$res.fork).StartsWith("$ghUser/")) { $problems += 'fork not owned by bot user' }
+  $base = [string]$res.baseBranch; if (-not $base -and $repoInfo.ContainsKey([string]$res.repo)) { $base = $repoInfo[[string]$res.repo].defaultBranch }
+  if ($res.localPath -and (Test-Path $res.localPath)) {
+    $numstat = & git -C $res.localPath diff --numstat "origin/$base...HEAD" 2>$null
+    $files = @($numstat | Where-Object { $_ }); $lines = 0
+    foreach ($l in $files) { $p = $l -split "`t"; if ($p[0] -ne '-') { $lines += [int]$p[0] + [int]$p[1] } }
+    if ($files.Count -eq 0) { $problems += 'empty diff' }
+    if ($files.Count -gt $cfg.maxChangedFiles) { $problems += "too many files ($($files.Count))" }
+    if ($lines -gt $cfg.maxDiffLines) { $problems += "diff too large ($lines lines)" }
+  } else { $problems += 'local clone missing' }
+  $br = Invoke-Gh api "repos/$($res.fork)/branches/$($res.branch)" --jq .name
+  if (-not $br) { $problems += 'branch not on fork' }
+  if (-not $proactive -and (Test-LinkedPr $res.repo ([int]$res.issue))) { $problems += 'a PR is already linked to this issue' }
+  $state = Read-State
+  if (@($state.windows | Where-Object { $_.id -eq $win.Id -and $_.outcome -eq 'pr' }).Count -gt 0) { $problems += 'PR already made this window' }
+
+  if ($problems.Count -gt 0) {
+    Write-Log "Validation failed, PR not opened: $($problems -join '; ')"
+    Set-WindowOutcome $state $win 'none' ("validation: " + ($problems -join '; ')); exit 0
+  }
+
+  # ---------- open the PR ----------
+  $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>This pull request was prepared with AI assistance (Claude Code) and tested locally with ``$($res.testsRun)``. Happy to revise it, or feel free to close it if it is not wanted.</sub>" }
+  $bodyFile = Join-Path $RunDir 'pr-body.md'; [IO.File]::WriteAllText($bodyFile, ([string]$res.body + $footer), $utf8)
+  $forkOwner = ([string]$res.fork).Split('/')[0]
+  $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title (([string]$res.title).Replace('"', "'")) --body-file $bodyFile
+  if (-not $url) { Write-Log 'ERROR: gh pr create failed (the repo may restrict PRs).'; Set-WindowOutcome $state $win 'error' 'pr create failed'; exit 1 }
+  $url = ($url -split "`n")[-1].Trim()
+  $state.prs = @($state.prs) + [pscustomobject]@{ url = $url; repo = $res.repo; issue = [int]$res.issue; branch = $res.branch; window = $win.Id; state = 'OPEN'; at = (Get-Ist).ToString('s'); kind = $prKind; model = $(if ($localOk) { [string]$localOk.model } else { 'claude-fallback' }) }
+  Add-Ledger @{ ev = 'pr'; run = $runId; kind = $prKind; repo = [string]$res.repo; url = $url }
+  Set-WindowOutcome $state $win 'pr' $url
+  Write-Log "PR opened: $url"
+  exit 0
+}
+catch {
+  Write-Log "ERROR: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+  try { if (-not $DryRun) { Set-WindowOutcome (Read-State) $win 'error' $_.Exception.Message } } catch {}
+  exit 1
+}
+finally { $mutex.ReleaseMutex() }
