@@ -6,8 +6,10 @@
 #   -Morning    one short Claude pass over the PRs Helium approved: merges the good ones (branches are kept),
 #               comments on the rest, syncs the live folder and rebuilds the dashboard if it changed.
 #   -Issue N    only that issue (ignores selfMaxTasks).
+#   -Audit      first hunt for bugs in one area of the code (areas rotate), file them as self-work issues, then fix them.
+#               A normal run that empties the backlog starts an audit run by itself (selfAuditWhenIdle, selfAuditPerDay).
 # Started from the dashboard ("Work on the bot"), by the ClaudeOssBotSelfWork / ClaudeOssBotSelfMerge tasks, or from chat.
-param([switch]$Morning, [int]$Issue = 0, [int]$Max = 0)
+param([switch]$Morning, [int]$Issue = 0, [int]$Max = 0, [switch]$Audit, [int]$WaitMinutes = 0)
 $ErrorActionPreference = 'Stop'
 $Bot = $PSScriptRoot
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -70,11 +72,49 @@ function Test-Contract([string]$path, [string]$body) {
   return ($bad -join '; ')
 }
 
+# Bug hunt: one area per audit (rotating), findings become self-work issues with a tight contract. Returns their numbers.
+function Invoke-Audit {
+  $areas = @($cfg.selfAuditAreas); $sf = Join-Path $LogDir 'audit-state.json'
+  $as = if (Test-Path $sf) { Get-Content $sf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ next = 0; runs = @() } }
+  $area = [string]$areas[[int]$as.next % $areas.Count]
+  Set-Phase "bug hunt: $($cfg.selfAuditor) is auditing $area"
+  $wt = Join-Path $SelfDir 'audit'; Remove-Worktree $wt
+  $null = Invoke-Git $Bot worktree add -q --detach $wt origin/main
+  Copy-Item (Join-Path $LogDir 'bot.log') (Join-Path $wt 'logs-bot.log') -ErrorAction SilentlyContinue
+  $all = @(Invoke-GhJson issue list -R $Repo --state all --limit 300 --json 'number,title') | Where-Object { $_ }
+  $known = (@($all | Where-Object { $_.title -match '^Bug' } | ForEach-Object { "- $($_.title)" }) | Select-Object -First 60) -join "`n"
+  $pf = Join-Path $RunDir 'audit.md'
+  [IO.File]::WriteAllText($pf, ((Expand-Template 'SELF_AUDIT.md' @{ AREA = $area; KNOWN = $(if ($known) { $known } else { '(none yet)' }); MAX = [int]$cfg.selfAuditMaxIssues }) -replace 'logs/bot.log', 'logs-bot.log'), $utf8)
+  $script:liveRole = 'auditor'
+  $null = Invoke-LocalCoder ([string]$cfg.selfAuditor) $pf $wt (Join-Path $RunDir 'audit.json')
+  $script:liveRole = $null
+  $res = $null; $af = Join-Path $wt 'AUDIT.json'; if (Test-Path $af) { try { $res = Get-Content $af -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+  Remove-Worktree $wt
+  $as.next = [int]$as.next + 1; $as.runs = @(@($as.runs) + @((Get-Ist).ToString('s')) | Select-Object -Last 20)
+  [IO.File]::WriteAllText($sf, ($as | ConvertTo-Json -Depth 4), $utf8)
+  $new = @()
+  $norm = { param($t) ([string]$t).ToLower() -replace '[^a-z0-9 ]', '' -replace '\s+', ' ' }
+  $have = @($all | ForEach-Object { & $norm ($_.title -replace '^Bug:\s*', '') })
+  foreach ($f in @($res.findings | Where-Object { $_ -and $_.title -and $_.file -and [string]$_.confidence -eq 'high' -and [string]$_.severity -ne 'low' } | Select-Object -First ([int]$cfg.selfAuditMaxIssues))) {
+    $t = "Bug: $($f.title)"; if ($t.Length -gt 120) { $t = $t.Substring(0, 120) }
+    if ($have -contains (& $norm $f.title)) { continue }
+    $allowed = @([string]$f.file) + @($(if ($f.file -like '*.ps1') { 'tests/unit.ps1' })) | Where-Object { $_ }
+    $body = "Found by the bot's bug hunt ($area, $($cfg.selfAuditor), severity $($f.severity)).`n`n**Where:** ``$($f.file)``$(if ($f.line) { " line $($f.line)" })`n`n**Evidence:** $($f.evidence)`n`n**Suggested fix:** $($f.fix)`n`nFirst confirm the bug is real by reading the code. If it is not, change nothing and say so in BOT_RESULT.json. Otherwise fix it minimally; add a unit test when the logic can be tested without the network.`n`nAllowed files: $($allowed -join ', ')`nMax lines: $([int]$cfg.selfAuditMaxLines)"
+    $bf = Join-Path $RunDir "audit-issue-$($new.Count).md"; [IO.File]::WriteAllText($bf, $body, $utf8)
+    $u = Invoke-Gh issue create -R $Repo --title $t --body-file $bf --label 'self-work,found-by-bot,coder:helium'
+    if ($u) { $new += [int](($u -split "`n")[-1] -split '/')[-1]; $have += (& $norm $f.title); Write-Log "Self-work: bug hunt filed $(($u -split "`n")[-1]) $t" }
+  }
+  Add-Ledger @{ ev = 'self_audit'; area = $area; findings = @($res.findings).Count; filed = $new.Count }
+  Set-Phase "bug hunt: $(@($res.findings).Count) finding(s) in $area, $($new.Count) new issue(s) filed"
+  return $new
+}
+
 # one bot at a time: wait for a running OSS run to finish (shared Gemini quota and live view)
 $mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
 Set-Phase 'waiting for the current bot run to finish'
-$got = $false; try { $got = $mutex.WaitOne(45 * 60000) } catch [System.Threading.AbandonedMutexException] { $got = $true }
-if (-not $got) { $status.active = $false; Set-Phase 'gave up: another bot run held the lock for 45 minutes'; exit 0 }
+if (-not $WaitMinutes) { $WaitMinutes = $(if ($Morning) { 180 } else { 45 }) }
+$got = $false; try { $got = $mutex.WaitOne($WaitMinutes * 60000) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+if (-not $got) { $status.active = $false; Set-Phase "gave up: another bot run held the lock for $WaitMinutes minutes"; exit 0 }
 
 try {
   $ghUser = Invoke-Gh api user --jq .login
@@ -82,7 +122,7 @@ try {
   foreach ($l in @(@('self-work', '0e8a16', 'Backlog for the self-work mode'), @('dummy', 'cccccc', 'Trial task; never merged automatically'),
       @('coder:local', 'c5def5', 'Self-work: code with the local model'), @('coder:helium', 'c5def5', 'Self-work: code with Gemini Helium'),
       @('helium-approved', '0e8a16', 'Helium review: approve'), @('helium-changes', 'd93f0b', 'Helium review: changes requested'),
-      @('needs-claude', 'fbca04', 'Touches protected parts: Claude must look closely'), @('claude-held', 'b60205', 'Claude did not merge it'))) {
+      @('found-by-bot', '5319e7', 'Filed by the bug hunt'), @('needs-claude', 'fbca04', 'Touches protected parts: Claude must look closely'), @('claude-held', 'b60205', 'Claude did not merge it'))) {
     $null = Invoke-Gh label create $l[0] --color $l[1] --description $l[2] --force -R $Repo }
   $null = Invoke-Git $Bot fetch -q origin
   $null = Invoke-Git $Bot worktree prune
@@ -90,13 +130,16 @@ try {
   if (-not $Morning) {
     # ---------------- coding ----------------
     Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }   # last run's worktrees
+    $auditIssues = @(); if ($Audit) { $auditIssues = @(Invoke-Audit) }
     $j = Invoke-GhJson issue list -R $Repo --label self-work --state open --limit 50 --json 'number,title,body,labels'
     $issues = @($j) | Where-Object { $_ } | Sort-Object number
     if ($Issue) { $issues = @($issues | Where-Object { $_.number -eq $Issue }) }
+    if ($Audit) { $issues = @($issues | Where-Object { $auditIssues -contains [int]$_.number }) }
     $openJ = Invoke-GhJson pr list -R $Repo --state open --limit 100 --json 'headRefName'
     $openHeads = @(@($openJ) | ForEach-Object { [string]$_.headRefName })
     $issues = @($issues | Where-Object { $openHeads -notcontains "self/issue-$($_.number)" })
-    $limit = if ($Issue) { 1 } elseif ($Max) { $Max } else { [int]$cfg.selfMaxTasks }
+    $remaining = $issues.Count
+    $limit = if ($Issue) { 1 } elseif ($Audit) { [int]$cfg.selfAuditMaxIssues } elseif ($Max) { $Max } else { [int]$cfg.selfMaxTasks }
     $issues = @($issues | Select-Object -First $limit)
     foreach ($iss in $issues) {
       $labels = @($iss.labels | ForEach-Object { [string]$_.name })
@@ -193,6 +236,15 @@ try {
     $done = @($status.tasks | Where-Object { $_.pr })
     $ok = @($done | Where-Object { $_.verdict -eq 'approve' })
     Set-Phase "finished: $($done.Count) PR(s), $($ok.Count) approved by Helium"
+    # backlog empty: hunt for bugs next (a new process that waits for this one to release the lock)
+    if (-not $Audit -and -not $Issue -and $cfg.selfAuditWhenIdle -and $remaining -le $limit) {
+      $today = (Get-Ist).ToString('yyyy-MM-dd'); $sf = Join-Path $LogDir 'audit-state.json'
+      $runsToday = 0; if (Test-Path $sf) { $runsToday = @((Get-Content $sf -Raw | ConvertFrom-Json).runs | Where-Object { "$_" -like "$today*" }).Count }
+      if ($runsToday -lt [int]$cfg.selfAuditPerDay) {
+        $psx = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+        Start-Process -FilePath "$env:WINDIR\System32\conhost.exe" -ArgumentList "--headless `"$psx`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Bot 'self-work.ps1')`" -Audit -WaitMinutes 30" -WorkingDirectory $Bot
+        Write-Log 'Self-work: backlog done; a bug hunt starts next.' }
+    }
     if ($done.Count) { Send-Alert 'Self-work finished' "$($done.Count) PR(s) on the bot itself, $($ok.Count) approved by Helium. Claude looks at them in the morning." "https://github.com/$Repo/pulls" 'low' 'hammer_and_wrench' }
   } else {
     # ---------------- morning: Claude decides what to merge ----------------
