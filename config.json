@@ -44,7 +44,7 @@
     "maxDiffLines":  400,
     "maxChangedFiles":  10,
     "branchPrefix":  "claude-bot/",
-    "claudeModel":  "",
+    "claudeModel":  "sonnet",
     "claudeMaxBudgetUsd":  1.25,
     "claudeTimeoutMinutes":  60,
     "ollamaModel":  "qwen3.5:9b",
@@ -56,6 +56,108 @@
     "proactive":  true,
     "proactiveRepos":  10,
     "proactiveMaxFindings":  6,
+    "categories":  [
+        {
+            "id": "plugins",
+            "name": "Ecosystem plugins, SDKs & integrations",
+            "prior": 0.4,
+            "minStars": 100,
+            "maxStars": 15000,
+            "topics": [
+                "plugin",
+                "sdk",
+                "api-client",
+                "integration",
+                "vscode-extension",
+                "neovim-plugin",
+                "obsidian-plugin",
+                "home-assistant",
+                "pytest-plugin",
+                "eslint-plugin",
+                "wrapper",
+                "extension"
+            ]
+        },
+        {
+            "id": "devtools",
+            "name": "Mid-sized developer tools & CLI utilities",
+            "prior": 0.35,
+            "minStars": 300,
+            "maxStars": 20000,
+            "topics": [
+                "cli",
+                "command-line-tool",
+                "developer-tools",
+                "devtools",
+                "terminal",
+                "linter",
+                "formatter",
+                "build-tool",
+                "git",
+                "productivity"
+            ]
+        },
+        {
+            "id": "curated",
+            "name": "Curated libraries & reference implementations",
+            "prior": 0.3,
+            "minStars": 200,
+            "maxStars": 30000,
+            "topics": [
+                "reference-implementation",
+                "examples",
+                "algorithms",
+                "data-structures",
+                "library",
+                "utilities",
+                "parser",
+                "cookbook"
+            ]
+        },
+        {
+            "id": "startups",
+            "name": "Up-and-coming open-source startups",
+            "prior": 0.3,
+            "minStars": 500,
+            "maxStars": 40000,
+            "createdAfter": "2022-01-01",
+            "orgOnly": true,
+            "needsHomepage": true,
+            "topics": [
+                "self-hosted",
+                "open-source-alternative",
+                "saas",
+                "developer-platform",
+                "observability",
+                "workflow-automation",
+                "llmops",
+                "vector-database",
+                "analytics",
+                "low-code"
+            ]
+        },
+        {
+            "id": "security",
+            "name": "Security, privacy & system-level tools",
+            "prior": 0.15,
+            "minStars": 200,
+            "maxStars": 30000,
+            "topics": [
+                "security",
+                "security-tools",
+                "privacy",
+                "encryption",
+                "cryptography",
+                "authentication",
+                "monitoring",
+                "sysadmin",
+                "system-tools"
+            ]
+        }
+    ],
+    "generalPrior":  0.25,
+    "categoryPriorStrength":  5,
+    "categoryScoreScale":  20,
     "continuous":  true,
     "maxReviewsPerHour":  3,
     "reviewBatchSize":  3,
