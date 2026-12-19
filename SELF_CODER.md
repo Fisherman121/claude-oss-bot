@@ -19,6 +19,7 @@ Read README.md first for how the parts fit together.
 4. If you add logic that can be tested without the network, add a case to tests/unit.ps1.
 5. Run the checks until they pass:
    `powershell -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1`
+   (type it exactly like this: relative path, no `2>&1`, nothing chained after it; other PowerShell commands are not allowed)
    (the first run may install the dashboard's npm packages; that is expected).
 6. Commit: `git add -A` then `git commit -m "<type>: <short summary>"` (conventional commit: feat/fix/docs/test/chore/refactor).
    Do not push. Do not create branches.
