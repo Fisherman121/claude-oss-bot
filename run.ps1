@@ -305,12 +305,12 @@ function Invoke-AgyCoder([string]$model, [string]$promptFile, [string]$workPath,
     '--print-timeout', "$([int]$cfg.agyTimeoutMinutes)m", '--no-server', '--disable-slash-commands', '--new-project', '--add-dir', "`"$(Split-Path $pf)`"")
   $stream = "$outFile.stream.jsonl"
   $qBefore = Get-AgyQuota -Fresh
-  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
+  Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
   $proc = Start-Process -FilePath 'agy' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
     -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err"
   $null = Wait-CoderProcess $proc $workPath ([double]$cfg.agyTimeoutMinutes + 1) "agy ($model)"
   Complete-Stream $stream $outFile
-  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
+  Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
   $turns = $null; try { $j = Get-Content $outFile -Raw | ConvertFrom-Json; $turns = $j.num_turns; if ($j.status -ne 'SUCCESS') { Write-Log "agy: $($j.status) $($j.error)"
         if ("$($j.error) $($j.status)" -match '(?i)quota|exhaust|429|rate.?limit|limit (reached|exceeded)|resource_exhausted') { $null = Get-AgyQuota -Fresh } } } catch {}
   # quota cost of this attempt, per window, in percentage points (Helium and Hydrogen share the buckets)
@@ -411,14 +411,14 @@ function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPat
   $env:ANTHROPIC_BASE_URL = $cfg.ollamaUrl; $env:ANTHROPIC_AUTH_TOKEN = 'ollama'; $env:ANTHROPIC_API_KEY = ''
   $env:CLAUDE_CODE_MAX_OUTPUT_TOKENS = '16384'; $env:MAX_THINKING_TOKENS = '0'   # stop runaway thinking loops on small models
   $t0 = Get-Date; $stream = "$outFile.stream.jsonl"
-  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
+  Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
   try {
     $proc = Start-Process -FilePath 'claude' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
       -RedirectStandardInput $promptFile -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err"
   } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') } }
   $null = Wait-CoderProcess $proc $workPath ([double]$cfg.localCoderTimeoutMinutes) "Local coder ($model)"
   Complete-Stream $stream $outFile
-  Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
+  Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
   $turns = $null; try { $turns = (Get-Content $outFile -Raw | ConvertFrom-Json).num_turns } catch {}
   return [pscustomobject]@{ seconds = [int]((Get-Date) - $t0).TotalSeconds; turns = $turns }
 }
@@ -602,7 +602,7 @@ function Complete-Stream([string]$stream, [string]$outFile) {
 # Waits for a coder process; kills it on timeout, or early if it has not edited anything after noEditAbortMinutes.
 function Wait-CoderProcess($proc, [string]$workPath, [double]$timeoutMin, [string]$label) {
   $ErrorActionPreference = 'Continue'
-  $head0 = (& git -C $workPath rev-parse HEAD 2>$null); $t0 = Get-Date; $noEdit = [double]$cfg.noEditAbortMinutes
+  $head0 = (& git -C $workPath rev-parse HEAD 2>$null); $t0 = Get-Date; $noEdit = if ($script:liveRole -like '*review*') { 0 } else { [double]$cfg.noEditAbortMinutes }   # reviewers never edit
   while (-not $proc.WaitForExit(20000)) {
     $el = ((Get-Date) - $t0).TotalMinutes
     if ($el -gt $timeoutMin) { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null; Write-Log "$label timed out after $timeoutMin min."; return 'timeout' }
