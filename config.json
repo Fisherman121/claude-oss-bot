@@ -164,8 +164,8 @@
     "reviewBudgetPerExtraFixUsd": 0.75,
     "maxBacklog": 6,
     "readyMaxAgeHours": 24,
-    "agyReserveWeeklyPct":  10,
-    "agyReserveShortPct":  5,
+    "agyReserveWeeklyPct": 10,
+    "agyReserveShortPct": 5,
     "primaryCoder": "agy:Gemini Helium (High)",
     "coders": [
         "qwen3.5:9b",
@@ -211,5 +211,37 @@
     "typoMinFixes": 2,
     "followupBudgetUsd": 0.75,
     "maxFollowupsPerPr": 2,
-    "maxPrsPerDay": 12
+    "maxPrsPerDay": 12,
+    "maxOpenPerRepo": 1,
+    "maxOpenPerRepoAfterMerge": 2,
+    "repoCooldownHours": 48,
+    "maxOpenPerUserOwner": 1,
+    "maxOpenPerOrg": 2,
+    "spamPauseHours": 24,
+    "claSignedOwners": [],
+    "localCodersEnabled": false,
+    "velocityCacheDays": 7,
+    "maxMedianMergeDays": 14,
+    "velocityScoreScale": 15,
+    "invitedBonus": 10,
+    "friendlyBonus": 6,
+    "gateSmall": {
+        "lines": 60,
+        "files": 3
+    },
+    "gateMedium": {
+        "lines": 150,
+        "files": 5
+    },
+    "inviteSearchPhrases": [
+        "PR welcome",
+        "PRs welcome",
+        "PRs are welcome",
+        "pull requests welcome",
+        "happy to accept a PR",
+        "happy to review a PR",
+        "would accept a PR",
+        "feel free to open a PR",
+        "feel free to submit a PR"
+    ]
 }

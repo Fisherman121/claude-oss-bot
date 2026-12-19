@@ -34,3 +34,4 @@ __pycache__/
 pending.json
 ready.json
 ntfy.topic
+velocity-cache.json
