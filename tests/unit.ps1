@@ -5,7 +5,8 @@ $Root = Split-Path $PSScriptRoot -Parent
 $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'run.ps1'), [ref]$null, [ref]$e)
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
-  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert'
+  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert',
+  'Get-RepoConventions', 'Format-PrTitle'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -18,6 +19,16 @@ $cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
 function Get-OwnerType([string]$o) { if ($o -eq 'org') { 'Organization' } else { 'User' } }
 function Get-AgyQuota { [pscustomobject]@{ paused = $false } }
 function Invoke-SmallLlm { '{"match": true}' }
+function Invoke-GhJson {
+  if ($args -contains 'pr') {
+    return @(
+      [pscustomobject]@{ title = 'fix: one' }, [pscustomobject]@{ title = 'feat: two' },
+      [pscustomobject]@{ title = 'chore: three' }, [pscustomobject]@{ title = 'docs: four' },
+      [pscustomobject]@{ title = 'fix(api): five' }, [pscustomobject]@{ title = 'fix: six' }
+    )
+  }
+  return $null
+}
 
 $script:fails = 0
 function Assert([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name" } else { Write-Host "FAIL $name $detail"; $script:fails++ } }
@@ -87,6 +98,47 @@ try {
   Assert 'pool round-trips two items' (@(Read-Pool 'pending').Count -eq 2)
   Save-Pool 'pending' @([pscustomobject]@{ repo = 'a/b'; issue = 1 })
   Assert 'pool round-trips one item' (@(Read-Pool 'pending').Count -eq 1)
+
+  # --- repo conventions ---
+  $cr = Join-Path $Bot 'conv-repo'; New-Item -ItemType Directory $cr | Out-Null
+  New-Item -ItemType Directory (Join-Path $cr '.changeset') | Out-Null
+  Set-Content (Join-Path $cr 'pyproject.toml') "[tool.towncrier]`ndirectory = `"news`""
+  Set-Content (Join-Path $cr 'CHANGELOG.md') "# Changelog`n`n## [Unreleased]`n- item"
+  Set-Content (Join-Path $cr 'CONTRIBUTING.md') "Use GitFlow to develop features. See the next section."
+  Set-Content (Join-Path $cr 'a.test.js') '1'; Set-Content (Join-Path $cr 'b.test.js') '1'; Set-Content (Join-Path $cr 'c.spec.js') '1'
+  $ErrorActionPreference = 'Continue'
+  & git -C $cr init -q 2>$null; & git -C $cr config user.email t@t; & git -C $cr config user.name t
+  & git -C $cr add -A
+  & git -C $cr commit -qm 'feat(core): add parser' -m 'Signed-off-by: Alice <a@example.com>' 2>$null
+  & git -C $cr branch -q -M main 2>$null
+  Set-Content (Join-Path $cr 'f.py') '1'; & git -C $cr add -A; & git -C $cr commit -qm 'fix!: handle empty input' 2>$null
+  Set-Content (Join-Path $cr 'f.py') '2'; & git -C $cr add -A; & git -C $cr commit -qm 'Update readme' 2>$null
+  $ErrorActionPreference = 'Stop'
+  $card = Get-RepoConventions $cr 'org/demo'
+  $cardLines = @($card -split "`n")
+  Assert 'conventions returns at most 10 lines' ($cardLines.Count -le 10) "count=$($cardLines.Count)"
+  Assert 'conventions detects default branch without false target warning' ($card -match 'Default branch: main' -and $card -notmatch 'non-default branch') $card
+  Assert 'conventions counts conventional commits' ($card -match 'Conventional Commits: 2/3 \(67%\)') $card
+  Assert 'conventions counts DCO Signed-off-by' ($card -match 'DCO \(Signed-off-by\): 1/3') $card
+  Assert 'conventions detects changeset, towncrier, unreleased changelog' ($card -match '\.changeset/' -and $card -match 'towncrier' -and $card -match 'CHANGELOG\.md \(Unreleased\)') $card
+  Assert 'conventions detects test file naming' ($card -match '\*\.test\.\* \(2\), \*\.spec\.\* \(1\)') $card
+  Assert 'conventions includes merged PR titles' ($card -match 'Merged PR: fix: one' -and $card -match 'Merged PR: fix\(api\): five') $card
+  Set-Content (Join-Path $cr 'CONTRIBUTING.md') "Please open pull requests against the ``develop`` branch."
+  $card2 = Get-RepoConventions $cr ''
+  Assert 'conventions detects non-default target branch develop' ($card2 -match 'CONTRIBUTING targets non-default branch: develop') $card2
+  $py = Join-Path $Bot 'py-conv'; New-Item -ItemType Directory $py | Out-Null
+  $ErrorActionPreference = 'Continue'
+  & git -C $py init -q 2>$null; & git -C $py config user.email t@t; & git -C $py config user.name t
+  Set-Content (Join-Path $py 'test_app.py') 'def test_x(): pass'; New-Item -ItemType Directory (Join-Path $py 'newsfragments') | Out-Null
+  & git -C $py add -A; & git -C $py commit -qm 'init' 2>$null
+  $ErrorActionPreference = 'Stop'
+  $card3 = Get-RepoConventions $py ''
+  Assert 'conventions detects test_*.py and newsfragments/' ($card3 -match 'test_\*\.py \(1\)' -and $card3 -match 'towncrier') $card3
+  Assert 'Format-PrTitle prefixes plain title when conventional' ((Format-PrTitle 'Handle null input' $true) -eq 'fix: handle null input')
+  Assert 'Format-PrTitle strips duplicate Fix prefix' ((Format-PrTitle 'Fix crash on empty list' $true) -eq 'fix: crash on empty list')
+  Assert 'Format-PrTitle keeps already conventional title' ((Format-PrTitle 'feat(ui): add toggle' $true) -eq 'feat(ui): add toggle')
+  Assert 'Format-PrTitle uses docs prefix for doc/typo titles' ((Format-PrTitle 'Correct typo in README' $true 'typo') -eq 'docs: correct typo in README')
+  Assert 'Format-PrTitle leaves title unchanged when not conventional' ((Format-PrTitle 'Handle null input' $false) -eq 'Handle null input')
 } catch { Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $script:fails++ }
 finally { Set-Location $env:TEMP; Remove-Item -Recurse -Force $Bot -ErrorAction SilentlyContinue }
 Write-Host "unit tests: $script:fails failure(s)"

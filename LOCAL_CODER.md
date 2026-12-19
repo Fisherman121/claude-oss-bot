@@ -6,6 +6,8 @@ ISSUE #{{ISSUE}} in {{REPO}}: {{TITLE}}
 {{BODY}}
 ---
 
+{{CONVENTIONS}}
+
 {{PLAN}}
 
 Steps:

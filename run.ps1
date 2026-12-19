@@ -132,6 +132,90 @@ function Get-RepoVelocity([string]$repo) {
   try { [IO.File]::WriteAllText($f, ($script:velCache | ConvertTo-Json -Depth 4), $utf8) } catch {}
   return $v
 }
+# Short style card for a cloned repo (at most 10 lines): branch/CONTRIBUTING target, Conventional Commits,
+# DCO trailers, changelog tooling, test file naming, and the last 5 merged PR titles.
+function Get-RepoConventions([string]$path, [string]$repo = '') {
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    $defBranch = (@(& git -C $path symbolic-ref --short refs/remotes/origin/HEAD 2>$null) -join '').Trim()
+    if ($defBranch -like 'origin/*') { $defBranch = $defBranch.Substring(7) }
+    if (-not $defBranch) {
+      $hb = (@(& git -C $path rev-parse --abbrev-ref HEAD 2>$null) -join '').Trim()
+      if ($hb -and $hb -ne 'HEAD') { $defBranch = $hb }
+    }
+    if (-not $defBranch) { $defBranch = 'main' }
+
+    $subjects = @(& git -C $path log -n 30 --format=%s 2>$null | Where-Object { $_ -ne '' })
+    $convCount = @($subjects | Where-Object { $_ -match '^\w+(\(.+\))?!?: ' }).Count
+    $rawBodies = (@(& git -C $path log -n 30 --format=%B%x1e 2>$null) -join "`n") -split [char]0x1e
+    $dcoCount = @($rawBodies | Where-Object { $_ -match '(?im)^signed-off-by:\s*\S' }).Count
+    $tracked = @(& git -C $path ls-files 2>$null | Where-Object { $_ })
+  } finally { $ErrorActionPreference = $prevEap }
+
+  $altBranch = ''
+  foreach ($cf in 'CONTRIBUTING.md', 'CONTRIBUTING.rst', 'CONTRIBUTING', '.github/CONTRIBUTING.md', 'docs/CONTRIBUTING.md') {
+    $full = Join-Path $path $cf
+    if (-not (Test-Path $full -PathType Leaf)) { continue }
+    $ct = try { Get-Content $full -Raw -Encoding UTF8 } catch { '' }
+    if ($ct -match '(?i)(?:(?:against|into|target(?:ing)?|base(?:d)?\s+on|branch\s*[:=]|pull\s+requests?\s+to|prs?\s+to)\s+(?:the\s+)?[`''"]?(develop|next|canary)[`''"]?(?=$|[\s.,;:)`''"])|\b(develop|next|canary)\s+branch\b|to\s+[`''"]?(develop|next|canary)[`''"]?\s+branch\b)') {
+      $found = if ($Matches[1]) { $Matches[1] } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
+      if ($found -and $found.ToLower() -ne $defBranch.ToLower()) { $altBranch = $found.ToLower(); break }
+    }
+  }
+
+  $cl = @()
+  if (Test-Path (Join-Path $path '.changeset') -PathType Container) { $cl += '.changeset/' }
+  $hasTc = (Test-Path (Join-Path $path 'newsfragments') -PathType Container) -or (Test-Path (Join-Path $path 'changelog.d') -PathType Container)
+  if (-not $hasTc) {
+    $pp = Join-Path $path 'pyproject.toml'
+    if (Test-Path $pp -PathType Leaf) {
+      $pt = try { Get-Content $pp -Raw -Encoding UTF8 } catch { '' }
+      if ($pt -match '(?m)^\[tool\.towncrier\]') { $hasTc = $true }
+    }
+  }
+  if ($hasTc) { $cl += 'towncrier' }
+  $cm = Join-Path $path 'CHANGELOG.md'
+  if (Test-Path $cm -PathType Leaf) {
+    $cmt = try { Get-Content $cm -Raw -Encoding UTF8 } catch { '' }
+    if ($cmt -match '(?im)^#{1,3}\s*\[?unreleased\]?') { $cl += 'CHANGELOG.md (Unreleased)' }
+  }
+
+  $tn = @()
+  $tSpec = @($tracked | Where-Object { $_ -match '(?i)\.spec\.[^/]+$' }).Count
+  $tTest = @($tracked | Where-Object { $_ -match '(?i)\.test\.[^/]+$' }).Count
+  $tPy = @($tracked | Where-Object { $_ -match '(?i)(^|/)test_[^/]+\.py$' }).Count
+  if ($tSpec) { $tn += [pscustomobject]@{ k = '*.spec.*'; n = $tSpec } }
+  if ($tTest) { $tn += [pscustomobject]@{ k = '*.test.*'; n = $tTest } }
+  if ($tPy) { $tn += [pscustomobject]@{ k = 'test_*.py'; n = $tPy } }
+  $tnText = if ($tn.Count) { (@($tn | Sort-Object n -Descending | ForEach-Object { "$($_.k) ($($_.n))" })) -join ', ' } else { 'none detected' }
+
+  $lines = @(
+    "- Default branch: $defBranch$(if ($altBranch) { " (CONTRIBUTING targets non-default branch: $altBranch)" })"
+    if ($subjects.Count) { $pct = [math]::Round(100 * $convCount / $subjects.Count); "- Conventional Commits: $convCount/$($subjects.Count) ($pct%)$(if ($convCount * 2 -gt $subjects.Count) { ' - follow for commit and PR titles' })" } else { '- Conventional Commits: unknown (no commits)' }
+    if ($subjects.Count) { "- DCO (Signed-off-by): $dcoCount/$($subjects.Count) recent commit(s)" } else { '- DCO (Signed-off-by): unknown (no commits)' }
+    "- Changelog: $(if ($cl.Count) { $cl -join ', ' } else { 'none detected' })"
+    "- Test naming: $tnText"
+  )
+  if ($repo) {
+    $prs = @(Invoke-GhJson pr list -R $repo --state merged --limit 5 --json title | Where-Object { $_ -and $_.title })
+    foreach ($pr in @($prs | Select-Object -First 5)) {
+      $t = (([string]$pr.title) -replace '[\r\n]+', ' ').Trim()
+      if ($t.Length -gt 120) { $t = $t.Substring(0, 117) + '...' }
+      $lines += "- Merged PR: $t"
+    }
+  }
+  return (@($lines | Select-Object -First 10) -join "`n")
+}
+
+function Format-PrTitle([string]$title, [bool]$conventional, [string]$kind = '') {
+  $t = $title.Replace('"', "'").Trim()
+  if (-not $conventional -or -not $t -or $t -match '^\w+(\(.+\))?!?: ') { return $t }
+  $pfx = if ($kind -eq 'typo' -or $t -match '(?i)\b(typo|spelling|docs?|readme|comment)s?\b') { 'docs' } else { 'fix' }
+  if ($pfx -eq 'fix' -and $t -match '(?i)^fix\s*[:\-]?\s+(.+)$') { $t = $Matches[1] }
+  if ($t -cmatch '^[A-Z][a-z]') { $t = $t.Substring(0, 1).ToLower() + $t.Substring(1) }
+  return "${pfx}: $t"
+}
+
 # Cheap checks on a coder's tested fix before it costs a Claude review: size by issue size (tests excluded), no lockfile
 # churn the issue didn't ask for, and for layout bugs a local-model check that the diff touches the side the issue names.
 function Test-FixGate([string]$path, [string]$base, [string]$size, $issue) {
@@ -917,7 +1001,10 @@ try {
     $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>This pull request was prepared with AI assistance and tested locally with ``$($res.testsRun)``. Happy to revise it, or feel free to close it if it is not wanted.</sub>" }
     $bodyFile = Join-Path $RunDir "pr-body-$($res.issue).md"; [IO.File]::WriteAllText($bodyFile, ([string]$res.body + $footer), $utf8)
     $forkOwner = ([string]$res.fork).Split('/')[0]
-    $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title (([string]$res.title).Replace('"', "'")) --body-file $bodyFile
+    $isConv = [bool]$res.conventional
+    if (-not $isConv -and [string]$res.conventions -match 'Conventional Commits:\s*(\d+)/(\d+)') { $isConv = ([int]$Matches[2] -gt 0 -and ([int]$Matches[1] * 2 -gt [int]$Matches[2])) }
+    $prTitle = Format-PrTitle ([string]$res.title) $isConv $kind
+    $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title $prTitle --body-file $bodyFile
     if (-not $url) { Write-Log "ERROR: gh pr create failed for $($res.repo) (the repo may restrict PRs)."; return $null }
     $url = ($url -split "`n")[-1].Trim()
     $st = Read-State
@@ -1280,12 +1367,19 @@ try {
     Write-Log "Local coder: preparing $($cand.repo)#$($cand.issue) ($($cand.title))"
     # deterministic prep: fork, clone upstream, add fork remote, branch
     $ErrorActionPreference = 'Continue'
-    & git clone --quiet --depth 20 --single-branch --no-tags "https://github.com/$($cand.repo).git" $path 2>$null
+    & git clone --quiet --depth 30 --single-branch --no-tags "https://github.com/$($cand.repo).git" $path 2>$null
     if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = 'Stop'; Write-Log 'Clone failed; next candidate.'; continue }
     & git -C $path remote add fork "https://github.com/$ghUser/$repoName.git" 2>$null
     & git -C $path checkout --quiet -b $branch 2>$null
     Set-GitIdentity $path
     $ErrorActionPreference = 'Stop'
+    $conv = Get-RepoConventions $path $cand.repo
+    if ($conv -match 'CONTRIBUTING targets non-default branch:\s*(\S+?)\)') {
+      Write-Log "Skip $($cand.repo)#$($cand.issue): CONTRIBUTING targets non-default branch '$($Matches[1])'."
+      $tried--; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue
+    }
+    $isConv = [bool]($conv -match 'Conventional Commits:\s*(\d+)/(\d+)' -and [int]$Matches[2] -gt 0 -and ([int]$Matches[1] * 2 -gt [int]$Matches[2]))
+    $convText = if ($conv) { "REPO CONVENTIONS (follow these):`n$conv" } else { '' }
     $body = [string]$src.body; if ($body.Length -gt 6000) { $body = $body.Substring(0, 6000) + "`n[...truncated]" }
     $script:curRepo = $cand.repo; $script:curLang = $cand.language; $script:curSource = 'issue'; $script:curCat = [string]$cand.cat
     # free planning pass: where to change what; also a cheap feasibility gate before spending coder time
@@ -1303,7 +1397,7 @@ try {
     }
     $setupNote = Invoke-ProjectSetup $cand.language $path (Join-Path $RunDir "setup-$($cand.issue).log")
     $lr = Join-Path $RunDir "local-result-$($cand.issue).json"
-    $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; PLAN = $planText; PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
+    $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; CONVENTIONS = $convText; PLAN = $planText; PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
     $lpf = Join-Path $RunDir "local-prompt-$($cand.issue).md"; [IO.File]::WriteAllText($lpf, $lp, $utf8)
     $ok = $false; $usedModel = $null
     Write-Log "Coder order (size=$(if($sz){$sz}else{'?'})): $($coderOrder -join ' -> ')"
@@ -1323,7 +1417,7 @@ try {
     if ($ok) {
       $chg = @(@($rep.changes) | Where-Object { $_ } | ForEach-Object { "``$($_.file)``: `"$($_.issueQuote)`" ($($_.why))" }) -join '; '
       $pending += [pscustomobject]@{ repo = $cand.repo; issue = [int]$cand.issue; title = $cand.title; path = $path; branch = $branch; repoName = $repoName
-        base = $cand.defaultBranch; language = $cand.language; cat = [string]$cand.cat; model = $usedModel; source = [string]$cand.source; at = (Get-Ist).ToString('s')
+        base = $cand.defaultBranch; language = $cand.language; cat = [string]$cand.cat; model = $usedModel; source = [string]$cand.source; at = (Get-Ist).ToString('s'); conventions = $conv; conventional = $isConv
         summary = "($usedModel) $($rep.summary) Tests: $($rep.testsRun). Regression test fails before the fix: $(if ($null -eq $rep.failsBeforeFix) { 'not reported' } else { $rep.failsBeforeFix }). Changes mapped to the issue: $(if ($chg) { $chg } else { 'none given' })" }
       Save-Pool 'pending' $pending; $produced++; $room--
       Write-Log "Queued for review: $($cand.repo)#$($cand.issue) ($($pending.Count) waiting)."
@@ -1341,12 +1435,14 @@ try {
       $batch = @($pending | Select-Object -First ([int]$cfg.reviewBatchSize))
       foreach ($b in $batch) { Invoke-Gh repo fork $b.repo --clone=false | Out-Null }
       Start-Sleep 5
-      $items = @(); $n = 0
+      $items = @(); $convs = @(); $n = 0
       foreach ($b in $batch) {
         $n++; $b | Add-Member -Force result (Join-Path $RunDir "review-$n.json")
+        $bc = if ($b.conventions) { [string]$b.conventions } elseif (Test-Path $b.path) { Get-RepoConventions $b.path $b.repo } else { '' }
+        $convs += "### Fix $n ($($b.repo)#$($b.issue))`n$(if ($bc) { $bc } else { '- (not available)' })"
         $items += "### Fix $n of $($batch.Count): $($b.repo)#$($b.issue) - $($b.title)`n- REPO: ``$($b.repo)``  ISSUE: $($b.issue)  REPO_NAME: ``$($b.repoName)```n- PATH: ``$($b.path)```n- BRANCH: ``$($b.branch)``  BASE: ``$($b.base)```n- Local coder's report: $($b.summary)`n- RESULT file: ``$($b.result)``"
       }
-      $rp = Expand-Template 'REVIEW_BATCH.md' @{ GH_USER = $ghUser; COUNT = $batch.Count; ITEMS = ($items -join "`n`n") }
+      $rp = Expand-Template 'REVIEW_BATCH.md' @{ GH_USER = $ghUser; COUNT = $batch.Count; ITEMS = ($items -join "`n`n"); CONVENTIONS = ($convs -join "`n`n") }
       $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
       $budget = [double]$cfg.claudeMaxBudgetUsd + [double]$cfg.reviewBudgetPerExtraFixUsd * ($batch.Count - 1)
       Write-Log "Reviewer: Claude reviewing $($batch.Count) fix(es) in one session: $(($batch | ForEach-Object { "$($_.repo)#$($_.issue)" }) -join ', ') (cap `$$budget)"
@@ -1365,6 +1461,8 @@ try {
           $r | Add-Member -Force at (Get-Ist).ToString('s'); $r | Add-Member -Force kind 'issue'; $r | Add-Member -Force model ([string]$b.model); $r | Add-Member -Force cat ([string]$b.cat); $r | Add-Member -Force source ([string]$b.source)
           if (-not $r.baseBranch) { $r | Add-Member -Force baseBranch $b.base }
           if (-not $r.localPath) { $r | Add-Member -Force localPath $b.path }
+          $r | Add-Member -Force conventions ([string]$b.conventions)
+          $r | Add-Member -Force conventional ([bool]$b.conventional)
           $ready += $r; $reviewedNow++
           Write-Log "Review: approved $($b.repo)#$($b.issue)."
         } else { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })" }
@@ -1409,7 +1507,9 @@ try {
       $ErrorActionPreference = 'Stop'
       $lr = Join-Path $RunDir 'local-result-proactive.json'
       $body = "A static analyser ($tool) reported these possible defects on the default branch. For each one, decide whether it is a REAL bug (it would fail or misbehave at runtime). Fix only the real ones, minimally; leave false positives (e.g. names defined dynamically, intentional patterns, environment/config problems) untouched and mention them in your summary. If none are real, set ok=false.`n`n$list"
-      $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); PLAN = ''; PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
+      $pconv = Get-RepoConventions $path $r
+      $pconvText = if ($pconv) { "REPO CONVENTIONS (follow these):`n$pconv" } else { '' }
+      $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); CONVENTIONS = $pconvText; PLAN = ''; PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
       $lp = $lp.Replace('ISSUE #0 in', 'TASK in').Replace(' (#0)', '')
       $lpf = Join-Path $RunDir 'local-prompt-proactive.md'; [IO.File]::WriteAllText($lpf, $lp, $utf8)
       $defBranch = $repoInfo[$r].defaultBranch
