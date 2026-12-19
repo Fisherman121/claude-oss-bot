@@ -261,6 +261,8 @@ pre.out, .io pre { margin: 6px 0 0; padding: 8px 10px; background: var(--shelf);
 /* primary coder picker */
 .primary-coder { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; align-items: center; margin-bottom: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--rule); }
 .primary-coder label { font-size: 13px; color: var(--ink-2); font-weight: 500; }
+.primary-coder-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.primary-coder-row select { flex: 1; }
 .primary-coder select { font: inherit; font-size: 13px; padding: 6px 30px 6px 10px; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--sheet) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23514d46' stroke-width='2.5'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center; appearance: none; color: var(--ink); cursor: pointer; min-width: 0; }
 .primary-coder select:hover { border-color: var(--ink-3); }
 .primary-coder .hint { grid-column: 2; font-size: 12.5px; color: var(--ink-3); }

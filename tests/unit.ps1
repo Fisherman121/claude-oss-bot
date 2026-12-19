@@ -5,7 +5,7 @@ $Root = Split-Path $PSScriptRoot -Parent
 $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'run.ps1'), [ref]$null, [ref]$e)
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
-  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert'
+  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Test-PublishHold', 'Get-BotPause', 'Send-Alert'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -87,6 +87,14 @@ try {
   Assert 'pool round-trips two items' (@(Read-Pool 'pending').Count -eq 2)
   Save-Pool 'pending' @([pscustomobject]@{ repo = 'a/b'; issue = 1 })
   Assert 'pool round-trips one item' (@(Read-Pool 'pending').Count -eq 1)
+
+  # --- publish mode ---
+  $cfg | Add-Member -Force publishMode 'normal'
+  Assert 'publish mode normal is not held' (-not (Test-PublishHold))
+  $cfg | Add-Member -Force publishMode $null
+  Assert 'publish mode unset is not held' (-not (Test-PublishHold))
+  $cfg | Add-Member -Force publishMode 'hold'
+  Assert 'publish mode hold is held' (Test-PublishHold)
 } catch { Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $script:fails++ }
 finally { Set-Location $env:TEMP; Remove-Item -Recurse -Force $Bot -ErrorAction SilentlyContinue }
 Write-Host "unit tests: $script:fails failure(s)"

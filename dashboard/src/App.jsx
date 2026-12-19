@@ -240,17 +240,28 @@ function PrimaryCoder() {
   useEffect(() => { load(); }, []);
   if (!d) return null;
   const bench = Object.fromEntries((d.bench || []).map(b => [b.model, b]));
+  const hold = d.publishMode === 'hold';
   const pick = async e => {
     const model = e.target.value; setMsg('Saving…');
     const r = await fetch('/api/primary-coder', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }).catch(() => null);
     setMsg(r?.ok ? 'Saved. Applies from the next fix attempt.' : 'Could not save.'); load();
   };
+  const togglePublish = async () => {
+    const mode = hold ? 'normal' : 'hold'; setMsg('Saving…');
+    const r = await fetch('/api/publish-mode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) }).catch(() => null);
+    setMsg(r?.ok ? (mode === 'hold' ? 'Publishing on hold from the next run.' : 'Publishing resumed from the next run.') : 'Could not save.'); load();
+  };
   return (
     <div className="primary-coder">
       <label htmlFor="primary-coder">First coder</label>
-      <select id="primary-coder" value={d.primary || d.coders[0] || ''} onChange={pick}>
-        {d.coders.map(m => <option key={m} value={m}>{m.replace(/^agy:/, '')}{bench[m] ? `  (benchmark ${bench[m].passed}, ${bench[m].seconds}s)` : ''}</option>)}
-      </select>
+      <div className="primary-coder-row">
+        <select id="primary-coder" value={d.primary || d.coders[0] || ''} onChange={pick}>
+          {d.coders.map(m => <option key={m} value={m}>{m.replace(/^agy:/, '')}{bench[m] ? `  (benchmark ${bench[m].passed}, ${bench[m].seconds}s)` : ''}</option>)}
+        </select>
+        <button type="button" className="btn" aria-pressed={hold} onClick={togglePublish}>
+          {hold ? 'Publishing on hold' : 'Hold PRs'}
+        </button>
+      </div>
       <span className="hint" role="status">{msg || `The others are tried next if it fails: ${d.coders.filter(m => m !== (d.primary || d.coders[0])).map(m => m.replace(/^agy:/, '')).join(', ')}`}</span>
     </div>
   );
@@ -394,6 +405,7 @@ function Dashboard() {
         </div>
         {st && <div className="health">
           <span className="item"><span className={'dot ' + (err ? 'bad' : 'good')} />{err ? 'Dashboard offline' : 'Live'}</span>
+          {st.config?.publishMode === 'hold' && <span className="item paused"><CirclePause size={15} aria-hidden="true" />Publishing on hold</span>}
           {st.pipeline?.pause && <a className="item paused" href={st.pipeline.pause.url} target="_blank" rel="noreferrer" title={st.pipeline.pause.why}><TriangleAlert size={15} aria-hidden="true" />Paused until {dayHm(st.pipeline.pause.until)}: {st.pipeline.pause.why}</a>}
           <span className="item"><CalendarClock size={15} aria-hidden="true" />Scheduler {st.task ? (running ? 'running' : 'ready') : 'missing'}</span>
           <span className="item"><Cpu size={15} aria-hidden="true" /><span className={'dot ' + (st.ollama?.up ? 'good' : 'bad')} />Ollama {st.ollama?.up ? st.ollama.version : 'down'}</span>

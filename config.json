@@ -167,6 +167,7 @@
     "agyReserveWeeklyPct": 5,
     "agyReserveShortPct": 1,
     "primaryCoder": "agy:Gemini Helium (High)",
+    "publishMode": "normal",
     "coders": [
         "qwen3.5:9b",
         "agy:Gemini Helium (High)"
