@@ -398,10 +398,15 @@ function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPat
   if ($model -like 'agy:*') { return Invoke-AgyCoder $model.Substring(4) $promptFile $workPath $outFile }
   $allowed = 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git:*)', 'Bash(python:*)', 'Bash(pip:*)', 'Bash(.venv/Scripts/python:*)',
     'Bash(.venv/Scripts/python.exe:*)', 'Bash(.venv/Scripts/pip:*)', 'Bash(.venv/Scripts/pytest:*)', 'Bash(ls:*)', 'Bash(cat:*)',
-    'Bash(head:*)', 'Bash(tail:*)', 'Bash(rg:*)', 'Bash(grep:*)', 'Bash(find:*)', 'Bash(cd:*)', 'Bash(pwd)', 'Bash(npm:*)', 'Bash(npx:*)', 'Bash(node:*)', 'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(go:*)', 'Bash(gofmt:*)', 'Bash(cargo:*)', 'Bash(rustc:*)', 'Bash(dotnet:*)', 'Bash(java:*)', 'Bash(mvn:*)', 'Bash(./mvnw:*)', 'Bash(mvnw.cmd:*)', 'Bash(gradle:*)', 'Bash(./gradlew:*)', 'Bash(gradlew.bat:*)', 'Bash(ruby:*)', 'Bash(bundle:*)', 'Bash(rake:*)', 'Bash(gem:*)', 'Bash(php:*)', 'Bash(composer:*)', 'Bash(vendor/bin/phpunit:*)'
+    'Bash(head:*)', 'Bash(tail:*)', 'Bash(rg:*)', 'Bash(grep:*)', 'Bash(find:*)', 'Bash(cd:*)', 'Bash(pwd)', 'Bash(npm:*)', 'Bash(npx:*)', 'Bash(node:*)', 'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(go:*)', 'Bash(gofmt:*)', 'Bash(cargo:*)', 'Bash(rustc:*)', 'Bash(dotnet:*)', 'Bash(java:*)', 'Bash(mvn:*)', 'Bash(./mvnw:*)', 'Bash(mvnw.cmd:*)', 'Bash(gradle:*)', 'Bash(./gradlew:*)', 'Bash(gradlew.bat:*)', 'Bash(ruby:*)', 'Bash(bundle:*)', 'Bash(rake:*)', 'Bash(gem:*)', 'Bash(php:*)', 'Bash(composer:*)', 'Bash(vendor/bin/phpunit:*)', 'Bash(./.venv/Scripts/python:*)', 'Bash(./.venv/Scripts/python.exe:*)', 'Bash(./.venv/Scripts/pip:*)', 'Bash(./.venv/Scripts/pytest:*)',
+    'Bash(.venv\\Scripts\\python:*)', 'Bash(.venv\\Scripts\\python.exe:*)', 'Bash(.venv\\Scripts\\pip:*)', 'Bash(.venv\\Scripts\\pytest:*)', 'Bash(python3:*)', 'Bash(pytest:*)',
+    'Bash(mkdir:*)', 'Bash(touch:*)', 'Bash(echo:*)', 'Bash(wc:*)', 'Bash(sort:*)', 'Bash(uniq:*)', 'Bash(diff:*)', 'Bash(sed:*)', 'Bash(awk:*)', 'Bash(which:*)',
+    # PowerShell only for this project's own check scripts (self-work); any other powershell command stays refused
+    'Bash(powershell -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1:*)', 'Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1:*)',
+    'Bash(powershell -NoProfile -ExecutionPolicy Bypass -File tests/unit.ps1:*)', 'Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/unit.ps1:*)'
   # rtk is denied: on 2026-12-19 a local model ran an rtk command that installed rtk-proxy and rewired ~/.claude/settings.json
   $denied = 'Bash(git push:*)', 'Bash(git remote:*)', 'Bash(git config:*)', 'Bash(gh:*)', 'Bash(rtk:*)', 'Bash(rtk-proxy:*)',
-    'Bash(claude:*)', 'Bash(ollama:*)', 'Bash(curl:*)', 'Bash(powershell:*)', 'Bash(pwsh:*)', 'Bash(cmd:*)', 'Bash(setx:*)', 'Bash(reg:*)',
+    'Bash(claude:*)', 'Bash(ollama:*)', 'Bash(curl:*)', 'Bash(pwsh:*)', 'Bash(cmd:*)', 'Bash(Remove-Item:*)', 'Bash(rm -rf:*)', 'Bash(xargs:*)', 'Bash(setx:*)', 'Bash(reg:*)',
     'Bash(schtasks:*)', 'Bash(winget:*)', 'WebFetch', 'WebSearch'
   # explicit --settings outranks ~/.claude/settings.json, so a global ANTHROPIC_BASE_URL cannot hijack local sessions
   $argList = @('--bare', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', $model, '--max-turns', [string]$cfg.localMaxTurns,
