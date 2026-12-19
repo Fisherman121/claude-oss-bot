@@ -160,6 +160,46 @@ function Test-FixGate([string]$path, [string]$base, [string]$size, $issue) {
   return ''
 }
 
+# One automatic attempt to fix a failing CI check on our open PR: read the failed job logs, let the first available
+# coder decide whether our change caused it and fix it, then push to the PR branch. Unrelated failures only alert.
+function Invoke-CiFix($p, $fails, [string]$base) {
+  $ErrorActionPreference = 'Continue'
+  $names = (@($fails | ForEach-Object { if ($_.name) { $_.name } else { $_.context } }) | Select-Object -Unique) -join ', '
+  $ids = @($fails | ForEach-Object { if ([string]$(if ($_.detailsUrl) { $_.detailsUrl } else { $_.targetUrl }) -match '/actions/runs/(\d+)') { $Matches[1] } } | Select-Object -Unique | Select-Object -First 2)
+  if (-not $ids.Count) { Write-Log "CI failing on $($p.url) ($names) outside GitHub Actions; can't read logs."; Send-Alert "CI failing: $($p.repo)" "Failing: $names (external CI, logs not readable by the bot)." $p.url 'default' 'warning'; return }
+  $logs = @(); foreach ($id in $ids) { $t = Invoke-Gh run view $id -R $p.repo --log-failed; if ($t) { $ls = @($t -split "`n"); $logs += ($ls | Select-Object -Last 120) -join "`n" } }
+  $logText = ($logs -join "`n----`n"); if ($logText.Length -gt 14000) { $logText = $logText.Substring($logText.Length - 14000) }
+  if (-not $logText) { Write-Log "CI failing on $($p.url) ($names); no logs available yet."; return }
+  $order = Get-CoderOrder 'small'
+  if (-not $order.Count) { Write-Log "CI failing on $($p.url); no coder available to fix it."; return }
+  $repoName = $p.repo.Split('/')[1]; $path = Join-Path $WorkDir "ci-$repoName-$(($p.url -split '/')[-1])"
+  Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue
+  & git clone --quiet --depth 30 --branch $p.branch "https://github.com/$ghUser/$repoName.git" $path 2>$null
+  if ($LASTEXITCODE -ne 0) { Write-Log "CI fix: could not clone the PR branch of $($p.url)."; return }
+  & git -C $path remote add upstream "https://github.com/$($p.repo).git" 2>$null; & git -C $path fetch --quiet --depth 30 upstream $base 2>$null
+  Set-GitIdentity $path
+  $lang = Invoke-Gh repo view $p.repo --json primaryLanguage --jq .primaryLanguage.name
+  $script:curRepo = $p.repo; $script:curLang = [string]$lang; $script:curSource = 'ci-fix'
+  $setup = Invoke-ProjectSetup ([string]$lang) $path (Join-Path $RunDir "ci-setup-$repoName.log")
+  $pf = Join-Path $RunDir "ci-fix-$repoName.md"
+  [IO.File]::WriteAllText($pf, (Expand-Template 'CI_FIX.md' @{ PR_URL = $p.url; REPO = $p.repo; BRANCH = $p.branch; BASE = $base; CHECKS = $names; LOGS = $logText }) + "`n$setup", $utf8)
+  $head0 = & git -C $path rev-parse HEAD 2>$null
+  Write-Log "CI fix: $($order[0]) looking at failing checks ($names) on $($p.url)..."
+  $null = Invoke-LocalCoder $order[0] $pf $path (Join-Path $RunDir "ci-fix-$repoName.json")
+  $r = $null; $rf = Join-Path $path 'BOT_RESULT.json'; if (Test-Path $rf) { try { $r = Get-Content $rf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}; Remove-Item $rf -Force }
+  $newCommits = [int](& git -C $path rev-list --count "$head0..HEAD" 2>$null)
+  Add-Ledger @{ ev = 'ci_fix'; repo = $p.repo; url = $p.url; related = [bool]$r.related; ok = [bool]$r.ok; commits = $newCommits; model = $order[0] }
+  if ($r -and $r.related -and $r.ok -and $newCommits -gt 0) {
+    & git -C $path push --quiet origin "HEAD:$($p.branch)" 2>$null
+    if ($LASTEXITCODE -eq 0) { Write-Log "CI fix pushed to $($p.url): $($r.summary)"; Send-Alert "CI fix pushed: $($p.repo)" ([string]$r.summary) $p.url 'default' 'wrench' }
+    else { Write-Log "CI fix: push to $($p.branch) failed." }
+  } elseif ($r -and -not $r.related) {
+    Write-Log "CI failure on $($p.url) looks unrelated to our change: $($r.summary)"
+    Send-Alert "CI failing (unrelated?): $($p.repo)" "Failing: $names. The coder thinks it isn't caused by this PR: $($r.summary)" $p.url 'default' 'warning'
+  } else { Write-Log "CI fix: no fix for $($p.url) ($(if ($r) { $r.summary } else { 'no result' }))."; Send-Alert "CI failing: $($p.repo)" "Failing: $names. The automatic fix didn't work; it may need you." $p.url 'high' 'warning' }
+  Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue
+}
+
 # Kill switch: a maintainer calling our PRs spam pauses the whole bot (logs/pause.json) until the owner looks.
 function Get-BotPause { $f = Join-Path $LogDir 'pause.json'; if (Test-Path $f) { try { $p = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json; if ([datetime]::Parse([string]$p.until) -gt (Get-Date)) { return $p } } catch {} }; return $null }
 function Set-BotPause([string]$why, [string]$url) {
@@ -175,6 +215,9 @@ function Get-CoderOrder([string]$size) {
   if (-not ($primary -and $all -contains $primary)) { $primary = '' }
   $rest = @($all | Where-Object { $_ -ne $primary })
   $order = @(@($primary | Where-Object { $_ }) + @($rest | Where-Object { $_ -like 'agy:*' }) + @($rest | Where-Object { $_ -notlike 'agy:*' -and $cfg.localCodersEnabled }))
+  # A/B test: when the first coder is one of coderAbVariants, a random variant codes this fix (compare in the ledger)
+  $ab = @($cfg.coderAbVariants | Where-Object { $_ })
+  if ($ab.Count -gt 1 -and $order.Count -and $ab -contains $order[0]) { $order = @(($ab | Get-Random)) + @($order | Select-Object -Skip 1 | Where-Object { $ab -notcontains $_ }) }
   if (@($order | Where-Object { $_ -like 'agy:*' }).Count) {
     $aq = Get-AgyQuota
     if ($aq -and $aq.paused) { $order = @($order | Where-Object { $_ -notlike 'agy:*' }) }
@@ -468,6 +511,18 @@ function Add-ModelLog([string]$model, [string]$task, [string]$prompt, [string]$r
 }
 # Category success estimate, used to search, vet and code the most promising areas first.
 # weight = (prior*K + approved reviews + 2*merged PRs) / (K + candidates tried): starts at the prior, learns from results.
+# Random draws for Thompson sampling (Marsaglia-Tsang gamma; beta = x/(x+y)).
+function Get-GammaSample([double]$k) {
+  if ($k -lt 1) { return (Get-GammaSample ($k + 1)) * [math]::Pow((Get-Random -Minimum 1e-12 -Maximum 1.0), 1 / $k) }
+  $d = $k - 1 / 3; $c = 1 / [math]::Sqrt(9 * $d)
+  while ($true) {
+    do { $x = [math]::Sqrt(-2 * [math]::Log((Get-Random -Minimum 1e-12 -Maximum 1.0))) * [math]::Cos(2 * [math]::PI * (Get-Random -Minimum 0.0 -Maximum 1.0)); $v = 1 + $c * $x } while ($v -le 0)
+    $v = $v * $v * $v; $u = Get-Random -Minimum 1e-12 -Maximum 1.0
+    if ([math]::Log($u) -lt 0.5 * $x * $x + $d - $d * $v + $d * [math]::Log($v)) { return $d * $v }
+  }
+}
+function Get-BetaSample([double]$a, [double]$b) { $x = Get-GammaSample $a; $y = Get-GammaSample $b; return $x / ($x + $y) }
+
 function Get-CategoryWeights {
   $strength = [double]$cfg.categoryPriorStrength; $w = @{}; $stats = @{}   # (PowerShell names ignore case: no $K next to a loop $k)
   foreach ($c in @($cfg.categories) + @([pscustomobject]@{ id = 'general'; name = 'General (language search)'; prior = $cfg.generalPrior })) { $stats[$c.id] = @{ name = $c.name; prior = [double]$c.prior; tried = 0; approved = 0; merged = 0; closed = 0; prs = 0 } }
@@ -479,9 +534,19 @@ function Get-CategoryWeights {
   $repoCat = @{}; foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -ErrorAction SilentlyContinue)) { try { $e = $l | ConvertFrom-Json; if ($e.repo -and $e.cat) { $repoCat[[string]$e.repo] = [string]$e.cat } } catch {} }
   foreach ($p in @((Read-State).prs)) {
     $c = if ($p.cat) { [string]$p.cat } else { $repoCat[[string]$p.repo] }; if (-not $c -or -not $stats.ContainsKey($c)) { continue }
-    if ($p.state -eq 'MERGED') { $stats[$c].merged++ } elseif ($p.state -eq 'CLOSED') { $stats[$c].closed++ } }
-  # a merge counts double; a PR closed unmerged counts as two more unsuccessful tries
-  foreach ($cid in @($stats.Keys)) { $x = $stats[$cid]; $w[$cid] = [math]::Round(($x.prior * $strength + $x.approved + 2 * $x.merged) / ($strength + $x.tried + 2 * $x.closed), 3); $x.weight = $w[$cid] }
+    if ($p.state -eq 'MERGED') { $stats[$c].merged++ } elseif ($p.state -eq 'CLOSED') { $stats[$c].closed++ }
+    elseif ($p.state -eq 'OPEN' -and [int]$p.fbCount -eq 0 -and [datetime]::Parse([string]$p.at) -lt (Get-Ist).AddDays(-14)) { $stats[$c].stale = 1 + [int]$stats[$c].stale } }
+  # Thompson sampling: Beta(successes, failures) per category from real outcomes (merges; closed and ignored PRs),
+  # with small weights for Claude approvals and failed coding attempts. Each run draws once per category, so weaker
+  # categories still get turns while evidence is thin; with categoryExploreShare probability the least-tried one goes first.
+  foreach ($cid in @($stats.Keys)) {
+    $x = $stats[$cid]
+    $a = $x.prior * $strength + $x.merged + 0.3 * $x.approved
+    $b = (1 - $x.prior) * $strength + $x.closed + 0.5 * [int]$x.stale + 0.15 * [math]::Max(0, $x.tried - $x.approved)
+    $x.weight = [math]::Round($a / ($a + $b), 3); $x.draw = [math]::Round((Get-BetaSample $a $b), 3); $w[$cid] = $x.draw }
+  if ((Get-Random -Minimum 0.0 -Maximum 1.0) -lt [double]$cfg.categoryExploreShare) {
+    $least = @($stats.Keys | Sort-Object { $stats[$_].tried }, { Get-Random })[0]
+    $w[$least] = 1.0; $stats[$least].draw = 1.0; $stats[$least].explore = $true }
   try { [IO.File]::WriteAllText((Join-Path $LogDir 'categories.json'), ($stats | ConvertTo-Json -Depth 4), $utf8) } catch {}
   return $w
 }
@@ -779,6 +844,31 @@ try {
     Set-WindowOutcome $state $win 'followup' $needs.url
     $script:progress = $true; exit 0
   }
+  # ---------- PR lifecycle: one automatic CI fix, a single ping after pingAfterDays of silence, close at staleCloseDays ----------
+  $ciFixDone = $false
+  foreach ($p in @($openPrs | Where-Object { $_.state -eq 'OPEN' })) {
+    $v = Invoke-GhJson pr view $p.url --json 'statusCheckRollup,mergeable,baseRefName,createdAt'
+    if (-not $v) { continue }
+    $ageD = ((Get-Date).ToUniversalTime() - [datetime]::Parse([string]$v.createdAt).ToUniversalTime()).TotalDays
+    # deploy previews, coverage and CLA checks often fail for outside contributors regardless of the code: ignored here
+    $fails = @($v.statusCheckRollup | Where-Object { $_ -and (@('FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE') -contains [string]$_.conclusion -or @('FAILURE', 'ERROR') -contains [string]$_.state) -and "$($_.name) $($_.context) $($_.workflowName)" -notmatch '(?i)vercel|netlify|cloudflare pages|deploy|preview|codecov|coveralls|sonar|\bcla\b|license/cla|easycla|dco' })
+    $p | Add-Member -Force ci $(if ($fails.Count) { 'failing' } elseif (@($v.statusCheckRollup).Count) { 'passing or pending' } else { 'none' })
+    if ($fails.Count -and $ageD -ge 0.01 -and -not $p.ciFixTried -and -not $ciFixDone -and -not $DryRun) {
+      $ciFixDone = $true; $p | Add-Member -Force ciFixTried $true; Save-State $state
+      Invoke-CiFix $p $fails ([string]$v.baseRefName); $script:progress = $true
+    }
+    if ($DryRun -or [int]$p.fbCount -gt 0) { continue }   # maintainers engaged: the follow-up stage owns it
+    if ($ageD -ge [double]$cfg.staleCloseDays) {
+      $f = Join-Path $RunDir 'close.md'; [IO.File]::WriteAllText($f, [string]$cfg.staleCloseText, $utf8)
+      Invoke-Gh pr comment $p.url --body-file $f | Out-Null
+      if (Invoke-Gh pr close $p.url) { $p | Add-Member -Force selfClosed $true; Write-Log "Closed stale PR $($p.url) after $([int]$ageD) days without a maintainer reply."; Send-Alert "Closed stale PR: $($p.repo)" "No maintainer reply in $([int]$ageD) days; closed to free a slot." $p.url 'low' 'broom' }
+    } elseif ($ageD -ge [double]$cfg.pingAfterDays -and -not $p.pinged -and -not $fails.Count -and [string]$v.mergeable -ne 'CONFLICTING' -and @('Saturday', 'Sunday') -notcontains [string](Get-Ist).DayOfWeek) {
+      $f = Join-Path $RunDir 'ping.md'; [IO.File]::WriteAllText($f, [string]$cfg.pingText, $utf8)
+      if (Invoke-Gh pr comment $p.url --body-file $f) { $p | Add-Member -Force pinged ((Get-Ist).ToString('s')); Write-Log "Pinged $($p.url) after $([int]$ageD) quiet days." }
+    }
+  }
+  Save-State $state
+
   $canPublish = $true
   if ($openPrs.Count -ge $cfg.maxOpenBotPRs) { $canPublish = $false; Write-Log 'Open-PR cap reached; fixes will queue until some PRs are merged/closed.' }
   # daily ramp cap (account safety while the merge rate is unproven)
@@ -819,8 +909,7 @@ try {
   }
   function Open-Pr($res, [string]$kind, [string]$model) {
     $base = [string]$res.baseBranch
-    $by = if ($model -like 'agy:*') { "an AI coding agent ($($model.Substring(4)))" } elseif ($model) { "an AI coding agent ($model)" } else { 'an AI coding agent' }
-    $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>AI disclosure: written by $by, reviewed by a second model (Claude) and tested locally with ``$($res.testsRun)``, then opened automatically from my account. I get every comment and stay responsible for it; first replies may be automated. Happy to revise, or close it if it isn't wanted. If you'd rather not receive AI-written PRs, say so and I won't send more here.</sub>" }
+    $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>This pull request was prepared with AI assistance and tested locally with ``$($res.testsRun)``. Happy to revise it, or feel free to close it if it is not wanted.</sub>" }
     $bodyFile = Join-Path $RunDir "pr-body-$($res.issue).md"; [IO.File]::WriteAllText($bodyFile, ([string]$res.body + $footer), $utf8)
     $forkOwner = ([string]$res.fork).Split('/')[0]
     $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title (([string]$res.title).Replace('"', "'")) --body-file $bodyFile

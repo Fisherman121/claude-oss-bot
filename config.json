@@ -226,12 +226,12 @@
     "invitedBonus": 10,
     "friendlyBonus": 6,
     "gateSmall": {
-        "lines": 60,
-        "files": 3
+        "lines": 120,
+        "files": 4
     },
     "gateMedium": {
-        "lines": 150,
-        "files": 5
+        "lines": 300,
+        "files": 8
     },
     "inviteSearchPhrases": [
         "PR welcome",
@@ -243,5 +243,14 @@
         "would accept a PR",
         "feel free to open a PR",
         "feel free to submit a PR"
-    ]
+    ],
+    "pingAfterDays": 7,
+    "staleCloseDays": 21,
+    "categoryExploreShare": 0.2,
+    "coderAbVariants": [
+        "agy:Gemini Helium (High)",
+        "agy:Gemini Helium (Medium)"
+    ],
+    "pingText": "Hi! Just a gentle bump on this one. Happy to adjust anything, or feel free to close it if it isn't needed.",
+    "staleCloseText": "Closing this to keep your PR queue tidy, since it hasn't had any activity for a while. Feel free to reopen it if it's still useful. Thanks!"
 }
