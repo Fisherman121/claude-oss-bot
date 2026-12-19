@@ -281,3 +281,47 @@ pre.out, .io pre { margin: 6px 0 0; padding: 8px 10px; background: var(--shelf);
 
 .health .paused { color: var(--bad); font-weight: 600; text-decoration: none; white-space: normal; }
 .health .paused svg { color: var(--bad); }
+
+/* ---------- self-work panel ---------- */
+.self h3 { font-size: 13px; font-weight: 600; margin: 14px 0 6px; }
+.self .small, .small { font-size: 12.5px; }
+.self-status { margin: 4px 0 10px; font-size: 13.5px; }
+.self-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 8px 28px; }
+.self-list { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.self-list li { padding: 4px 0; border-bottom: 1px solid var(--rule); }
+.self-add { display: flex; gap: 8px; margin-top: 10px; }
+.self-add input { flex: 1; border: 1px solid var(--rule-strong); border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 13px; background: var(--sheet); }
+.btn.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+.btn.primary:disabled { opacity: .55; }
+
+/* ---------- IDE window ---------- */
+.ide { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.ide-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--rule); font-size: 13px; background: var(--shelf); }
+.ide-cols { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px minmax(0, 1fr) minmax(300px, 30%); }
+.ide-explorer { overflow: auto; border-right: 1px solid var(--rule); background: #fbfaf7; padding: 6px 0 16px; font-size: 12.5px; }
+.ide-h { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); padding: 10px 12px 4px; }
+.ide-none { padding: 4px 12px; font-size: 12.5px; }
+.ide-explorer summary { cursor: pointer; padding: 2px 10px; color: var(--ink-2); font-family: var(--mono); font-size: 12px; list-style-position: inside; }
+.ide-file { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; border: 0; background: none; padding: 2px 10px; font-family: var(--mono); font-size: 12px; color: var(--ink); cursor: pointer; }
+.ide-file span:first-of-type { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.ide-file:hover { background: var(--shelf); }
+.ide-file.cur { background: var(--info-bg); }
+.ide-file.chg { color: var(--warn); }
+.ide-file .add { color: var(--good); } .ide-file .del { color: var(--bad); }
+.dot-chg { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex: none; }
+.ide-editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ide-tabs { display: flex; overflow-x: auto; border-bottom: 1px solid var(--rule); background: var(--shelf); min-height: 33px; }
+.ide-tab { display: flex; align-items: center; border-right: 1px solid var(--rule); font-family: var(--mono); font-size: 12px; }
+.ide-tab button { border: 0; background: none; padding: 7px 4px 7px 12px; cursor: pointer; color: var(--ink-2); }
+.ide-tab button.x { padding: 7px 8px 7px 2px; }
+.ide-tab.cur { background: var(--sheet); box-shadow: inset 0 2px 0 var(--ink); }
+.ide-tab.cur button { color: var(--ink); }
+.ide-tab.chg button:first-child::after { content: ' ●'; color: var(--warn); }
+.ide-code { flex: 1; overflow: auto; font-size: 12.5px; line-height: 1.6; background: var(--sheet); padding: 4px 0 24px; }
+.cl { display: flex; white-space: pre; }
+.cl .ln { flex: none; width: 52px; text-align: right; padding-right: 14px; color: #a09a90; user-select: none; }
+.cl .tx { flex: 1; padding-right: 16px; }
+.cl.add { background: #e6f4ec; } .cl.add .ln { color: var(--good); box-shadow: inset 3px 0 0 var(--good); }
+.cl.remb { box-shadow: inset 0 2px 0 var(--bad); }
+.ide-status { border-top: 1px solid var(--rule); background: var(--shelf); padding: 4px 12px; font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ide-agent { overflow: auto; border-left: 1px solid var(--rule); padding: 10px 12px 16px; }
