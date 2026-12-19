@@ -97,6 +97,7 @@ function pipeline() {
   const vetted = nums(/Vetted (\d+) repos.*?; (\d+) candidate issues/);
   const coder = nums(/[Cc]oder: (\S+(?: \S+)*?) finished in (\d+)s.*ok=(True|False)/);
   const reviews = t.filter(l => /Reviewer: Claude reviewing|Claude fallback: model=/.test(l)).length;
+  const approved = t.filter(l => /Review: approved /.test(l)).length;
   const prs = t.filter(l => /PR opened: /.test(l)).length;
   // what is happening right now: last line of the newest real run
   let current = null;
@@ -112,10 +113,15 @@ function pipeline() {
   for (const l of read(path.join(BOT, 'ledger.jsonl'), '').split(/\r?\n/)) {
     try { const e = JSON.parse(l); if (e.ev !== 'coder') continue; const c = coders[e.model] ||= { tries: 0, ok: 0, seconds: 0 }; c.tries++; if (e.ok) c.ok++; c.seconds += e.seconds || 0; } catch { }
   }
+  const pool = n => { const v = json(path.join(BOT, n + '.json'), []); return (Array.isArray(v) ? v : [v]).filter(Boolean).map(x => ({ repo: x.repo, issue: x.issue, title: x.title, model: x.model, at: x.at })); };
+  let reviewsHour = 0;
+  const hourAgo = new Date(Date.now() + 5.5 * 3600e3 - 3600e3).toISOString().slice(0, 19);
+  for (const l of tail(path.join(BOT, 'ledger.jsonl'), 300)) { try { const e = JSON.parse(l); if (e.ev === 'review_session' && String(e.at) > hourAgo) reviewsHour++; } catch { } }
   return {
+    pending: pool('pending'), ready: pool('ready'), reviewsHour,
     today, runs, candidates: sum(vetted, 2), reposVetted: sum(vetted, 1),
     coderTries: coder.length, coderOk: coder.filter(m => m[3] === 'True').length,
-    reviews, prs, current, lastEnd: lastEnd || null,
+    reviews, approved, prs, current, lastEnd: lastEnd || null,
     geminiLimitedAt: gem ? gem.slice(0, 19).replace(' ', 'T') + '+05:30' : null,
     coders: Object.keys(coders).length ? coders : coderStatsFromLog(lines),
   };

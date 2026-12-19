@@ -30,3 +30,6 @@ Thumbs.db
 __pycache__/
 .pytest_cache/
 .venv/
+
+pending.json
+ready.json
