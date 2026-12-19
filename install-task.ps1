@@ -29,3 +29,15 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -S
 $t = Get-ScheduledTask -TaskName $taskName
 "Registered '$taskName' (state: $($t.State)). Next run: $((Get-ScheduledTaskInfo -TaskName $taskName).NextRunTime)"
 
+
+# Dashboard (http://localhost:7777): starts at logon; a 5-minute trigger restarts it if it ever stops.
+# Headless conhost: no console window, so it cannot be closed by accident.
+$node = (Get-Command node.exe).Source
+$dAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" -Argument "--headless `"$node`" server.js" -WorkingDirectory "$bot\dashboard"
+$dTriggers = @((New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"),
+  (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)))
+$dSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'ClaudeOssBotDashboard' -Action $dAction -Trigger $dTriggers -Settings $dSettings -Principal $principal `
+  -Description 'OSS bot dashboard on http://localhost:7777' -Force | Out-Null
+"Registered 'ClaudeOssBotDashboard' (http://localhost:7777)."
