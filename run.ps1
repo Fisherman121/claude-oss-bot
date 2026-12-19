@@ -719,6 +719,50 @@ function Get-LintFindings([string]$lang, [string]$path, [string]$logBase) {
   return $null
 }
 
+# Recent git history of planner-selected files (and named functions) so the coder avoids undoing deliberate fixes.
+function Get-FileHistory([string]$path, $files, [string]$issueText = '') {
+  try {
+    $ErrorActionPreference = 'Continue'
+    if (-not $path -or -not (Test-Path -LiteralPath (Join-Path $path '.git'))) { return '' }
+    $root = [IO.Path]::GetFullPath($path).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $targets = @($files | Where-Object { $_ } | ForEach-Object { (([string]$_).Trim() -replace '\\', '/') -replace '^\./', '' } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 4)
+    if (-not $targets.Count) { return '' }
+    $skip = @('if', 'for', 'while', 'switch', 'catch', 'with', 'get', 'set', 'constructor', 'return', 'new', 'typeof', 'sizeof', 'super')
+    $names = @([regex]::Matches($issueText, '`([A-Za-z_][A-Za-z0-9_]{2,})(?:\(\))?`|\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(|\b([a-z][a-z0-9]*_[a-z0-9_]+)\b|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b|\b([a-z]+[A-Z][A-Za-z0-9]*)\b') |
+      ForEach-Object { foreach ($g in 1..5) { if ($_.Groups[$g].Success) { $_.Groups[$g].Value; break } } } |
+      Where-Object { $_ -and $skip -notcontains $_.ToLower() } | Select-Object -Unique)
+    $lines = @()
+    foreach ($f in $targets) {
+      $full = [IO.Path]::GetFullPath((Join-Path $path $f))
+      if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+      $log = @(& git -C $path log -n 5 '--format=%h %ad %s' --date=short -- $f 2>$null | Where-Object { $_ })
+      if ($LASTEXITCODE -ne 0 -or -not $log.Count) { continue }
+      $lines += "${f}:"
+      $lines += @($log | ForEach-Object { "  $_" })
+      if ($names.Count) {
+        $text = [IO.File]::ReadAllText($full)
+        $fnHits = 0
+        foreach ($fn in $names) {
+          if ($fnHits -ge 2) { break }
+          $esc = [regex]::Escape($fn)
+          $defRx = "(?m)^\s*(?:(?:export|public|private|protected|static|async|override|virtual|inline|pub(?:\([^)]*\))?)\s+)*(?:def|function|func(?:\s*\([^)]*\))?|fn|sub)\s+$esc\b|^\s*(?:async\s+)?$esc\s*\([^)]*\)\s*(?::\s*[^;{]+)?\s*\{|^\s*(?:export\s+)?(?:const|let|var)\s+$esc\s*="
+          if ($text -notmatch $defRx) { continue }
+          $fnLog = @(& git -C $path log -n 3 -L ":${fn}:${f}" '--format=%h %s' --no-patch 2>$null | Where-Object { $_ })
+          if ($LASTEXITCODE -eq 0 -and $fnLog.Count) {
+            $lines += "  function ${fn}:"
+            $lines += @($fnLog | ForEach-Object { "    $_" })
+            $fnHits++
+          }
+        }
+      }
+    }
+    if (-not $lines.Count) { return '' }
+    $out = @('Recent history of the files you will touch: do not undo deliberate fixes') + $lines
+    if ($out.Count -gt 40) { $out = @($out | Select-Object -First 40) }
+    return ($out -join "`n")
+  } catch { return '' }
+}
+
 function Expand-Template([string]$name, [hashtable]$vars) {
   $t = Get-Content (Join-Path $Bot $name) -Raw -Encoding UTF8
   foreach ($k in $vars.Keys) { $t = $t.Replace("{{$k}}", [string]$vars[$k]) }
@@ -1290,7 +1334,7 @@ try {
     $script:curRepo = $cand.repo; $script:curLang = $cand.language; $script:curSource = 'issue'; $script:curCat = [string]$cand.cat
     # free planning pass: where to change what; also a cheap feasibility gate before spending coder time
     $plan = Get-FixPlan $cand $body $path
-    $planText = ''
+    $planText = ''; $historyText = ''
     if ($plan) {
       Add-Ledger @{ ev = 'plan'; run = $runId; repo = $cand.repo; issue = $cand.issue; lang = $cand.language; feasible = [bool]$plan.feasible; est = $plan.estChangedLines; source = [string]$cand.source; velocity = $cand.velocity }
       if ($plan.feasible -eq $false) {
@@ -1300,10 +1344,11 @@ try {
       }
       $planText = "PLANNER NOTES (an automated first look; verify against the code, it can be wrong):`n- Likely files: $((@($plan.targetFiles) | Select-Object -First 6) -join ', ')`n- Root cause: $($plan.rootCause)`n- Plan: $($plan.editPlan)`n- Suggested test command: $($plan.testCmd)"
       Write-Log "Planner: $((@($plan.targetFiles) | Select-Object -First 3) -join ', ') (~$($plan.estChangedLines) lines)."
+      $historyText = Get-FileHistory $path @($plan.targetFiles) "$($cand.title)`n$body"
     }
     $setupNote = Invoke-ProjectSetup $cand.language $path (Join-Path $RunDir "setup-$($cand.issue).log")
     $lr = Join-Path $RunDir "local-result-$($cand.issue).json"
-    $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; PLAN = $planText; PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
+    $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; PLAN = $planText; HISTORY = $historyText; PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
     $lpf = Join-Path $RunDir "local-prompt-$($cand.issue).md"; [IO.File]::WriteAllText($lpf, $lp, $utf8)
     $ok = $false; $usedModel = $null
     Write-Log "Coder order (size=$(if($sz){$sz}else{'?'})): $($coderOrder -join ' -> ')"
@@ -1409,7 +1454,7 @@ try {
       $ErrorActionPreference = 'Stop'
       $lr = Join-Path $RunDir 'local-result-proactive.json'
       $body = "A static analyser ($tool) reported these possible defects on the default branch. For each one, decide whether it is a REAL bug (it would fail or misbehave at runtime). Fix only the real ones, minimally; leave false positives (e.g. names defined dynamically, intentional patterns, environment/config problems) untouched and mention them in your summary. If none are real, set ok=false.`n`n$list"
-      $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); PLAN = ''; PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
+      $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); PLAN = ''; HISTORY = ''; PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
       $lp = $lp.Replace('ISSUE #0 in', 'TASK in').Replace(' (#0)', '')
       $lpf = Join-Path $RunDir 'local-prompt-proactive.md'; [IO.File]::WriteAllText($lpf, $lp, $utf8)
       $defBranch = $repoInfo[$r].defaultBranch

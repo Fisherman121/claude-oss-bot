@@ -5,7 +5,7 @@ $Root = Split-Path $PSScriptRoot -Parent
 $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'run.ps1'), [ref]$null, [ref]$e)
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
-  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert'
+  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Get-FileHistory', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -78,10 +78,34 @@ try {
   Assert 'gate rejects an oversized small fix' ((Test-FixGate $g 'main' 'small' $iss) -match 'changed lines')
   Assert 'gate allows the same size for a medium issue' (-not (Test-FixGate $g 'main' 'medium' $iss))
 
+  # --- file history (intent hydrator) ---
+  $hr = Join-Path $Bot 'hist'; New-Item -ItemType Directory $hr | Out-Null
+  $ErrorActionPreference = 'Continue'
+  & git -C $hr init -q 2>$null; & git -C $hr config user.email t@t; & git -C $hr config user.name t
+  foreach ($n in 1..5) { Set-Content (Join-Path $hr "f$n.py") "def alpha_fn():`n    return 0`n`ndef beta_fn():`n    return 0" }
+  & git -C $hr add -A; & git -C $hr commit -qm 'initial' 2>$null
+  foreach ($k in 1..5) {
+    foreach ($n in 1..5) { Set-Content (Join-Path $hr "f$n.py") "def alpha_fn():`n    return $k`n`ndef beta_fn():`n    return $k" }
+    & git -C $hr add -A; & git -C $hr commit -qm "fix $k" 2>$null
+  }
+  $ErrorActionPreference = 'Stop'
+  $h1 = Get-FileHistory $hr @('f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py') 'Bug in `alpha_fn` and beta_fn()'
+  $h1Lines = @($h1 -split "`n")
+  Assert 'history has required heading' ($h1Lines[0] -eq 'Recent history of the files you will touch: do not undo deliberate fixes')
+  Assert 'history includes file commit log' ($h1 -match 'f1\.py:' -and $h1 -match 'fix 5')
+  Assert 'history includes function log' ($h1 -match 'function alpha_fn:' -and $h1 -match 'function beta_fn:')
+  Assert 'history caps at 4 files' ($h1 -notmatch 'f5\.py:')
+  Assert 'history caps at 40 lines' ($h1Lines.Count -le 40) "lines=$($h1Lines.Count)"
+  $noGit = Join-Path $Bot 'nogit'; New-Item -ItemType Directory $noGit | Out-Null
+  Assert 'history returns empty on non-git folder' ((Get-FileHistory $noGit @('a.py') 'fn') -eq '')
+  Assert 'history returns empty for missing files' ((Get-FileHistory $hr @('missing.py') 'fn') -eq '')
+
   # --- templates ---
   foreach ($t in 'LOCAL_CODER.md', 'REVIEW_BATCH.md', 'CI_FIX.md', 'SELF_CODER.md', 'SELF_REVIEW.md') {
     if (Test-Path (Join-Path $Bot $t)) { $x = Expand-Template $t @{ ISSUE = 1 }; Assert "template $t loads" ($x.Length -gt 100) }
   }
+  $lc = Expand-Template 'LOCAL_CODER.md' @{ ISSUE = 1; HISTORY = $h1 }
+  Assert 'LOCAL_CODER expands HISTORY placeholder' ($lc -match 'do not undo deliberate fixes' -and $lc -notmatch '\{\{HISTORY\}\}')
   # --- pools ---
   Save-Pool 'pending' @([pscustomobject]@{ repo = 'a/b'; issue = 1 }, [pscustomobject]@{ repo = 'c/d'; issue = 2 })
   Assert 'pool round-trips two items' (@(Read-Pool 'pending').Count -eq 2)
