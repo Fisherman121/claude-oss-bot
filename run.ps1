@@ -560,7 +560,7 @@ try {
   $repoPool = @{}; $globalIssues = @{}
   # 1a) GLOBAL issue-first search (GraphQL: issue + its repo's stars/size/licence in one call; query text is a
   #     variable sent via --input, so PowerShell quoting can't mangle labels or -linked:pr)
-  $gq = 'query($q:String!,$c:String){search(type:ISSUE,query:$q,first:100,after:$c){pageInfo{endCursor hasNextPage} nodes{... on Issue{number title url body createdAt assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body}} repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt licenseInfo{key} defaultBranchRef{name} primaryLanguage{name}}}}}}'
+  $gq = 'query($q:String!,$c:String){search(type:ISSUE,query:$q,first:100,after:$c){pageInfo{endCursor hasNextPage} nodes{... on Issue{number title url body createdAt assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body author{login}}} repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt licenseInfo{key} defaultBranchRef{name} primaryLanguage{name}}}}}}'
   $iFrom = $now.AddDays(-[int]$cfg.maxIssueAgeDays).ToString('yyyy-MM-dd'); $iTo = $now.AddDays(-[int]$cfg.minIssueAgeDays).ToString('yyyy-MM-dd')
   $gqFile = Join-Path $RunDir 'gq.json'; $searchCalls = 0; $rawIssues = 0
   $langRank = @{}; $li = 0; foreach ($l in $cfg.languages) { $langRank[[string]$l] = $li; $li++ }
@@ -678,12 +678,19 @@ try {
         if ($found -ge 3) { continue }
         $claimRx = '(?i)(work(ing)? on (this|it)|take (this|it)( on| over)?|assign (this |it )?(to )?me|can i (take|pick|work)|i''d like to (work|take|try|contribute)|i will (work|take|pick)|i''ll (work|take|pick|submit|open)|picking (this|it) up|i am interested in (working|taking)|let me (work|take))'
         $claimRx2 = '(?i)(i (can|could|would|will|''ll|am happy to|''d be happy to) (open|submit|send|make|create|raise) (a |the )?(pr|pull request|fix)|happy to (open|submit|send|make) (a |the )?(pr|pull request)|(opened|submitted|created) (a |the )?(pr|pull request))'
-        if (@($i.comments | Where-Object { $_.body -match $claimRx -or $_.body -match $claimRx2 }).Count -gt 0) { Add-Why 'issue claimed in comments'; continue }
+        # other languages: zh / ja / ko / es / pt
+        $claimRx3 = '(?i)(我来|我可以.{0,6}(修|做|处理|提)|我想.{0,4}(修|做|处理|认领)|认领|修复分支|已.{0,6}(修复|提交|就绪)|提.{0,3}(PR|pr|合并请求)|対応します|担当します|PRを(出|作成|送)|修正しました|제가.{0,6}(작업|수정|해볼)|PR.{0,4}(올리|보내|만들)|(puedo|voy a|me gustar[ií]a) (trabajar|tomar|hacer|arreglar)|(posso|vou) (trabalhar|pegar|corrigir|fazer))'
+        # language-independent: a fix branch / commit / compare link, a fix/... branch name, or a posted patch / before-after code
+        $fixRx = '(?is)(github\.com/[\w.-]+/[\w.-]+/(compare|commit|tree)/|`(fix|bugfix|hotfix|patch)/[\w./-]+`|```\s*(diff|patch)\b|^\s*[-+]{3} [ab]/|#[^\n]{0,24}\bbefore\b.{0,400}#[^\n]{0,24}\bafter\b)'
+        $human = @($i.comments | Where-Object { [string]$_.author.login -notmatch '(?i)\[bot\]$|^(coderabbitai|github-actions|dependabot|codecov|sonarcloud|netlify|vercel|stale|copilot)' })
+        if (@($human | Where-Object { $_.body -match $claimRx -or $_.body -match $claimRx2 -or $_.body -match $claimRx3 }).Count -gt 0) { Add-Why 'issue claimed in comments'; continue }
+        if (@($human | Where-Object { $_.body -match $fixRx }).Count -gt 0) { Add-Why 'fix already posted in comments'; continue }
         $ilbl = (@($i.labels | ForEach-Object { $_.name }) -join ' | ')
         if ($ilbl -match '(?i)feedback|needs[- ]?(design|discussion|decision|info|triage|repro|confirmation)|question|blocked|wontfix|won''t fix|on[- ]hold|waiting|duplicate|invalid|stale|in progress|claimed|assigned') { Add-Why 'issue label needs decision'; continue }
         if (Test-LinkedPr $r $i.number) { Add-Why 'issue has linked PR'; continue }
         $pre += [pscustomobject]@{ repository = [pscustomobject]@{ nameWithOwner = $r }; number = $i.number; title = $i.title; url = $i.url
-          createdAt = $i.createdAt; commentsCount = @($i.comments).Count; labels = $i.labels; body = $i.body }
+          createdAt = $i.createdAt; commentsCount = @($i.comments).Count; labels = $i.labels; body = $i.body
+          recentComments = (@($human | Select-Object -Last 4 | ForEach-Object { $cb = [string]$_.body; if ($cb.Length -gt 600) { $cb = $cb.Substring(0, 600) }; "[$($_.author.login)] $cb" }) -join "`n---`n") }
         $found++
       }
     }
@@ -733,7 +740,7 @@ try {
       $q = @{
         model = $cfg.ollamaModel; stream = $false; think = $false; format = 'json'
         options = @{ num_ctx = 8192; temperature = 0 }
-        messages = @(@{ role = 'user'; content = "Rate this GitHub issue for a newcomer making a small pull request. size: small = one file and under ~30 changed lines, medium = 2-3 files, large = anything bigger or needing design. Reply as JSON: {`"clarity`":1-5,`"size`":`"small|medium|large`",`"filesTouched`":number,`"needsMaintainerDecision`":true|false,`"summary`":`"one sentence`"}`n`nRepository: $($c.repository.nameWithOwner)`nTitle: $($c.title)`n`n$bodyText" })
+        messages = @(@{ role = 'user'; content = "Rate this GitHub issue for a newcomer making a small pull request. size: small = one file and under ~30 changed lines, medium = 2-3 files, large = anything bigger or needing design. alreadyHandled = true if any comment (in any language) claims the issue, says someone is working on it, links or describes a ready fix/branch/PR, or posts the fix itself. Reply as JSON: {`"clarity`":1-5,`"size`":`"small|medium|large`",`"filesTouched`":number,`"needsMaintainerDecision`":true|false,`"alreadyHandled`":true|false,`"summary`":`"one sentence`"}`n`nRepository: $($c.repository.nameWithOwner)`nTitle: $($c.title)`n`n$bodyText`n`nRecent comments (author in brackets):`n$(if ($c.recentComments) { $c.recentComments } else { '(none)' })" })
       } | ConvertTo-Json -Depth 5
       try {
         $script:curRepo = $c.repository.nameWithOwner
@@ -743,6 +750,7 @@ try {
           $r = Invoke-RestMethod "$($cfg.ollamaUrl)/api/chat" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($q)) -ContentType 'application/json' -TimeoutSec 300
           Add-ModelLog $cfg.ollamaModel 'triage' (($q | ConvertFrom-Json).messages[0].content) $r.message.content ((Get-Date) - $tg).TotalSeconds
           $tri = $r.message.content | ConvertFrom-Json }
+        if ($tri.alreadyHandled -eq $true) { Write-Log "Triage: $($c.repository.nameWithOwner)#$($c.number) already handled in comments; dropped."; continue }
         $score += [int]$tri.clarity * 2 + $(switch ($tri.size) { 'small' { 6 } 'medium' { 0 } default { -8 } }) - $(if ($tri.needsMaintainerDecision) { 6 } else { 0 })
       } catch { }
     }
