@@ -223,6 +223,29 @@ function Prs({ st }) {
   );
 }
 
+function PrimaryCoder() {
+  const [d, setD] = useState(null);
+  const [msg, setMsg] = useState('');
+  const load = () => fetch('/api/coders').then(r => r.json()).then(setD).catch(() => { });
+  useEffect(() => { load(); }, []);
+  if (!d) return null;
+  const bench = Object.fromEntries((d.bench || []).map(b => [b.model, b]));
+  const pick = async e => {
+    const model = e.target.value; setMsg('Saving…');
+    const r = await fetch('/api/primary-coder', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }).catch(() => null);
+    setMsg(r?.ok ? 'Saved. Applies from the next fix attempt.' : 'Could not save.'); load();
+  };
+  return (
+    <div className="primary-coder">
+      <label htmlFor="primary-coder">First coder</label>
+      <select id="primary-coder" value={d.primary || d.coders[0] || ''} onChange={pick}>
+        {d.coders.map(m => <option key={m} value={m}>{m.replace(/^agy:/, '')}{bench[m] ? `  (benchmark ${bench[m].passed}, ${bench[m].seconds}s)` : ''}</option>)}
+      </select>
+      <span className="hint" role="status">{msg || `The others are tried next if it fails: ${d.coders.filter(m => m !== (d.primary || d.coders[0])).map(m => m.replace(/^agy:/, '')).join(', ')}`}</span>
+    </div>
+  );
+}
+
 function Coders({ st }) {
   const c = st.pipeline?.coders || {};
   const rows = Object.entries(c).sort((a, b) => b[1].tries - a[1].tries);
@@ -231,6 +254,7 @@ function Coders({ st }) {
   return (
     <section className="panel" aria-labelledby="coders-h">
       <h2 id="coders-h">Coders <span className="meta">all-time attempts</span></h2>
+      <PrimaryCoder />
       {rows.length ? <table><thead><tr><th>Model</th><th className="num">Tries</th><th>Success</th><th className="num">Avg</th></tr></thead><tbody>
         {rows.map(([m, v]) => { const r = v.ok / Math.max(1, v.tries); return <tr key={m}>
           <td className="mono">{m.replace(/^agy:/, '')}</td><td className="num">{v.tries}</td>
