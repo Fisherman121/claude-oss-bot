@@ -1,0 +1,377 @@
+=====================================================================
+ EXTERNAL REVIEW BRIEF: Autonomous Open-Source PR Bot (Windows, local + cloud AI)
+ Written 2026-12-19 ~19:40 IST. Self-contained: no other files needed.
+=====================================================================
+
+HOW TO USE THIS DOCUMENT (for the reviewing AI)
+-----------------------------------------------
+You are being asked to review a working system and suggest concrete
+improvements. The owner's #1 goal is MORE MERGED-QUALITY PULL REQUESTS PER DAY.
+After ~3.5 hours and ~12 runs today, ZERO PRs have been opened.
+Please read sections 1-9, then answer the questions in section 10. Be specific:
+name the stage, the config key or the code change. Rank by expected PR-yield
+gain per unit of effort and cost.
+
+
+1. GOAL
+-------
+- An unattended bot on one Windows 11 PC finds reputable open-source repos on
+  GitHub, picks a suitable issue (or finds a provable defect or typo itself),
+  writes a fix, tests it locally, and opens a pull request from a fork.
+- No human approval step: the owner explicitly chose fully autonomous PRs.
+- Target: at least 1 PR every 2 hours, i.e. up to 12 per day (IST timezone).
+- Constraints from the owner:
+  * Minimise paid tokens (Claude). Prefer local models and the owner's free
+    Google AI Pro plan (Gemini).
+  * Proactive PRs that don't target an issue are allowed.
+  * Repos with 100+ stars are acceptable (not only 1k+).
+  * Must respect maintainers: skip repos that ban AI contributions, disclose
+    AI use, never spam.
+  * Run fast and natively (no slow sandboxes/VMs).
+
+
+2. HARDWARE / ACCOUNTS / TOOLS AVAILABLE
+----------------------------------------
+- Windows 11 Pro, PowerShell 5.1, Git Bash. GPU RTX 5070 (12 GB VRAM), 15 GB
+  RAM, 200 Mbps connection.
+- GitHub CLI (gh), logged in to the owner's personal GitHub account.
+- Claude Code CLI (Anthropic, paid per token or via plan). Used headless
+  (`claude -p`). Models: Opus (default) and Sonnet.
+- Ollama with local models: qwen3.5:9b (main local coder and triage) and
+  gemma4:12b (was a fallback coder; now dropped from the chain).
+  Ollama settings: context 32768, flash attention, q8_0 KV cache.
+  Local models are driven through the Claude Code harness pointed at Ollama
+  (`claude --bare --settings local-coder-settings.json` with
+  ANTHROPIC_BASE_URL=http://localhost:11434), so they get the same agentic
+  tools (Read/Edit/Bash).
+- Google AI Pro plan:
+  * Gemini API key (AI Studio). Model gemini-3.8-flash is used for issue
+    triage and for vetting typo fixes (text-in, JSON-out).
+  * Antigravity CLI `agy`, used as an agentic coder with the model
+    "Gemini Helium (High)". The plan includes the Helium and Hydrogen models,
+    NOT Carbon.
+- Toolchains installed today (all verified): Python 3.12, Node.js
+  (npm/npx/pnpm/yarn), Go 1.27, Rust 1.100 (MSVC) + clippy, VS 2022 C++ Build
+  Tools, OpenJDK 21 + Maven 3.9.16, .NET SDK 9 & 11, Ruby 3.4 + Bundler,
+  PHP 8.4 + Composer, ruff, codespell, ripgrep.
+- Dashboard: React + Node at http://localhost:7777, started at logon. Shows
+  log, runs, PRs, a progress list.
+
+
+3. SCHEDULING
+-------------
+- Windows Task Scheduler:
+  * "ClaudeOssBot": runs every hour, wakes the PC, launches
+    `powershell -File run.ps1`.
+  * "ClaudeOssBotPrefetch": runs at :35 every hour, `run.ps1 -Prefetch`.
+    Discovery and triage only; saves queue.json so the next real run skips
+    ~10 min of discovery.
+  * "ClaudeOssBotDashboard": at logon.
+- Time is split into 2-hour IST windows (19-21, 21-23, ... 17-19), with
+  at most 1 PR per window.
+  * A window gets up to 2 attempts (`maxAttemptsPerWindow`), so the hourly
+    trigger gives a retry inside each window.
+  * A named mutex prevents overlapping runs.
+- Runs only while the owner is signed in (uses their gh/Claude credentials).
+  If the PC is off, missed windows are skipped, not caught up.
+
+
+4. PIPELINE (what one run does, in order)
+-----------------------------------------
+STAGE 0: housekeeping
+ - Check the bot's existing PRs.
+ - If one was closed unmerged, block that repo forever.
+ - If maintainers left review comments, a follow-up Claude session addresses
+   them (FOLLOWUP.md).
+ - Stop if the bot already has 10 open PRs (`maxOpenBotPRs`).
+
+STAGE A: discovery
+ a) `gh search repos` per language: python, javascript, typescript, go, rust,
+    java, kotlin, csharp, ruby, php.
+    * Filters: stars >= 100, repo age >= 365 days, pushed within 60 days, has
+      a licence, not a fork, not archived.
+    * The pool is randomised.
+ b) Vet each repo. The verdict is cached 24 h in repo-cache.json. At most 60
+    API-fetched and 300 checked repos per run.
+    * Fetch CONTRIBUTING (now optional), AI_POLICY.md variants,
+      CODE_OF_CONDUCT, README and the PR template.
+    * Any line mentioning AI/LLM/Copilot/Claude together with
+      ban/reject/not accept/prohibit... excludes the repo ("AI restricted").
+    * Repos saying "open an issue before a PR" are flagged issueFirst. Those
+      are excluded from proactive and typo PRs.
+    * Repos discouraging typo/cosmetic PRs are flagged noTypo.
+ c) Issue search per vetted repo. Labels: "good first issue", "help wanted",
+    "documentation", "easy". Keep up to 3 per repo.
+    * The issue must be unassigned, 3-365 days old and have at most 6
+      comments.
+    * Not already attempted.
+    * Not claimed in comments (regexes like "I'm working on this", "can I
+      take this", "I can open a PR").
+    * No linked or open PR referencing it (timeline + search check).
+    * Not labelled feedback / needs-design / question / blocked / wontfix /
+      in progress etc.
+    * Discovery stops once it has 15 candidates (`candidatesToTriage`).
+
+STAGE B: triage (free)
+ - Heuristic score, rewritten today to favour EASY issues:
+   * +4 for good-first/easy/beginner labels.
+   * +3 for doc/typo/test/lint labels; +1 for a bug label.
+   * -3 for feature/enhancement/refactor/design labels.
+   * -3 for titles containing refactor/migrate/support for/performance/race...
+   * Long bodies and many comments are penalised; short bodies get a small
+     bonus.
+ - Then Gemini flash (Ollama qwen fallback) rates each issue as JSON
+   {clarity 1-5, size small|medium|large, filesTouched, needsMaintainerDecision}.
+   * Score adds clarity*2, small +6 / medium 0 / large -8, and -6 if a
+     maintainer decision is needed.
+ - The top 5 are kept, at most 2 per repo.
+
+STAGE 1: issue fix by non-Claude coders (free)
+ - For up to 2 top candidates (`localCoderMaxCandidates`): shallow-clone the
+   upstream (depth 200), add the fork remote, create branch
+   claude-bot/issue-N, and set the repo-local git identity.
+ - Coder chain: ["qwen3.5:9b", "agy:Gemini Helium (High)"].
+   * NEW: small issues go to qwen first; medium/large go to Gemini Helium
+     first.
+ - The coder gets LOCAL_CODER.md:
+   1. Read the docs.
+   2. Set up a language-specific env (venv / npm ci / go / cargo ...).
+   3. Make the smallest fix.
+   4. Add a test.
+   5. Run related tests.
+   6. Commit.
+   7. Write BOT_RESULT.json {ok, testsRun, testsPassed, summary}.
+ - Success requires ok=true, tests passed and >=1 commit.
+ - Retry: if the coder committed but tests fail, the bot re-runs the reported
+   test command itself. That command is regex-whitelisted: plain pytest, npm
+   test, go test, cargo test, dotnet test, mvn/gradle test, rspec, phpunit,
+   with no shell metacharacters. If it still fails, the same model gets one
+   retry with the last 80 lines of failure output.
+ - Per-coder timeout is 20 min; the whole local stage is limited to 60 min.
+ - Local coders can't push, can't use gh or curl, and can't change global
+   config.
+
+STAGE 1b: proactive linter fixes (free, Python only)
+ - Shallow-clone up to 8 vetted non-issueFirst Python repos.
+ - Run ruff with error-class rules only (F821 undefined name, F811, F632,
+   F601, F70x, PLE) on non-test/non-docs code.
+ - If there are 1-6 findings, a coder fixes the real ones (false positives are
+   left alone).
+
+STAGE 1c (NEW today): typo fixes (free, deterministic, no coder)
+ - Up to 8 vetted repos that are not issueFirst/noTypo and haven't had a typo
+   PR in the last 30 days.
+ - Shallow clone. Scan with `codespell --builtin clear` over English
+   .md/.rst only. Excluded: changelog, history, licence, authors, translations
+   (*.zh.md etc.), tests, fixtures, vendor.
+ - Accept 1-15 single-suggestion hits.
+ - Gemini (Ollama fallback) rejects any that are identifiers, API names, CLI
+   flags, URLs, proper nouns, quoted output, non-English text or intentional
+   spellings. The rejected words are added to codespell's ignore list.
+ - Then `codespell --write-changes`, commit "docs: fix typos", push to the
+   fork and open the PR directly (no Claude). The PR body has a table of the
+   fixes and an AI-assistance note.
+
+STAGE 2: Claude review (paid, small)
+ - If Stage 1 or 1b produced a fix, Claude Code (REVIEW.md or
+   REVIEW_PROACTIVE.md) reviews the diff against the issue and the repo's
+   conventions.
+ - It may lightly fix it, then pushes to the fork and writes result.json,
+   or declines with a reason.
+ - Typical cost $0.14-0.40.
+
+STAGE 3: Claude fallback (paid, capped)
+ - Only if all free stages failed.
+ - Claude Code (Sonnet, NEW cap $0.60 per run) gets the top-5 candidate file
+   (PROMPT.md) and tries to fix one end to end, or declines.
+
+STAGE 4: deterministic validation, then `gh pr create`
+ - The issue must be in the vetted list (or the repo vetted for proactive).
+ - testsPassed, branch prefix and fork ownership are checked.
+ - The diff must be at most 10 files and 400 lines.
+ - The branch must exist on the fork, no PR may be linked yet, and no PR may
+   have been made this window.
+ - The PR footer discloses AI assistance and the test command.
+ - The fork is created only after a tested fix exists. Earlier failed attempts
+   had left 4 junk forks.
+
+Safety notes: tool allow/deny lists for every agent session.
+ - The Claude reviewer can't `gh pr create/merge/comment`, can't push to
+   origin/upstream and can't force-push. The bot itself opens the PR after
+   validation.
+ - A local model once ran a third-party CLI ("rtk") that installed a proxy and
+   rewired global Claude settings. That tool is now uninstalled and denied.
+ - Running a project's tests executes untrusted code on this PC. This is a
+   known, accepted risk; there is no isolation beyond the 100+ star filter.
+
+
+5. CONFIG (config.json, current values)
+---------------------------------------
+windowStartHours [19,21,23,1,3,5,7,9,11,13,15,17]
+languages [python,javascript,typescript,go,rust,java,kotlin,csharp,ruby,php]
+issueLabels ["good first issue","help wanted","documentation","easy"]
+minStars 100, minRepoAgeDays 365, maxDaysSincePush 60
+minIssueAgeDays 3, maxIssueAgeDays 365, maxIssueComments 6
+candidatesToTriage 15, candidatesForClaude 5, maxOpenBotPRs 10
+maxDiffLines 400, maxChangedFiles 10, branchPrefix "claude-bot/"
+claudeModel "" (default), claudeMaxBudgetUsd 5 (review sessions),
+claudeTimeoutMinutes 60
+claudeFallback true, claudeFallbackModel "sonnet", claudeFallbackBudgetUsd 0.6
+ollamaModel / localCoderModel "qwen3.5:9b", localCoderMaxCandidates 2,
+localCoderTimeoutMinutes 20, localBudgetMinutes 60
+coders ["qwen3.5:9b","agy:Gemini Helium (High)"]
+geminiModel "gemini-3.8-flash"
+proactive true, proactiveRepos 8, proactiveMaxFindings 6
+typoMode true, typoRepos 8, typoMaxFixes 15, typoRepoCooldownDays 30
+maxAttemptsPerWindow 2, repoCacheHours 24, queueMaxAgeMinutes 75,
+coderRetry true
+
+
+6. FILES
+--------
+C:\Users\admin\claude-oss-bot\
+  run.ps1                  main orchestrator, ~780 lines PowerShell 5.1
+  config.json              settings above
+  LOCAL_CODER.md           prompt for qwen/Gemini coders
+  REVIEW.md, REVIEW_PROACTIVE.md   Claude review prompts
+  PROMPT.md                Claude fallback prompt
+  FOLLOWUP.md              Claude prompt for answering maintainer review comments
+  local-coder-settings.json   points Claude Code harness at Ollama
+  setup-stacks.ps1, setup-ollama.ps1, install-task.ps1, uninstall.ps1
+  state.json               windows, attempts, PRs, blocked repos, typo cooldowns
+  repo-cache.json, queue.json   discovery caches
+  logs\bot.log             main log; runs\<timestamp>\ per-run artifacts
+  dashboard\               React/Node UI
+  gemini.key               secret, not included here
+
+
+7. RESULTS SO FAR (today, 2026-12-19, ~16:25-19:35 IST)
+-------------------------------------------------------
+PRs opened: 0. Junk forks left from early runs: 4 (fork-on-success fix since).
+
+Run history (abbreviated from logs\bot.log):
+- 16:36: 23 repos vetted, 41 candidate issues. Ollama was not running, so the
+  heuristic was used and Claude (Opus) did everything. Claude declined all:
+  "large feature requests needing design/assignment/hardware validation".
+  Cost $0.39.
+- 16:50: 60 vetted, 10 candidates. Claude declined: "claimed by other
+  contributors or too large". Cost $0.35.
+- 17:45: 4 candidates. qwen and gemma made 0 commits each, in 9-66 s (gave up
+  quickly). Claude fallback was off.
+- 17:53: 7 candidates. qwen and gemma each made 1 commit after ~7 min, but
+  ok=False (tests failing or not run). Second candidate: instant failures.
+- 19:00 (with all upgrades):
+  * 60 repos fetched, 5 candidates. Rejected: no CONTRIBUTING=26 (now
+    allowed), no suitable issues=24, linked PR=19, claimed in comments=10,
+    AI restricted=5.
+  * Top pick: gitbutlerapp/gitbutler#12795, a large Rust/TS app (merge-commit
+    diff semantics).
+  * qwen3.5:9b: 131 turns, 7 min, 0 commits.
+  * Gemini Helium (agy): 10 min, 1 commit, ok=True. First successful coder
+    output ever.
+  * Claude review ($0.14) correctly rejected it: the reporter had offered to
+    make the PR, the maintainer disputed the design, the issue was labelled
+    "feedback requested", and the change was ~500 lines.
+    -> Fixed after the run: label filter plus "I can open a PR" claim regex.
+- Discovery + triage takes ~10-12 minutes per run when not prefetched.
+
+Funnel observations:
+- Typical funnel: 60 repos -> 4-10 candidate issues -> top 5 -> 0 fixes.
+- "good first issue" items in popular repos are usually claimed within days,
+  or already have a linked PR.
+- The 9B local model can't solve non-trivial bugs in large codebases. Gemini
+  Helium can produce something but tends toward big diffs.
+- Claude's review is a good quality gate. It has rejected everything so far,
+  correctly.
+
+Changes made at ~19:40, not yet run (the first run with them is 20:00 IST):
+ 1. Easiness-focused ranking (described in Stage B).
+ 2. CONTRIBUTING made optional (README/PR template checked for AI bans
+    instead).
+ 3. Typo mode (Stage 1c).
+ 4. Size-based coder order (Gemini first for non-small).
+ 5. Claude fallback on Sonnet with a $0.60 cap.
+ 6. Per-clone git identity (GitHub noreply address). The PC had NO global git
+    identity, which likely made some coder commits fail silently.
+ 7. Better claim and label filters.
+
+
+8. KNOWN WEAKNESSES / OPEN ISSUES
+---------------------------------
+- Only 1 PR per 2-hour window by design. The theoretical maximum is 12 per
+  day, but the real rate is 0.
+- The candidate funnel is thin: most good-first issues are claimed or have
+  PRs.
+- The local 9B model wastes up to 20 min on issues it can't solve. There is no
+  early "no progress" abort.
+- The proactive ruff stage is Python only. No equivalent exists for JS/TS
+  (eslint), Go (go vet / staticcheck) or Rust (clippy).
+- Typo PRs are low value. Some maintainers see them as spam or
+  "hacktoberfest-style", which risks the account's reputation. Mitigations:
+  * at most 1 per repo per 30 days;
+  * docs only;
+  * an AI check of each fix;
+  * skip repos that discourage typo PRs.
+  Is that enough?
+- AI-policy detection is regex-based and may miss bans phrased differently,
+  or ban repos falsely.
+- Untrusted test code runs natively (no container or sandbox).
+- No feedback loop yet: merge/close rates aren't used to tune repo or issue
+  selection.
+- PowerShell 5.1 limits: careful native-stderr handling, JSON depth, UTF-8 BOM.
+
+
+9. WHAT THE OWNER HAS ALREADY DECIDED (please don't re-litigate)
+---------------------------------------------------------------
+- Autonomous PRs without per-PR human approval.
+- Windows native, no slow sandboxes.
+- Keep paid Claude usage small; Claude mainly as reviewer/gatekeeper, a
+  capped fallback coder at most.
+- Use free Gemini (Google AI Pro) and local Ollama models where possible.
+- Proactive (issue-less) PRs and 100+ star repos are fine.
+
+
+10. QUESTIONS FOR THE REVIEWER
+------------------------------
+1. Where is the biggest PR-yield bottleneck: discovery, issue selection, coder
+   capability, or the review gate? What would you change first?
+2. Better sources of "small, fixable, unclaimed" work than good-first-issue
+   labels? Ideas we know of:
+   - issues labelled bug with a reproduction and no comments;
+   - deprecation warnings in test output;
+   - broken links in docs (lychee);
+   - failing CI on the main branch;
+   - outdated GitHub Actions versions;
+   - type-hint gaps;
+   - "TODO/FIXME" items;
+   - Dependabot-like bumps.
+   Which are welcome to maintainers and realistic for small models?
+3. Should we search issues GLOBALLY (`gh search issues` with label + no:assignee
+   + no linked PR + recently created) instead of repo-first discovery?
+4. How to make the 9B local model more effective? Options:
+   - a planning step by Gemini, then qwen edits;
+   - giving the coder the exact file/function located by ripgrep first;
+   - smaller per-step tasks;
+   - an early abort after N turns without edits.
+5. Is Gemini Helium via the `agy` CLI the right main coder, or should
+   Hydrogen (if better or faster) be tried? How should coders be chosen per
+   language?
+6. How do we make PRs more likely to be MERGED, not just opened? For example:
+   - PR description style;
+   - linking issues;
+   - running the repo's linter/formatter;
+   - matching the commit convention;
+   - commenting on the issue first. The bot can't comment today; the
+     reviewer session is denied `gh issue comment`.
+7. Is the typo/linter mode reputationally safe? What limits would you add?
+8. Should the cadence change? For example, 2 PRs per window, or more
+   candidates per run (localCoderMaxCandidates 2 -> 4) with shorter per-coder
+   timeouts?
+9. Any safety or ToS concerns with this setup (GitHub acceptable use,
+   automated PR spam policies) that we should address?
+10. Any bugs or risks in the pipeline design above?
+
+Please answer with a ranked list of concrete changes, each with:
+(a) the stage or config it touches, (b) the expected effect on PRs/day,
+(c) its cost (tokens/time), (d) its risk.
+=====================================================================
