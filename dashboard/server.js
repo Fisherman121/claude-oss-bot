@@ -145,13 +145,13 @@ function quotaHistory() {
     try {
       const e = JSON.parse(l);
       const t = Date.parse(e.at);
-      if (!Number.isFinite(t) || t < cut || !e.window || typeof e.remaining !== 'number') continue;
+      if (!Number.isFinite(t) || t < cut || !e.window || !Number.isFinite(e.remaining)) continue;
       history.push({ at: e.at, window: e.window, remaining: e.remaining });
     } catch { }
   }
   history.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   const lim = json(path.join(BOT, 'logs', 'claude-limit.json'));
-  const claudeLimit = lim ? { ...lim, active: Date.parse(lim.until) > Date.now() } : null;
+  const claudeLimit = lim ? { ...lim, active: Number.isFinite(Date.parse(lim.until)) && Date.parse(lim.until) > Date.now() } : null;
   return { current: json(path.join(BOT, 'logs', 'agy-usage.json')), history, claudeLimit };
 }
 
