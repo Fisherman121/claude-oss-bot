@@ -10,6 +10,7 @@ Read README.md first for how the parts fit together.
 {{FEEDBACK}}
 
 ## Rules
+0. If the task lists "Allowed files" or "Max lines", stay inside them: the bot rejects anything else.
 1. Make the smallest change that fully does the task. Match the surrounding style. No unrelated refactors.
 2. PowerShell 5.1: keep a UTF-8 BOM on .ps1 files you edit; wrap results that may be arrays in `@()`;
    no `&&`/`||`/`?:`/`??` operators. Dashboard: plain React, light theme, existing CSS classes.
