@@ -94,8 +94,20 @@ try {
   Assert 'history has required heading' ($h1Lines[0] -eq 'Recent history of the files you will touch: do not undo deliberate fixes')
   Assert 'history includes file commit log' ($h1 -match 'f1\.py:' -and $h1 -match 'fix 5')
   Assert 'history includes function log' ($h1 -match 'function alpha_fn:' -and $h1 -match 'function beta_fn:')
-  Assert 'history caps at 4 files' ($h1 -notmatch 'f5\.py:')
   Assert 'history caps at 40 lines' ($h1Lines.Count -le 40) "lines=$($h1Lines.Count)"
+  Assert 'history does not leave a dangling header' ($h1Lines[-1] -notmatch ':\s*$') "last=$($h1Lines[-1])"
+  $hNoFn = Get-FileHistory $hr @('f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py') 'no matching functions here'
+  Assert 'history caps at 4 files without truncation' ($hNoFn -match 'f4\.py:' -and $hNoFn -notmatch 'f5\.py:' -and @($hNoFn -split "`n").Count -eq 25)
+  $hBad = Get-FileHistory $hr @('src/*.py', 'C:\Windows\System32\drivers\etc\hosts', 'f1.py') ''
+  Assert 'history skips invalid and rooted paths without losing later files' ($hBad -match 'f1\.py:' -and $hBad -match 'fix 5')
+  $hCase = Get-FileHistory $hr @('f1.py') 'Bug in `ALPHA_FN` and `get-sample`'
+  Assert 'history function match is case-sensitive' ($hCase -notmatch 'function ALPHA_FN:')
+  $ErrorActionPreference = 'Continue'
+  Set-Content (Join-Path $hr 's.ps1') "function Get-SampleThing {`n  return 1`n}"
+  & git -C $hr add s.ps1; & git -C $hr commit -qm 'add ps fn' 2>$null
+  $ErrorActionPreference = 'Stop'
+  $hPs = Get-FileHistory $hr @('s.ps1') 'Bug in Get-SampleThing'
+  Assert 'history extracts PowerShell Verb-Noun functions' ($hPs -match 'function Get-SampleThing:')
   $noGit = Join-Path $Bot 'nogit'; New-Item -ItemType Directory $noGit | Out-Null
   Assert 'history returns empty on non-git folder' ((Get-FileHistory $noGit @('a.py') 'fn') -eq '')
   Assert 'history returns empty for missing files' ((Get-FileHistory $hr @('missing.py') 'fn') -eq '')
@@ -106,6 +118,8 @@ try {
   }
   $lc = Expand-Template 'LOCAL_CODER.md' @{ ISSUE = 1; HISTORY = $h1 }
   Assert 'LOCAL_CODER expands HISTORY placeholder' ($lc -match 'do not undo deliberate fixes' -and $lc -notmatch '\{\{HISTORY\}\}')
+  $lcEmpty = Expand-Template 'LOCAL_CODER.md' @{ ISSUE = 1; PLAN = 'plan'; HISTORY = '' }
+  Assert 'LOCAL_CODER collapses blank lines when HISTORY is empty' ($lcEmpty -match 'plan(\r?\n){2}Steps:')
   # --- pools ---
   Save-Pool 'pending' @([pscustomobject]@{ repo = 'a/b'; issue = 1 }, [pscustomobject]@{ repo = 'c/d'; issue = 2 })
   Assert 'pool round-trips two items' (@(Read-Pool 'pending').Count -eq 2)

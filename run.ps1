@@ -728,45 +728,49 @@ function Get-FileHistory([string]$path, $files, [string]$issueText = '') {
     $targets = @($files | Where-Object { $_ } | ForEach-Object { (([string]$_).Trim() -replace '\\', '/') -replace '^\./', '' } | Where-Object { $_ } | Select-Object -Unique | Select-Object -First 4)
     if (-not $targets.Count) { return '' }
     $skip = @('if', 'for', 'while', 'switch', 'catch', 'with', 'get', 'set', 'constructor', 'return', 'new', 'typeof', 'sizeof', 'super')
-    $names = @([regex]::Matches($issueText, '`([A-Za-z_][A-Za-z0-9_]{2,})(?:\(\))?`|\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(|\b([a-z][a-z0-9]*_[a-z0-9_]+)\b|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b|\b([a-z]+[A-Z][A-Za-z0-9]*)\b') |
-      ForEach-Object { foreach ($g in 1..5) { if ($_.Groups[$g].Success) { $_.Groups[$g].Value; break } } } |
-      Where-Object { $_ -and $skip -notcontains $_.ToLower() } | Select-Object -Unique)
+    $names = @([regex]::Matches($issueText, '`([A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*)(?:\(\))?`|\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(|\b([a-z][a-z0-9]*_[a-z0-9_]+)\b|\b([A-Z][a-z0-9]+(?:-[A-Z][A-Za-z0-9]+)+)\b|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b|\b([a-z]+[A-Z][A-Za-z0-9]*)\b') |
+      ForEach-Object { foreach ($g in 1..6) { if ($_.Groups[$g].Success) { $_.Groups[$g].Value; break } } } |
+      Where-Object { $_ -and $_.Length -ge 3 -and $skip -notcontains $_.ToLower() } | Select-Object -Unique)
     $lines = @()
+    $maxBody = 39
     foreach ($f in $targets) {
-      $full = [IO.Path]::GetFullPath((Join-Path $path $f))
-      if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
-      $log = @(& git -C $path log -n 5 '--format=%h %ad %s' --date=short -- $f 2>$null | Where-Object { $_ })
-      if ($LASTEXITCODE -ne 0 -or -not $log.Count) { continue }
-      $lines += "${f}:"
-      $lines += @($log | ForEach-Object { "  $_" })
-      if ($names.Count) {
-        $text = [IO.File]::ReadAllText($full)
-        $fnHits = 0
-        foreach ($fn in $names) {
-          if ($fnHits -ge 2) { break }
-          $esc = [regex]::Escape($fn)
-          $defRx = "(?m)^\s*(?:(?:export|public|private|protected|static|async|override|virtual|inline|pub(?:\([^)]*\))?)\s+)*(?:def|function|func(?:\s*\([^)]*\))?|fn|sub)\s+$esc\b|^\s*(?:async\s+)?$esc\s*\([^)]*\)\s*(?::\s*[^;{]+)?\s*\{|^\s*(?:export\s+)?(?:const|let|var)\s+$esc\s*="
-          if ($text -notmatch $defRx) { continue }
-          $fnLog = @(& git -C $path log -n 3 -L ":${fn}:${f}" '--format=%h %s' --no-patch 2>$null | Where-Object { $_ })
-          if ($LASTEXITCODE -eq 0 -and $fnLog.Count) {
-            $lines += "  function ${fn}:"
-            $lines += @($fnLog | ForEach-Object { "    $_" })
-            $fnHits++
-          }
+      try {
+        if ([IO.Path]::IsPathRooted($f)) { continue }
+        $full = [IO.Path]::GetFullPath((Join-Path $path $f))
+        if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+        $log = @(& git -C $path log -n 5 '--format=%h %ad %s' --date=short -- $f 2>$null | Where-Object { $_ })
+        if ($LASTEXITCODE -ne 0 -or -not $log.Count) { continue }
+        $fileBlock = @("${f}:") + @($log | ForEach-Object { "  $_" })
+        if ($lines.Count + $fileBlock.Count -gt $maxBody) { continue }
+        $lines += $fileBlock
+        if ($names.Count) {
+          try {
+            $text = [IO.File]::ReadAllText($full)
+            $fnHits = 0
+            foreach ($fn in $names) {
+              if ($fnHits -ge 2) { break }
+              $esc = [regex]::Escape($fn)
+              $defRx = "(?m)^\s*(?:(?:export|public|private|protected|static|async|override|virtual|inline|pub(?:\([^)]*\))?)\s+)*(?:def|function|func(?:\s*\([^)]*\))?|fn|sub)\s+$esc\b|^\s*(?:async\s+)?$esc\s*\([^)]*\)\s*(?::\s*[^;{]+)?\s*\{|^\s*(?:export\s+)?(?:const|let|var)\s+$esc\s*="
+              if ($text -cnotmatch $defRx) { continue }
+              $fnLog = @(& git -C $path log -n 3 -L ":${fn}:${f}" '--format=%h %s' --no-patch 2>$null | Where-Object { $_ })
+              if ($LASTEXITCODE -eq 0 -and $fnLog.Count) {
+                $fnBlock = @("  function ${fn}:") + @($fnLog | ForEach-Object { "    $_" })
+                if ($lines.Count + $fnBlock.Count -le $maxBody) { $lines += $fnBlock; $fnHits++ }
+              }
+            }
+          } catch {}
         }
-      }
+      } catch { continue }
     }
     if (-not $lines.Count) { return '' }
-    $out = @('Recent history of the files you will touch: do not undo deliberate fixes') + $lines
-    if ($out.Count -gt 40) { $out = @($out | Select-Object -First 40) }
-    return ($out -join "`n")
+    return ((@('Recent history of the files you will touch: do not undo deliberate fixes') + $lines) -join "`n")
   } catch { return '' }
 }
 
 function Expand-Template([string]$name, [hashtable]$vars) {
   $t = Get-Content (Join-Path $Bot $name) -Raw -Encoding UTF8
   foreach ($k in $vars.Keys) { $t = $t.Replace("{{$k}}", [string]$vars[$k]) }
-  return $t
+  return ($t -replace '(\r?\n){3,}', '$1$1')
 }
 
 # ---------- single-instance lock ----------
