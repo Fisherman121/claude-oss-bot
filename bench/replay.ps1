@@ -7,14 +7,16 @@
 #                                                      editing the test, under the bot's own limits (Invoke-LocalCoder: same turns,
 #                                                      timeouts, tool permissions). Results: bench\replay-results.json.
 # Nothing here touches the bot's config, state or live view.
-param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 120, [double]$NoEditMinutes = 0, [switch]$SkipDone, [int]$Limit = 0)
+param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 120, [double]$NoEditMinutes = 0, [switch]$SkipDone, [int]$Limit = 0, [double]$TimeoutMinutes = 0, [int]$MaxTurns = 0)
 $ErrorActionPreference = 'Continue'
 $Bot = Split-Path $PSScriptRoot -Parent
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 $env:GH_PROMPT_DISABLED = '1'; $env:GIT_TERMINAL_PROMPT = '0'
 $cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
-if ($NoEditMinutes -gt 0) { $cfg.noEditAbortMinutes = $NoEditMinutes }   # e.g. give slower thinkers more time before the no-edit abort
+if ($NoEditMinutes -gt 0) { $cfg.noEditAbortMinutes = $NoEditMinutes }
+if ($TimeoutMinutes -gt 0) { $cfg.localCoderTimeoutMinutes = $TimeoutMinutes }   # hard cap per attempt
+if ($MaxTurns -gt 0) { $cfg.localMaxTurns = $MaxTurns }   # e.g. give slower thinkers more time before the no-edit abort
 $pe = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Bot 'run.ps1'), [ref]$null, [ref]$pe)
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 function Set-Live($e) { }   # keep the dashboard's live view for the real bot
@@ -28,6 +30,7 @@ function G([string]$path) { $o = & git -C $path @args 2>&1; return (@($o) -join 
 $testRx = '(^|/)(tests?|__tests__|spec)/|\.(test|spec)\.[jt]sx?$|(^|/)test_[^/]+\.py$|_test\.py$'
 
 # Python: the set of test ids that failed or errored, read from the whole output file (pytest -rfE summary lines)
+$RejFile = Join-Path $Root 'rejected.txt'
 function Get-FailedTests([string]$file) {
   $t = Get-Content $file -Raw -ErrorAction SilentlyContinue
   if (-not $t -or $t -notmatch '(?m)\b\d+ (passed|failed)|no tests ran') { return $null }   # no result at all: environment broken
@@ -78,23 +81,24 @@ if ($Collect) {
     $issue = Invoke-GhJson issue view ([string]$iss.number) -R $repo --json 'number,title,body'
     if (-not $issue) { continue }
     $id = ($repo -replace '[^\w]+', '_') + "_$($v.number)"; $dir = Join-Path $Root "case-$id"
+    if ((Test-Path $RejFile) -and (Get-Content $RejFile) -contains $p.url) { continue }
     Say "Screening $($p.url) ($($p.lang); $($src.Count) src + $($tests.Count) test file(s))"
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     $null = & git clone -q --no-checkout "https://github.com/$repo.git" $dir 2>&1
     $merge = [string]$v.mergeCommit.oid
     $base = (G $dir rev-parse "$merge^1").Trim()
-    if ($base -notmatch '^[0-9a-f]{40}$') { Say '  no base commit'; Remove-Item -Recurse -Force $dir; continue }
+    if ($base -notmatch '^[0-9a-f]{40}$') { Say '  no base commit'; Add-Content $RejFile $p.url; Remove-Item -Recurse -Force $dir; continue }
     $null = G $dir checkout -q $base
     $null = G $dir checkout $merge '--' @tests
     $setup = Invoke-ProjectSetup $p.lang $dir (Join-Path $LogDir "setup-$id.log")
     if ($p.lang -eq 'Python') { Push-Location $dir; $null = & cmd /c ".venv\Scripts\python -m pip install -q --disable-pip-version-check pytest-asyncio pytest-mock pytest-xdist" 2>&1; Pop-Location }
-    if ($p.lang -ne 'Python' -and ((Test-Path "$dir\pnpm-workspace.yaml") -or (Test-Path "$dir\lerna.json") -or (Select-String -Path "$dir\package.json" -Pattern '"workspaces"' -Quiet -ErrorAction SilentlyContinue))) { Say '  monorepo: skip'; Remove-Item -Recurse -Force $dir; continue }
+    if ($p.lang -ne 'Python' -and ((Test-Path "$dir\pnpm-workspace.yaml") -or (Test-Path "$dir\lerna.json") -or (Select-String -Path "$dir\package.json" -Pattern '"workspaces"' -Quiet -ErrorAction SilentlyContinue))) { Say '  monorepo: skip'; Add-Content $RejFile $p.url; Remove-Item -Recurse -Force $dir; continue }
     $cmd = Get-TestCmd $p.lang $dir $tests
-    if (-not $cmd) { Say '  no jest/vitest runner'; Remove-Item -Recurse -Force $dir; continue }
+    if (-not $cmd) { Say '  no jest/vitest runner'; Add-Content $RejFile $p.url; Remove-Item -Recurse -Force $dir; continue }
     $r1 = Invoke-TestCommand $cmd $dir (Join-Path $LogDir "pre-$id.txt")
-    if ($r1.passed) { Say '  test already passes on the old code: skip'; Remove-Item -Recurse -Force $dir; continue }
+    if ($r1.passed) { Say '  test already passes on the old code: skip'; Add-Content $RejFile $p.url; Remove-Item -Recurse -Force $dir; continue }
     # the old code must fail by failing tests, not by a broken environment (import errors, nothing collected)
-    if ([string]$r1.tail -notmatch '(?i)\b\d+ failed|Tests:\s.*\d+ failed|\d+ failing|FAIL ') { Say '  old code fails for setup reasons, not the test: skip'; Remove-Item -Recurse -Force $dir; continue }
+    if ([string]$r1.tail -notmatch '(?i)\b\d+ failed|Tests:\s.*\d+ failed|\d+ failing|FAIL ') { Say '  old code fails for setup reasons, not the test: skip'; Add-Content $RejFile $p.url; Remove-Item -Recurse -Force $dir; continue }
     $null = G $dir checkout $merge '--' @src
     $r2 = Invoke-TestCommand $cmd $dir (Join-Path $LogDir "post-$id.txt")
     $targets = @()
@@ -102,8 +106,8 @@ if ($Collect) {
       # judge only the tests the fix turns green (SWE-bench style): unrelated failures (network, Windows paths) don't matter
       $f1 = Get-FailedTests (Join-Path $LogDir "pre-$id.txt"); $f2 = Get-FailedTests (Join-Path $LogDir "post-$id.txt")
       if ($null -ne $f1 -and $null -ne $f2) { $targets = @($f1 | Where-Object { $f2 -notcontains $_ }) }
-      if (-not $targets.Count) { Say "  no test that the maintainer's fix turns green here: skip"; Remove-Item -Recurse -Force $dir; continue }
-    } elseif (-not $r2.passed) { Say "  maintainer's fix does not pass here (env/setup): skip"; Remove-Item -Recurse -Force $dir; continue }
+      if (-not $targets.Count) { Say "  no test that the maintainer's fix turns green here: skip"; Add-Content $RejFile $p.url; Remove-Item -Recurse -Force $dir; continue }
+    } elseif (-not $r2.passed) { Say "  maintainer's fix does not pass here (env/setup): skip"; Add-Content $RejFile $p.url; Remove-Item -Recurse -Force $dir; continue }
     # back to the old source; files the fix added are removed
     foreach ($s in $src) { $null = G $dir checkout $base -- $s; if ($LASTEXITCODE -ne 0) { Remove-Item (Join-Path $dir $s) -Force -ErrorAction SilentlyContinue } }
     $null = G $dir add -A '--' @tests
