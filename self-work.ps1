@@ -19,6 +19,9 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [En
 $env:GH_PROMPT_DISABLED = '1'
 $env:GIT_TERMINAL_PROMPT = '0'
 $cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
+# temporary boost (config selfAuditBoost {until, maxIssues, perDay}): bigger bug hunts until the given time
+if ($cfg.selfAuditBoost -and (Get-Date) -lt [datetime]::Parse([string]$cfg.selfAuditBoost.until)) {
+  $cfg.selfAuditMaxIssues = [int]$cfg.selfAuditBoost.maxIssues; $cfg.selfAuditPerDay = [int]$cfg.selfAuditBoost.perDay }
 $LogDir = Join-Path $Bot 'logs'; $WorkDir = Join-Path $Bot 'work'; $RunsDir = Join-Path $Bot 'runs'; $SelfDir = Join-Path $Bot 'selfwork'
 $StateFile = Join-Path $Bot 'state.json'
 foreach ($d in $LogDir, $WorkDir, $RunsDir, $SelfDir) { if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null } }
@@ -237,7 +240,7 @@ try {
     $ok = @($done | Where-Object { $_.verdict -eq 'approve' })
     Set-Phase "finished: $($done.Count) PR(s), $($ok.Count) approved by Helium"
     # backlog empty: hunt for bugs next (a new process that waits for this one to release the lock)
-    if (-not $Audit -and -not $Issue -and $cfg.selfAuditWhenIdle -and $remaining -le $limit) {
+    if (-not $Issue -and $cfg.selfAuditWhenIdle -and ($Audit -or $remaining -le $limit)) {
       $today = (Get-Ist).ToString('yyyy-MM-dd'); $sf = Join-Path $LogDir 'audit-state.json'
       $runsToday = 0; if (Test-Path $sf) { $runsToday = @((Get-Content $sf -Raw | ConvertFrom-Json).runs | Where-Object { "$_" -like "$today*" }).Count }
       if ($runsToday -lt [int]$cfg.selfAuditPerDay) {
