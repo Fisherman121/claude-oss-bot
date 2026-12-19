@@ -1,0 +1,20 @@
+﻿[
+    {
+        "model":  "gemma4:12b",
+        "passed":  "7/7",
+        "seconds":  157,
+        "turns":  18,
+        "timedOut":  false,
+        "testsTampered":  false,
+        "pytest":  "7 passed in 0.01s"
+    },
+    {
+        "model":  "qwen3.5:9b",
+        "passed":  "7/7",
+        "seconds":  45,
+        "turns":  7,
+        "timedOut":  false,
+        "testsTampered":  false,
+        "pytest":  "7 passed in 0.01s"
+    }
+]
