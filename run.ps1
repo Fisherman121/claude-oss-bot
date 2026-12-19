@@ -117,6 +117,10 @@ function Invoke-ClaudeSession([string]$promptFile, [string]$runDir, [double]$bud
   Complete-Stream $claudeStream $claudeOut
   Set-Live @{ model = 'Claude'; repo = $script:curRepo; workPath = $wp; stream = $claudeStream; active = $false }
   if (-not $done) { Write-Log 'ERROR: Claude session timed out.'; return $false }
+  # plan limits only count when the session itself failed (a review of a rate-limit bug mentions "rate limit" too)
+  $failed = $true; try { $cj0 = Get-Content $claudeOut -Raw | ConvertFrom-Json; $failed = [bool]$cj0.is_error -or [string]$cj0.subtype -ne 'success' } catch {}
+  $limTxt = if ($failed) { ((Get-Content $claudeOut -Raw -ErrorAction SilentlyContinue) + ' ' + (Get-Content $claudeErr -Raw -ErrorAction SilentlyContinue) + ' ' + (Get-Content $claudeStream -Tail 5 -ErrorAction SilentlyContinue | Out-String)) } else { '' }
+  if ($failed -and $limTxt -match '(?i)(usage limit|limit reached|hit your limit|rate[_ ]limit(ed)?|out of (extra )?usage|5-hour limit|weekly limit|resets? (at )?\d)') { Set-ClaudeLimit ($Matches[0] + ' ' + ([regex]::Match($limTxt, '(?i)[^"]{0,80}(limit|resets?)[^"]{0,120}').Value)); return $false }
   try {
     $cj = Get-Content $claudeOut -Raw | ConvertFrom-Json
     $u = $cj.usage
@@ -291,6 +295,7 @@ function Get-SetupText([string]$lang) {
 
 # Results ledger: one JSON line per event (coder attempt, review verdict, PR opened). Summarise with stats.ps1.
 function Add-Ledger([hashtable]$e) {
+  if (-not $e.ContainsKey('cat') -and $script:curCat) { $e['cat'] = $script:curCat }
   try { $e['at'] = (Get-Ist).ToString('s'); [IO.File]::AppendAllText((Join-Path $Bot 'ledger.jsonl'), (($e | ConvertTo-Json -Compress -Depth 4) + "`n"), $utf8) } catch {}
 }
 
@@ -300,6 +305,40 @@ function Add-ModelLog([string]$model, [string]$task, [string]$prompt, [string]$r
   $e = [ordered]@{ at = (Get-Date).ToUniversalTime().ToString('o'); model = $model; task = $task; seconds = [math]::Round($seconds, 1)
     repo = $script:curRepo; prompt = (& $cut $prompt 1500); reply = (& $cut $reply 3000) }
   try { [IO.File]::AppendAllText((Join-Path $LogDir 'models.jsonl'), (($e | ConvertTo-Json -Compress -Depth 3) + "`n"), $utf8) } catch {}
+}
+# Category success estimate, used to search, vet and code the most promising areas first.
+# weight = (prior*K + approved reviews + 2*merged PRs) / (K + candidates tried): starts at the prior, learns from results.
+function Get-CategoryWeights {
+  $strength = [double]$cfg.categoryPriorStrength; $w = @{}; $stats = @{}   # (PowerShell names ignore case: no $K next to a loop $k)
+  foreach ($c in @($cfg.categories) + @([pscustomobject]@{ id = 'general'; name = 'General (language search)'; prior = $cfg.generalPrior })) { $stats[$c.id] = @{ name = $c.name; prior = [double]$c.prior; tried = 0; approved = 0; merged = 0; prs = 0 } }
+  foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -ErrorAction SilentlyContinue)) {
+    try { $e = $l | ConvertFrom-Json } catch { continue }
+    $c = [string]$e.cat; if (-not $c -or -not $stats.ContainsKey($c)) { continue }
+    if ($e.ev -eq 'plan') { $stats[$c].tried++ } elseif ($e.ev -eq 'review' -and $e.status -eq 'ready') { $stats[$c].approved++ } elseif ($e.ev -eq 'pr') { $stats[$c].prs++ }
+  }
+  $repoCat = @{}; foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -ErrorAction SilentlyContinue)) { try { $e = $l | ConvertFrom-Json; if ($e.repo -and $e.cat) { $repoCat[[string]$e.repo] = [string]$e.cat } } catch {} }
+  foreach ($p in @((Read-State).prs)) { if ($p.state -eq 'MERGED') { $c = if ($p.cat) { [string]$p.cat } else { $repoCat[[string]$p.repo] }; if ($c -and $stats.ContainsKey($c)) { $stats[$c].merged++ } } }
+  foreach ($cid in @($stats.Keys)) { $x = $stats[$cid]; $w[$cid] = [math]::Round(($x.prior * $strength + $x.approved + 2 * $x.merged) / ($strength + $x.tried), 3); $x.weight = $w[$cid] }
+  try { [IO.File]::WriteAllText((Join-Path $LogDir 'categories.json'), ($stats | ConvertTo-Json -Depth 4), $utf8) } catch {}
+  return $w
+}
+# Claude runs on the user's subscription (5-hour and weekly limits): when a limit is hit, pause Claude work until it resets.
+function Test-ClaudeAvailable {
+  $f = Join-Path $LogDir 'claude-limit.json'
+  if (-not (Test-Path $f)) { return $true }
+  try { $l = Get-Content $f -Raw | ConvertFrom-Json; if ((Get-Date) -lt [datetime]::Parse([string]$l.until)) { return $false } } catch {}
+  Remove-Item $f -ErrorAction SilentlyContinue; return $true
+}
+function Set-ClaudeLimit([string]$text) {
+  $until = (Get-Date).AddMinutes(60)
+  if ($text -match '\|(\d{10})\b') { $until = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).LocalDateTime }
+  elseif ($text -match '(?i)resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)') {
+    $h = [int]$Matches[1] % 12; if ($Matches[3] -eq 'pm') { $h += 12 }; $m = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+    $until = (Get-Date).Date.AddHours($h).AddMinutes($m + 2); if ($until -lt (Get-Date)) { $until = $until.AddDays(1) }
+  }
+  if ($text -match '(?i)weekly') { if ($until -lt (Get-Date).AddHours(6)) { $until = (Get-Date).AddHours(6) } }   # re-check a weekly limit every 6 h at most
+  [IO.File]::WriteAllText((Join-Path $LogDir 'claude-limit.json'), (@{ until = $until.ToString('o'); reason = $text.Substring(0, [Math]::Min(300, $text.Length)) } | ConvertTo-Json -Compress), $utf8)
+  Write-Log "Claude plan limit reached; Claude reviews paused until $($until.ToString('HH:mm')) (coding continues, fixes queue up)."
 }
 # Fix pools between runs: pending.json = tested fixes waiting for a Claude review; ready.json = approved, waiting for a PR slot.
 function Read-Pool([string]$name) {
@@ -515,6 +554,7 @@ try {
     foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
     if (@($fb | Where-Object { [datetime]::Parse($_.at.ToString()).ToUniversalTime() -gt $since }).Count -gt 0) { $needs = $p; break }
   }
+  if ($needs -and -not $DryRun -and -not (Test-ClaudeAvailable)) { Write-Log "Follow-up on $($needs.url) waits: Claude plan limit."; $needs = $null }
   if ($needs -and -not $DryRun) {
     Write-Log "Follow-up needed on $($needs.url)."
     $fuResult = Join-Path $RunDir 'followup.json'
@@ -578,8 +618,8 @@ try {
     $url = ($url -split "`n")[-1].Trim()
     $st = Read-State
     $st.attemptedIssues = @($st.attemptedIssues) + "$($res.repo)#$($res.issue)"
-    $st.prs = @($st.prs) + [pscustomobject]@{ url = $url; repo = $res.repo; issue = [int]$res.issue; branch = $res.branch; window = $win.Id; state = 'OPEN'; at = (Get-Ist).ToString('s'); kind = $kind; model = $model }
-    Add-Ledger @{ ev = 'pr'; run = $runId; kind = $kind; repo = [string]$res.repo; url = $url }
+    $st.prs = @($st.prs) + [pscustomobject]@{ url = $url; repo = $res.repo; issue = [int]$res.issue; branch = $res.branch; window = $win.Id; state = 'OPEN'; at = (Get-Ist).ToString('s'); kind = $kind; model = $model; cat = [string]$res.cat }
+    Add-Ledger @{ ev = 'pr'; run = $runId; kind = $kind; repo = [string]$res.repo; url = $url; cat = [string]$res.cat }
     Set-WindowOutcome $st $win 'pr' $url
     $script:state = Read-State
     Write-Log "PR opened: $url"
@@ -624,6 +664,38 @@ try {
   $iFrom = $now.AddDays(-[int]$cfg.maxIssueAgeDays).ToString('yyyy-MM-dd'); $iTo = $now.AddDays(-[int]$cfg.minIssueAgeDays).ToString('yyyy-MM-dd')
   $gqFile = Join-Path $RunDir 'gq.json'; $searchCalls = 0; $rawIssues = 0
   $langRank = @{}; $li = 0; foreach ($l in $cfg.languages) { $langRank[[string]$l] = $li; $li++ }
+  $catW = Get-CategoryWeights
+  Write-Log "Category weights: $((($catW.GetEnumerator() | Sort-Object Value -Descending) | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', ')"
+  # 1a) category searches: repos by GitHub topic (with their open labelled issues in the same query), best category first
+  $rq = 'query($q:String!){search(type:REPOSITORY,query:$q,first:30){nodes{... on Repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt homepageUrl owner{__typename} licenseInfo{key} defaultBranchRef{name} primaryLanguage{name} issues(first:12,states:OPEN,labels:["bug","good first issue","help wanted","documentation","easy","good-first-issue","beginner friendly"],orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title url body createdAt assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body author{login}}}}}}}}}'
+  $catRepos = 0
+  foreach ($cat in @($cfg.categories | Sort-Object { -[double]$catW[$_.id] })) {
+    $before = $repoPool.Count
+    foreach ($topic in @($cat.topics)) {
+      $s = "topic:$topic stars:$($cat.minStars)..$($cat.maxStars) pushed:>$since archived:false fork:false $(if ($cat.createdAfter) { "created:>$($cat.createdAfter)" }) sort:updated-desc"
+      [IO.File]::WriteAllText($gqFile, (@{ query = $rq; variables = @{ q = $s } } | ConvertTo-Json -Depth 5 -Compress), $utf8)
+      $j = Invoke-GhJson api graphql --input $gqFile; $searchCalls++
+      if (-not $j) { Start-Sleep 5; continue }
+      foreach ($rp in @($j.data.search.nodes)) {
+        if (-not $rp -or $rp.isFork -or $rp.isArchived -or -not $rp.licenseInfo -or [int]$rp.diskUsage -gt [int]$cfg.maxRepoSizeKb) { continue }
+        if ($cat.orgOnly -and $rp.owner.__typename -ne 'Organization') { continue }
+        if ($cat.needsHomepage -and -not $rp.homepageUrl) { continue }
+        if ([datetime]$rp.createdAt -gt [datetime]$createdBefore -or [datetime]$rp.pushedAt -lt [datetime]$since) { continue }
+        $rn = $rp.nameWithOwner
+        $iss = @($rp.issues.nodes | Where-Object { $_ -and [int]$_.comments.totalCount -le [int]$cfg.maxIssueComments -and [datetime]$_.createdAt -ge [datetime]$iFrom -and [datetime]$_.createdAt -le [datetime]$iTo })
+        $rawIssues += @($rp.issues.nodes).Count
+        if ($iss.Count -eq 0 -or $repoPool.ContainsKey($rn)) { continue }
+        $repoPool[$rn] = [pscustomobject]@{ fullName = $rn; stargazersCount = $rp.stargazerCount; license = [pscustomobject]@{ key = $rp.licenseInfo.key }
+          defaultBranch = $rp.defaultBranchRef.name; language = [string]$rp.primaryLanguage.name; size = $rp.diskUsage; cat = $cat.id }
+        $globalIssues[$rn] = @($iss | ForEach-Object { [pscustomobject]@{ number = $_.number; title = $_.title; url = $_.url; createdAt = $_.createdAt; body = $_.body
+              comments = @($_.comments.nodes); labels = @($_.labels.nodes); assignees = $(if ([int]$_.assignees.totalCount -gt 0) { @('assigned') } else { @() }) } })
+      }
+      Start-Sleep -Milliseconds 500
+    }
+    $catRepos += $repoPool.Count - $before
+    Write-Log "Category '$($cat.name)' (weight $($catW[$cat.id])): $($repoPool.Count - $before) repos with open labelled issues."
+  }
+  # 1b) language issue search (category 'general')
   foreach ($lang in $cfg.languages) {
     $labels = if (@($cfg.priorityLanguages) -contains $lang) { @($cfg.searchLabels) } else { @($cfg.searchLabels | Select-Object -First 2) }
     foreach ($lbl in $labels) {
@@ -642,7 +714,7 @@ try {
           $rn = $rp.nameWithOwner
           if (-not $repoPool.ContainsKey($rn)) {
             $repoPool[$rn] = [pscustomobject]@{ fullName = $rn; stargazersCount = $rp.stargazerCount; license = [pscustomobject]@{ key = $rp.licenseInfo.key }
-              defaultBranch = $rp.defaultBranchRef.name; language = [string]$rp.primaryLanguage.name; size = $rp.diskUsage }
+              defaultBranch = $rp.defaultBranchRef.name; language = [string]$rp.primaryLanguage.name; size = $rp.diskUsage; cat = 'general' }
             $globalIssues[$rn] = @()
           }
           if (@($globalIssues[$rn] | Where-Object { $_.number -eq $n.number }).Count -eq 0) {
@@ -662,7 +734,7 @@ try {
       foreach ($flag in '--good-first-issues', '--help-wanted-issues') {
         $res = Invoke-GhJson search repos --language $lang --stars ">=$($cfg.minStars)" $flag '>=2' --archived=false --updated ">=$since" --created "<=$createdBefore" `
           --sort updated --limit 100 --json 'fullName,stargazersCount,license,isFork,defaultBranch,language,size'
-        foreach ($r in @($res)) { if ($r -and -not $r.isFork -and $r.license -and [int]$r.size -le [int]$cfg.maxRepoSizeKb -and -not $repoPool.ContainsKey($r.fullName)) { $repoPool[$r.fullName] = $r } }
+        foreach ($r in @($res)) { if ($r -and -not $r.isFork -and $r.license -and [int]$r.size -le [int]$cfg.maxRepoSizeKb -and -not $repoPool.ContainsKey($r.fullName)) { $r | Add-Member -Force cat 'general'; $repoPool[$r.fullName] = $r } }
       }
     }
     Write-Log "Repo-first fallback search: $($repoPool.Count) repos in pool."
@@ -670,7 +742,9 @@ try {
   $openRepos = @($openPrs | ForEach-Object { $_.repo })
   # global-search repos first (preferred languages first, random within a language), then fallback repos
   $repoList = @($repoPool.Keys | Where-Object { $state.blockedRepos -notcontains $_ -and $openRepos -notcontains $_ } |
-      Sort-Object @{ Expression = { if ($globalIssues.ContainsKey($_)) { 0 } else { 1 } } }, @{ Expression = { $l = ([string]$repoPool[$_].language).ToLower().Replace('c#', 'csharp'); if ($langRank.ContainsKey($l)) { $langRank[$l] } else { 99 } } }, @{ Expression = { Get-Random } })
+      Sort-Object @{ Expression = { if ($globalIssues.ContainsKey($_)) { 0 } else { 1 } } }, @{ Expression = { -[double]$catW[[string]$repoPool[$_].cat] } }, @{ Expression = { $l = ([string]$repoPool[$_].language).ToLower().Replace('c#', 'csharp'); if ($langRank.ContainsKey($l)) { $langRank[$l] } else { 99 } } }, @{ Expression = { Get-Random } })
+  $catCount = ($repoPool.Values | Group-Object cat | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
+  Write-Log "Repo pool by category: $catCount"
   Write-Log "Repo pool: $($repoPool.Count) repos ($($globalIssues.Count) with search-matched issues), $($repoList.Count) eligible."
 
   $aiTerm = '(?i)(\bAI\b|\bLLMs?\b|chatgpt|copilot|claude|generative|language model|machine[- ]generated|AI[- ](generated|assisted|tools?))'
@@ -748,7 +822,7 @@ try {
         $ilbl = (@($i.labels | ForEach-Object { $_.name }) -join ' | ')
         if ($ilbl -match '(?i)feedback|needs[- ]?(design|discussion|decision|info|triage|repro|confirmation)|question|blocked|wontfix|won''t fix|on[- ]hold|waiting|duplicate|invalid|stale|in progress|claimed|assigned') { Add-Why 'issue label needs decision'; continue }
         if (Test-LinkedPr $r $i.number) { Add-Why 'issue has linked PR'; continue }
-        $pre += [pscustomobject]@{ repository = [pscustomobject]@{ nameWithOwner = $r }; number = $i.number; title = $i.title; url = $i.url
+        $pre += [pscustomobject]@{ repository = [pscustomobject]@{ nameWithOwner = $r }; cat = [string]$repoPool[$r].cat; number = $i.number; title = $i.title; url = $i.url
           createdAt = $i.createdAt; commentsCount = @($i.comments).Count; labels = $i.labels; body = $i.body
           recentComments = (@($human | Select-Object -Last 4 | ForEach-Object { $cb = [string]$_.body; if ($cb.Length -gt 600) { $cb = $cb.Substring(0, 600) }; "[$($_.author.login)] $cb" }) -join "`n---`n") }
         $found++
@@ -815,7 +889,9 @@ try {
       } catch { }
     }
     $rn = $c.repository.nameWithOwner
+    $cw = [double]$catW[[string]$c.cat]; $score += [math]::Round($cw * [double]$cfg.categoryScoreScale, 1)
     $scored += [pscustomobject]@{
+      cat = [string]$c.cat; catWeight = $cw
       repo = $rn; issue = $c.number; title = $c.title; url = $c.url; comments = $c.commentsCount
       labels = @($c.labels | ForEach-Object { $_.name }); score = $score; localTriage = $tri
       stars = $repoInfo[$rn].stars; license = $repoInfo[$rn].license; defaultBranch = $repoInfo[$rn].defaultBranch; language = $repoInfo[$rn].language
@@ -869,7 +945,7 @@ try {
     Set-GitIdentity $path
     $ErrorActionPreference = 'Stop'
     $body = [string]$src.body; if ($body.Length -gt 6000) { $body = $body.Substring(0, 6000) + "`n[...truncated]" }
-    $script:curRepo = $cand.repo; $script:curLang = $cand.language; $script:curSource = 'issue'
+    $script:curRepo = $cand.repo; $script:curLang = $cand.language; $script:curSource = 'issue'; $script:curCat = [string]$cand.cat
     # free planning pass: where to change what; also a cheap feasibility gate before spending coder time
     $plan = Get-FixPlan $cand $body $path
     $planText = ''
@@ -904,7 +980,7 @@ try {
     $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
     if ($ok) {
       $pending += [pscustomobject]@{ repo = $cand.repo; issue = [int]$cand.issue; title = $cand.title; path = $path; branch = $branch; repoName = $repoName
-        base = $cand.defaultBranch; language = $cand.language; model = $usedModel; summary = "($usedModel) $($rep.summary) Tests: $($rep.testsRun)"; at = (Get-Ist).ToString('s') }
+        base = $cand.defaultBranch; language = $cand.language; cat = [string]$cand.cat; model = $usedModel; summary = "($usedModel) $($rep.summary) Tests: $($rep.testsRun)"; at = (Get-Ist).ToString('s') }
       Save-Pool 'pending' $pending; $produced++; $room--
       Write-Log "Queued for review: $($cand.repo)#$($cand.issue) ($($pending.Count) waiting)."
     }
@@ -915,7 +991,8 @@ try {
   if (-not $DryRun -and $pending.Count -gt 0) {
     $reviewsUsed = Get-ReviewsLastHour
     $outOfCands = $produced -eq 0 -or $tried -ge [int]$cfg.localCoderMaxCandidates -or $room -le 0 -or ((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes
-    if ($reviewsUsed -ge [int]$cfg.maxReviewsPerHour) { Write-Log "Review cap reached ($reviewsUsed/$($cfg.maxReviewsPerHour) this hour); $($pending.Count) fix(es) wait for the next slot." }
+    if (-not (Test-ClaudeAvailable)) { Write-Log "Claude plan limit: $($pending.Count) fix(es) wait for review until it resets." }
+    elseif ($reviewsUsed -ge [int]$cfg.maxReviewsPerHour) { Write-Log "Review cap reached ($reviewsUsed/$($cfg.maxReviewsPerHour) this hour); $($pending.Count) fix(es) wait for the next slot." }
     elseif ($pending.Count -ge [int]$cfg.reviewBatchSize -or $outOfCands) {
       $batch = @($pending | Select-Object -First ([int]$cfg.reviewBatchSize))
       foreach ($b in $batch) { Invoke-Gh repo fork $b.repo --clone=false | Out-Null }
@@ -931,15 +1008,17 @@ try {
       Write-Log "Reviewer: Claude reviewing $($batch.Count) fix(es) in one session: $(($batch | ForEach-Object { "$($_.repo)#$($_.issue)" }) -join ', ') (cap `$$budget)"
       Add-Ledger @{ ev = 'review_session'; run = $runId; count = $batch.Count }
       $script:curRepo = (@($batch | ForEach-Object { $_.repo }) -join ', ')
-      $null = Invoke-ClaudeSession $promptFile $RunDir $budget
+      $okSession = Invoke-ClaudeSession $promptFile $RunDir $budget
       $script:progress = $true
+      if (-not $okSession -and -not (Test-ClaudeAvailable)) { Write-Log 'Review interrupted by the Claude plan limit; fixes stay queued.'; $batch = @() }
       $ready = @(Read-Pool 'ready')
       foreach ($b in $batch) {
+        $script:curCat = [string]$b.cat
         $r = $null; if (Test-Path $b.result) { try { $r = Get-Content $b.result -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
         $st = if ($r) { [string]$r.status } else { 'missing' }
         Add-Ledger @{ ev = 'review'; run = $runId; kind = 'issue'; status = $st; repo = $b.repo; issue = $b.issue; reason = ([string]$r.reason).Substring(0, [Math]::Min(200, ([string]$r.reason).Length)) }
         if ($st -eq 'ready' -and $r.testsPassed -and ([string]$r.branch).StartsWith($cfg.branchPrefix) -and ([string]$r.fork).StartsWith("$ghUser/")) {
-          $r | Add-Member -Force at (Get-Ist).ToString('s'); $r | Add-Member -Force kind 'issue'; $r | Add-Member -Force model ([string]$b.model)
+          $r | Add-Member -Force at (Get-Ist).ToString('s'); $r | Add-Member -Force kind 'issue'; $r | Add-Member -Force model ([string]$b.model); $r | Add-Member -Force cat ([string]$b.cat)
           if (-not $r.baseBranch) { $r | Add-Member -Force baseBranch $b.base }
           if (-not $r.localPath) { $r | Add-Member -Force localPath $b.path }
           $ready += $r; $reviewedNow++
@@ -955,7 +1034,7 @@ try {
   $issueWork = $produced -gt 0 -or $pending.Count -gt 0 -or @(Read-Pool 'ready').Count -gt 0
 
   # ---------- Stage 1b: proactive mode - provable defects found by a linter, no issue needed ----------
-  if (-not $localOk -and -not $issueWork -and $cfg.proactive -and (Get-ReviewsLastHour) -lt [int]$cfg.maxReviewsPerHour) {
+  if (-not $localOk -and -not $issueWork -and $cfg.proactive -and (Get-ReviewsLastHour) -lt [int]$cfg.maxReviewsPerHour -and (Test-ClaudeAvailable)) {
     $pLangs = @($cfg.proactiveLanguages)
     $pool = @($repoInfo.Keys | Where-Object { $pLangs -contains $repoInfo[$_].language -and -not $repoInfo[$_].issueFirst -and $state.attemptedIssues -notcontains "$_#proactive" } | Get-Random -Count 1000 | Select-Object -First ([int]$cfg.proactiveRepos))
     Write-Log "Proactive: scanning $($pool.Count) vetted repos ($($pLangs -join '/'); error-class checks only)."
@@ -1129,7 +1208,7 @@ try {
   } elseif ($issueWork -or $DryRun) {
     if ($DryRun) { Write-Log 'Dry run finished.' } else { Write-Log "Run done: $produced new fix(es) queued, $reviewedNow approved this run." }
     exit 0
-  } elseif ($cfg.claudeFallback -and $top.Count -gt 0 -and (Get-ReviewsLastHour) -lt [int]$cfg.maxReviewsPerHour) {
+  } elseif ($cfg.claudeFallback -and $top.Count -gt 0 -and (Get-ReviewsLastHour) -lt [int]$cfg.maxReviewsPerHour -and (Test-ClaudeAvailable)) {
     Add-Ledger @{ ev = 'review_session'; run = $runId; count = 0; fallback = $true }; $script:progress = $true
     Write-Log 'Local coder found no fix; Claude fallback enabled.'
     $prompt = Expand-Template 'PROMPT.md' @{ GH_USER = $ghUser; GIT_MAIL = $gitMail; CANDIDATES = $candFile; WORK = $WorkDir; RESULT = $resultFile; BOT = $Bot

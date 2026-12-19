@@ -119,6 +119,8 @@ function pipeline() {
   for (const l of tail(path.join(BOT, 'ledger.jsonl'), 300)) { try { const e = JSON.parse(l); if (e.ev === 'review_session' && String(e.at) > hourAgo) reviewsHour++; } catch { } }
   return {
     pending: pool('pending'), ready: pool('ready'), reviewsHour,
+    categories: json(path.join(BOT, 'logs', 'categories.json')),
+    claudeLimit: (() => { const l = json(path.join(BOT, 'logs', 'claude-limit.json')); return l && Date.parse(l.until) > Date.now() ? l : null; })(),
     today, runs, candidates: sum(vetted, 2), reposVetted: sum(vetted, 1),
     coderTries: coder.length, coderOk: coder.filter(m => m[3] === 'True').length,
     reviews, approved, prs, current, lastEnd: lastEnd || null,
