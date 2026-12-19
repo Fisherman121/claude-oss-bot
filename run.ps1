@@ -301,6 +301,21 @@ function Add-ModelLog([string]$model, [string]$task, [string]$prompt, [string]$r
     repo = $script:curRepo; prompt = (& $cut $prompt 1500); reply = (& $cut $reply 3000) }
   try { [IO.File]::AppendAllText((Join-Path $LogDir 'models.jsonl'), (($e | ConvertTo-Json -Compress -Depth 3) + "`n"), $utf8) } catch {}
 }
+# Fix pools between runs: pending.json = tested fixes waiting for a Claude review; ready.json = approved, waiting for a PR slot.
+function Read-Pool([string]$name) {
+  # Windows PowerShell's ConvertFrom-Json emits a JSON array as ONE object: assign first, then enumerate
+  $f = Join-Path $Bot "$name.json"
+  if (Test-Path $f) { try { $d = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json; return @($d | ForEach-Object { $_ } | Where-Object { $_ }) } catch {} }
+  return @()
+}
+function Save-Pool([string]$name, $items) { [IO.File]::WriteAllText((Join-Path $Bot "$name.json"), (ConvertTo-Json @($items) -Depth 8), $utf8) }
+function Get-ReviewsLastHour {
+  $cut = (Get-Ist).AddHours(-1); $n = 0
+  foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -Tail 300 -ErrorAction SilentlyContinue)) {
+    try { $e = $l | ConvertFrom-Json; if ($e.ev -eq 'review_session' -and [datetime]::Parse([string]$e.at) -gt $cut) { $n++ } } catch {}
+  }
+  return $n
+}
 function Set-Live([hashtable]$e) {
   try { $e['updated'] = (Get-Date).ToUniversalTime().ToString('o'); [IO.File]::WriteAllText((Join-Path $LogDir 'live.json'), ($e | ConvertTo-Json -Compress -Depth 3), $utf8) } catch {}
 }
@@ -435,7 +450,9 @@ function Expand-Template([string]$name, [hashtable]$vars) {
 # ---------- single-instance lock ----------
 $mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
 # a chained attempt waits for the run that started it to release the lock
-if (-not $mutex.WaitOne($(if ($Chain -gt 0) { 300000 } else { 0 }))) { Write-Log 'Another run is in progress; exiting.'; exit 0 }
+if ($Chain -gt 0) { Start-Sleep 45 }
+if (-not $mutex.WaitOne($(if ($Chain -gt 0) { 600000 } else { 0 }))) { Write-Log 'Another run is in progress; exiting.'; exit 0 }
+$script:progress = $false   # set when this run tried a candidate, reviewed or opened a PR: then the next run starts right away
 
 try {
   $now = Get-Ist
@@ -449,10 +466,7 @@ try {
   # ---------- window gate: one PR max per window, no catch-up ----------
   $w = @($state.windows | Where-Object { $_.id -eq $win.Id })
   if ($w.Count -gt 0 -and -not $DryRun) {
-    if ($w[0].outcome -eq 'pr') { Write-Log "PR already made this window ($($w[0].detail)); exiting."; exit 0 }
-    if (-not $Force -and $w[0].outcome -eq 'followup') { Write-Log 'Window used for a review follow-up; exiting.'; exit 0 }
-    if (-not $Force -and $w[0].outcome -eq 'none' -and [int]$w[0].attempts -ge [int]$cfg.maxAttemptsPerWindow) { Write-Log "Already tried $($w[0].attempts)x this window; waiting for the next one."; exit 0 }
-    if (-not $Force -and [int]$w[0].errors -ge 2) { Write-Log 'Two errors already this window; waiting for the next one.'; exit 0 }
+    if (-not $Force -and [int]$w[0].errors -ge 3) { Write-Log 'Three errors already this window; waiting for the next one.'; exit 0 }
   }
 
   $ghUser = Invoke-Gh api user --jq .login
@@ -463,7 +477,8 @@ try {
   if (-not $ghUser) { Write-Log 'ERROR: gh is not authenticated.'; if (-not $DryRun) { Set-WindowOutcome $state $win 'error' 'gh auth' }; exit 1 }
 
   # clean clones from earlier runs (never during a dry/prefetch run: a real run may be using them right now)
-  if (-not $DryRun) { Get-ChildItem $WorkDir -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+  $keepPaths = @(@(Read-Pool 'pending') + @(Read-Pool 'ready') | ForEach-Object { [string]$_.path; [string]$_.localPath } | Where-Object { $_ })
+  if (-not $DryRun) { Get-ChildItem $WorkDir -Directory -ErrorAction SilentlyContinue | Where-Object { $keepPaths -notcontains $_.FullName } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
 
   # ---------- refresh tracked PRs; block repos that rejected us ----------
   $openPrs = @()
@@ -521,17 +536,61 @@ try {
     foreach ($p in $state.prs) { if ($p.url -eq $needs.url) {
         $p | Add-Member -Force followups (1 + [int]$p.followups); $p | Add-Member -Force lastFollowup ([DateTime]::UtcNow.ToString('o')) } }
     Set-WindowOutcome $state $win 'followup' $needs.url
-    exit 0
+    $script:progress = $true; exit 0
   }
-  if ($openPrs.Count -ge $cfg.maxOpenBotPRs -and -not $DryRun) {
-    Write-Log 'Open-PR cap reached; not opening another until some are merged/closed.'
-    Set-WindowOutcome $state $win 'capped' "open=$($openPrs.Count)"; exit 0
-  }
+  $canPublish = $true
+  if ($openPrs.Count -ge $cfg.maxOpenBotPRs) { $canPublish = $false; Write-Log 'Open-PR cap reached; fixes will queue until some PRs are merged/closed.' }
   # daily ramp cap (account safety while the merge rate is unproven)
   $prsToday = @($state.prs | Where-Object { ([string]$_.at).StartsWith((Get-Ist).ToString('yyyy-MM-dd')) }).Count
-  if ($prsToday -ge [int]$cfg.maxPrsPerDay -and -not $DryRun) {
-    Write-Log "Daily PR cap reached ($prsToday/$($cfg.maxPrsPerDay)); next PR tomorrow."
-    Set-WindowOutcome $state $win 'capped' "daily=$prsToday"; exit 0
+  if ($prsToday -ge [int]$cfg.maxPrsPerDay) { $canPublish = $false; Write-Log "Daily PR cap reached ($prsToday/$($cfg.maxPrsPerDay)); fixes will queue for tomorrow." }
+  $prThisWindow = @($state.windows | Where-Object { $_.id -eq $win.Id -and $_.outcome -eq 'pr' }).Count -gt 0
+  $pending = @(Read-Pool 'pending'); $ready = @(Read-Pool 'ready')
+  $ready = @($ready | Where-Object { [datetime]::Parse([string]$_.at) -gt (Get-Ist).AddHours(-[int]$cfg.readyMaxAgeHours) })
+  $pending = @($pending | Where-Object { [datetime]::Parse([string]$_.at) -gt (Get-Ist).AddHours(-[int]$cfg.readyMaxAgeHours) -and (Test-Path ([string]$_.path)) })
+  if (-not $DryRun) { Save-Pool 'pending' $pending; Save-Pool 'ready' $ready }
+  Write-Log "Queues: $($pending.Count) fix(es) waiting for review, $($ready.Count) approved and waiting for a PR slot; Claude reviews in the last hour: $(Get-ReviewsLastHour)/$($cfg.maxReviewsPerHour)."
+
+  # opens one queued, approved fix if this window has no PR yet; re-checks it first (it may have gone stale while queued)
+  function Publish-Ready {
+    if ($DryRun -or -not $canPublish -or $script:prThisWindow) { return }
+    $q = @(Read-Pool 'ready'); $keep = @(); $done = $false
+    foreach ($it in $q) {
+      if ($done) { $keep += $it; continue }
+      $why = @()
+      $iv = Invoke-GhJson issue view $it.issue -R $it.repo --json 'state,comments'
+      if (-not $iv) { $why += 'issue unreadable' } elseif ($iv.state -ne 'OPEN') { $why += 'issue closed' }
+      elseif (@($iv.comments | Where-Object { [datetime]::Parse($_.createdAt.ToString()) -gt [datetime]::Parse([string]$it.at).ToUniversalTime() -and [string]$_.author.login -ne $ghUser -and $_.body -match '(?i)(work(ing)? on (this|it)|i''ll (work|take|open|submit)|(opened|submitted|created) (a |the )?(pr|pull request)|fix (branch|is) (is )?ready|github\.com/[\w.-]+/[\w.-]+/(pull|compare|commit)/|修复|提交|対応します)' }).Count -gt 0) { $why += 'claimed after review' }
+      if (Test-LinkedPr $it.repo ([int]$it.issue)) { $why += 'a PR is now linked' }
+      if (-not (Invoke-Gh api "repos/$($it.fork)/branches/$($it.branch)" --jq .name)) { $why += 'branch missing on fork' }
+      if ($why.Count) { Write-Log "Queued fix $($it.repo)#$($it.issue) dropped: $($why -join '; ')."; $state.attemptedIssues = @($state.attemptedIssues) + "$($it.repo)#$($it.issue)"; Save-State $state; continue }
+      $url = Open-Pr $it ([string]$it.kind) ([string]$it.model)
+      if ($url) { $done = $true; $script:prThisWindow = $true; $script:progress = $true } else { $keep += $it; $done = $true }
+    }
+    Save-Pool 'ready' $keep
+  }
+  function Open-Pr($res, [string]$kind, [string]$model) {
+    $base = [string]$res.baseBranch
+    $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>This pull request was prepared with AI assistance (Claude Code) and tested locally with ``$($res.testsRun)``. Happy to revise it, or feel free to close it if it is not wanted.</sub>" }
+    $bodyFile = Join-Path $RunDir "pr-body-$($res.issue).md"; [IO.File]::WriteAllText($bodyFile, ([string]$res.body + $footer), $utf8)
+    $forkOwner = ([string]$res.fork).Split('/')[0]
+    $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title (([string]$res.title).Replace('"', "'")) --body-file $bodyFile
+    if (-not $url) { Write-Log "ERROR: gh pr create failed for $($res.repo) (the repo may restrict PRs)."; return $null }
+    $url = ($url -split "`n")[-1].Trim()
+    $st = Read-State
+    $st.attemptedIssues = @($st.attemptedIssues) + "$($res.repo)#$($res.issue)"
+    $st.prs = @($st.prs) + [pscustomobject]@{ url = $url; repo = $res.repo; issue = [int]$res.issue; branch = $res.branch; window = $win.Id; state = 'OPEN'; at = (Get-Ist).ToString('s'); kind = $kind; model = $model }
+    Add-Ledger @{ ev = 'pr'; run = $runId; kind = $kind; repo = [string]$res.repo; url = $url }
+    Set-WindowOutcome $st $win 'pr' $url
+    $script:state = Read-State
+    Write-Log "PR opened: $url"
+    return $url
+  }
+  $script:prThisWindow = $prThisWindow
+  Publish-Ready
+  $backlog = @(Read-Pool 'pending').Count + @(Read-Pool 'ready').Count
+  if (-not $DryRun -and $backlog -ge [int]$cfg.maxBacklog -and (Get-ReviewsLastHour) -ge [int]$cfg.maxReviewsPerHour) {
+    Write-Log "Backlog full ($backlog queued fixes) and review cap reached; nothing to do until the next hour."
+    exit 0
   }
 
   # ---------- prefetched queue: skip discovery + triage if a fresh one exists ----------
@@ -786,11 +845,16 @@ try {
   $resultFile = Join-Path $RunDir 'result.json'
 
   # ---------- Stage 1: local model codes the fix (free); Claude only reviews ----------
-  $localOk = $null; $tried = 0
+  $localOk = $null; $tried = 0; $produced = 0
+  $pending = @(Read-Pool 'pending'); $queuedKeys = @(($pending + @(Read-Pool 'ready')) | ForEach-Object { "$($_.repo)#$($_.issue)" })
+  $room = [int]$cfg.maxBacklog - @(Read-Pool 'pending').Count - @(Read-Pool 'ready').Count
+  if ($room -le 0) { Write-Log "Backlog full ($($cfg.maxBacklog) queued fixes); not coding new ones this run." }
   foreach ($cand in $top) {
+    if ($room -le 0 -or $pending.Count -ge [int]$cfg.reviewBatchSize) { break }
+    if ($queuedKeys -contains "$($cand.repo)#$($cand.issue)") { continue }
     if ($tried -ge [int]$cfg.localCoderMaxCandidates) { break }
     if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { Write-Log 'Local coding time budget used up.'; break }
-    $tried++
+    $tried++; $script:progress = $true
     $src = @($cands | Where-Object { $_.repository.nameWithOwner -eq $cand.repo -and $_.number -eq $cand.issue })[0]
     $repoName = $cand.repo.Split('/')[1]
     $path = Join-Path $WorkDir "$repoName-$($cand.issue)"
@@ -837,12 +901,61 @@ try {
       if ($ok) { $usedModel = $m; break }
       & git -C $path reset --quiet --hard "origin/$($cand.defaultBranch)" 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
     }
-    if ($ok) { $localOk = [pscustomobject]@{ cand = $cand; path = $path; branch = $branch; repoName = $repoName; report = $rep; model = $usedModel }; break }
     $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
+    if ($ok) {
+      $pending += [pscustomobject]@{ repo = $cand.repo; issue = [int]$cand.issue; title = $cand.title; path = $path; branch = $branch; repoName = $repoName
+        base = $cand.defaultBranch; language = $cand.language; model = $usedModel; summary = "($usedModel) $($rep.summary) Tests: $($rep.testsRun)"; at = (Get-Ist).ToString('s') }
+      Save-Pool 'pending' $pending; $produced++; $room--
+      Write-Log "Queued for review: $($cand.repo)#$($cand.issue) ($($pending.Count) waiting)."
+    }
   }
 
+  # ---------- Stage 2: one Claude session reviews all waiting fixes (max reviewBatchSize), at most maxReviewsPerHour sessions ----------
+  $reviewedNow = 0
+  if (-not $DryRun -and $pending.Count -gt 0) {
+    $reviewsUsed = Get-ReviewsLastHour
+    $outOfCands = $produced -eq 0 -or $tried -ge [int]$cfg.localCoderMaxCandidates -or $room -le 0 -or ((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes
+    if ($reviewsUsed -ge [int]$cfg.maxReviewsPerHour) { Write-Log "Review cap reached ($reviewsUsed/$($cfg.maxReviewsPerHour) this hour); $($pending.Count) fix(es) wait for the next slot." }
+    elseif ($pending.Count -ge [int]$cfg.reviewBatchSize -or $outOfCands) {
+      $batch = @($pending | Select-Object -First ([int]$cfg.reviewBatchSize))
+      foreach ($b in $batch) { Invoke-Gh repo fork $b.repo --clone=false | Out-Null }
+      Start-Sleep 5
+      $items = @(); $n = 0
+      foreach ($b in $batch) {
+        $n++; $b | Add-Member -Force result (Join-Path $RunDir "review-$n.json")
+        $items += "### Fix $n of $($batch.Count): $($b.repo)#$($b.issue) - $($b.title)`n- REPO: ``$($b.repo)``  ISSUE: $($b.issue)  REPO_NAME: ``$($b.repoName)```n- PATH: ``$($b.path)```n- BRANCH: ``$($b.branch)``  BASE: ``$($b.base)```n- Local coder's report: $($b.summary)`n- RESULT file: ``$($b.result)``"
+      }
+      $rp = Expand-Template 'REVIEW_BATCH.md' @{ GH_USER = $ghUser; COUNT = $batch.Count; ITEMS = ($items -join "`n`n") }
+      $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
+      $budget = [double]$cfg.claudeMaxBudgetUsd + [double]$cfg.reviewBudgetPerExtraFixUsd * ($batch.Count - 1)
+      Write-Log "Reviewer: Claude reviewing $($batch.Count) fix(es) in one session: $(($batch | ForEach-Object { "$($_.repo)#$($_.issue)" }) -join ', ') (cap `$$budget)"
+      Add-Ledger @{ ev = 'review_session'; run = $runId; count = $batch.Count }
+      $script:curRepo = (@($batch | ForEach-Object { $_.repo }) -join ', ')
+      $null = Invoke-ClaudeSession $promptFile $RunDir $budget
+      $script:progress = $true
+      $ready = @(Read-Pool 'ready')
+      foreach ($b in $batch) {
+        $r = $null; if (Test-Path $b.result) { try { $r = Get-Content $b.result -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+        $st = if ($r) { [string]$r.status } else { 'missing' }
+        Add-Ledger @{ ev = 'review'; run = $runId; kind = 'issue'; status = $st; repo = $b.repo; issue = $b.issue; reason = ([string]$r.reason).Substring(0, [Math]::Min(200, ([string]$r.reason).Length)) }
+        if ($st -eq 'ready' -and $r.testsPassed -and ([string]$r.branch).StartsWith($cfg.branchPrefix) -and ([string]$r.fork).StartsWith("$ghUser/")) {
+          $r | Add-Member -Force at (Get-Ist).ToString('s'); $r | Add-Member -Force kind 'issue'; $r | Add-Member -Force model ([string]$b.model)
+          if (-not $r.baseBranch) { $r | Add-Member -Force baseBranch $b.base }
+          if (-not $r.localPath) { $r | Add-Member -Force localPath $b.path }
+          $ready += $r; $reviewedNow++
+          Write-Log "Review: approved $($b.repo)#$($b.issue)."
+        } else { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })" }
+      }
+      Save-Pool 'ready' $ready
+      $left = @(Read-Pool 'pending' | Where-Object { $k = "$($_.repo)#$($_.issue)"; @($batch | Where-Object { "$($_.repo)#$($_.issue)" -eq $k }).Count -eq 0 })
+      Save-Pool 'pending' $left; $pending = $left
+      Publish-Ready
+    }
+  }
+  $issueWork = $produced -gt 0 -or $pending.Count -gt 0 -or @(Read-Pool 'ready').Count -gt 0
+
   # ---------- Stage 1b: proactive mode - provable defects found by a linter, no issue needed ----------
-  if (-not $localOk -and $cfg.proactive) {
+  if (-not $localOk -and -not $issueWork -and $cfg.proactive -and (Get-ReviewsLastHour) -lt [int]$cfg.maxReviewsPerHour) {
     $pLangs = @($cfg.proactiveLanguages)
     $pool = @($repoInfo.Keys | Where-Object { $pLangs -contains $repoInfo[$_].language -and -not $repoInfo[$_].issueFirst -and $state.attemptedIssues -notcontains "$_#proactive" } | Get-Random -Count 1000 | Select-Object -First ([int]$cfg.proactiveRepos))
     Write-Log "Proactive: scanning $($pool.Count) vetted repos ($($pLangs -join '/'); error-class checks only)."
@@ -894,7 +1007,7 @@ try {
   }
 
   # ---------- Stage 1c: typo fixes in docs (codespell finds them, Gemini/Ollama vets each one; no coder, no Claude) ----------
-  if (-not $localOk -and $cfg.typoMode) {
+  if (-not $localOk -and -not $issueWork -and $cfg.typoMode) {
     if (-not ($state.PSObject.Properties.Name -contains 'typoRepos')) { $state | Add-Member typoRepos @() }
     $cut = (Get-Date).AddDays(-[int]$cfg.typoRepoCooldownDays)
     $recent = @($state.typoRepos | Where-Object { $_ -and [datetime]::Parse([string]$_.at) -gt $cut } | ForEach-Object { $_.repo })
@@ -1011,16 +1124,13 @@ try {
       BASE = $c.defaultBranch; RESULT = $resultFile; FINDINGS = $localOk.findings; LOCAL_SUMMARY = "($($localOk.model)) $($localOk.report.summary) Tests: $($localOk.report.testsRun)" }
     $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
     Write-Log "Reviewer: Claude reviewing proactive fix in $($c.repo)"
+    Add-Ledger @{ ev = 'review_session'; run = $runId; count = 1; kind = 'proactive' }; $script:progress = $true
     if (-not (Invoke-ClaudeSession $promptFile $RunDir)) { Set-WindowOutcome $state $win 'error' 'review timeout'; exit 1 }
-  } elseif ($localOk) {
-    # ---------- Stage 2: Claude reviews (and may lightly fix) the local diff ----------
-    $c = $localOk.cand
-    $rp = Expand-Template 'REVIEW.md' @{ GH_USER = $ghUser; ISSUE = $c.issue; REPO = $c.repo; REPO_NAME = $localOk.repoName; BRANCH = $localOk.branch
-      PATH = $localOk.path; BASE = $c.defaultBranch; RESULT = $resultFile; LOCAL_SUMMARY = "($($localOk.model)) $($localOk.report.summary) Tests: $($localOk.report.testsRun)" }
-    $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
-    Write-Log "Reviewer: Claude reviewing $($c.repo)#$($c.issue)"
-    if (-not (Invoke-ClaudeSession $promptFile $RunDir)) { Set-WindowOutcome $state $win 'error' 'review timeout'; exit 1 }
-  } elseif ($cfg.claudeFallback -and $top.Count -gt 0) {
+  } elseif ($issueWork -or $DryRun) {
+    if ($DryRun) { Write-Log 'Dry run finished.' } else { Write-Log "Run done: $produced new fix(es) queued, $reviewedNow approved this run." }
+    exit 0
+  } elseif ($cfg.claudeFallback -and $top.Count -gt 0 -and (Get-ReviewsLastHour) -lt [int]$cfg.maxReviewsPerHour) {
+    Add-Ledger @{ ev = 'review_session'; run = $runId; count = 0; fallback = $true }; $script:progress = $true
     Write-Log 'Local coder found no fix; Claude fallback enabled.'
     $prompt = Expand-Template 'PROMPT.md' @{ GH_USER = $ghUser; GIT_MAIL = $gitMail; CANDIDATES = $candFile; WORK = $WorkDir; RESULT = $resultFile; BOT = $Bot
       BRANCH_PREFIX = $cfg.branchPrefix; MAX_DIFF = $cfg.maxDiffLines; MAX_FILES = $cfg.maxChangedFiles }
@@ -1028,8 +1138,8 @@ try {
     Write-Log "Claude fallback: model=$($cfg.claudeFallbackModel) cap=`$$($cfg.claudeFallbackBudgetUsd)"
     if (-not (Invoke-ClaudeSession $promptFile $RunDir ([double]$cfg.claudeFallbackBudgetUsd) ([string]$cfg.claudeFallbackModel))) { Set-WindowOutcome $state $win 'error' 'timeout'; exit 1 }
   } else {
-    Write-Log "No PR this window: no tested fix from the local coder ($tried issue candidate(s) + proactive scan) and no Claude fallback."
-    Set-WindowOutcome $state $win 'none' 'local coder found no tested fix'; exit 0
+    Write-Log "No fix this run: no tested fix from the local coder ($tried issue candidate(s) + proactive scan)."
+    if (-not $script:prThisWindow) { Set-WindowOutcome $state $win 'none' 'local coder found no tested fix' }; exit 0
   }
 
   if (-not (Test-Path $resultFile)) { Write-Log 'ERROR: Claude wrote no result file.'; Set-WindowOutcome $state $win 'error' 'no result'; exit 1 }
@@ -1038,16 +1148,10 @@ try {
   Add-Ledger @{ ev = 'review'; run = $runId; kind = $prKind; status = [string]$res.status; repo = [string]$res.repo; issue = $res.issue; reason = ([string]$res.reason).Substring(0, [Math]::Min(200, ([string]$res.reason).Length)) }
 
   if ($res.status -ne 'ready') {
-    Write-Log "No PR this window: $($res.reason)"
+    Write-Log "Declined: $($res.reason)"
     foreach ($sk in @($res.skipped)) { if ($sk.repo) { $state.attemptedIssues = @($state.attemptedIssues) + "$($sk.repo)#$($sk.issue)" } }
     if ($localOk -and $localOk.cand.issue) { $state.attemptedIssues = @($state.attemptedIssues) + "$($localOk.cand.repo)#$($localOk.cand.issue)" }
-    Set-WindowOutcome $state $win 'none' ([string]$res.reason)
-    # a declined fix costs only the review: if the window has time left, try the next candidate now instead of idling until the next hour
-    $left = ($win.End - (Get-Ist)).TotalMinutes
-    if (-not $DryRun -and ($Chain + 1) -lt [int]$cfg.maxRunsPerWindow -and $left -ge [int]$cfg.chainMinMinutesLeft) {
-      Write-Log "Starting the next attempt now (attempt $($Chain + 2) of $($cfg.maxRunsPerWindow) this window, $([int]$left) min left)."
-      Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $Bot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Bot 'run.ps1')`"", '-Force', '-Chain', ($Chain + 1)) | Out-Null
-    }
+    if (-not $script:prThisWindow) { Set-WindowOutcome $state $win 'none' ([string]$res.reason) }
     exit 0
   }
 
@@ -1075,24 +1179,21 @@ try {
   if (-not $br) { $problems += 'branch not on fork' }
   if (-not $proactive -and (Test-LinkedPr $res.repo ([int]$res.issue))) { $problems += 'a PR is already linked to this issue' }
   $state = Read-State
-  if (@($state.windows | Where-Object { $_.id -eq $win.Id -and $_.outcome -eq 'pr' }).Count -gt 0) { $problems += 'PR already made this window' }
 
   if ($problems.Count -gt 0) {
     Write-Log "Validation failed, PR not opened: $($problems -join '; ')"
-    Set-WindowOutcome $state $win 'none' ("validation: " + ($problems -join '; ')); exit 0
+    if (-not $script:prThisWindow) { Set-WindowOutcome $state $win 'none' ("validation: " + ($problems -join '; ')) }; exit 0
+  }
+  if (-not $canPublish -or $script:prThisWindow) {
+    $res | Add-Member -Force at (Get-Ist).ToString('s'); $res | Add-Member -Force kind $prKind; $res | Add-Member -Force model $(if ($localOk) { [string]$localOk.model } else { 'claude-fallback' })
+    if (-not $res.baseBranch) { $res | Add-Member -Force baseBranch $base }
+    Save-Pool 'ready' (@(Read-Pool 'ready') + $res); Write-Log "Approved $($res.repo); queued for the next free PR slot."; exit 0
   }
 
   # ---------- open the PR ----------
-  $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>This pull request was prepared with AI assistance (Claude Code) and tested locally with ``$($res.testsRun)``. Happy to revise it, or feel free to close it if it is not wanted.</sub>" }
-  $bodyFile = Join-Path $RunDir 'pr-body.md'; [IO.File]::WriteAllText($bodyFile, ([string]$res.body + $footer), $utf8)
-  $forkOwner = ([string]$res.fork).Split('/')[0]
-  $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title (([string]$res.title).Replace('"', "'")) --body-file $bodyFile
-  if (-not $url) { Write-Log 'ERROR: gh pr create failed (the repo may restrict PRs).'; Set-WindowOutcome $state $win 'error' 'pr create failed'; exit 1 }
-  $url = ($url -split "`n")[-1].Trim()
-  $state.prs = @($state.prs) + [pscustomobject]@{ url = $url; repo = $res.repo; issue = [int]$res.issue; branch = $res.branch; window = $win.Id; state = 'OPEN'; at = (Get-Ist).ToString('s'); kind = $prKind; model = $(if ($localOk) { [string]$localOk.model } else { 'claude-fallback' }) }
-  Add-Ledger @{ ev = 'pr'; run = $runId; kind = $prKind; repo = [string]$res.repo; url = $url }
-  Set-WindowOutcome $state $win 'pr' $url
-  Write-Log "PR opened: $url"
+  if (-not $res.baseBranch) { $res | Add-Member -Force baseBranch $base }
+  $url = Open-Pr $res $prKind $(if ($localOk) { [string]$localOk.model } else { 'claude-fallback' })
+  if (-not $url) { Set-WindowOutcome (Read-State) $win 'error' 'pr create failed'; exit 1 }
   exit 0
 }
 catch {
@@ -1100,4 +1201,11 @@ catch {
   try { if (-not $DryRun) { Set-WindowOutcome (Read-State) $win 'error' $_.Exception.Message } } catch {}
   exit 1
 }
-finally { $mutex.ReleaseMutex() }
+finally {
+  $mutex.ReleaseMutex()
+  # continuous mode: a run that made progress hands over to the next one immediately; a run with nothing to do waits for the hourly trigger
+  if ($script:progress -and -not $DryRun -and $cfg.continuous) {
+    Write-Log 'Starting the next run now (continuous mode).'
+    Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $Bot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Bot 'run.ps1')`"", '-Force', '-Chain', ($Chain + 1)) | Out-Null
+  }
+}
