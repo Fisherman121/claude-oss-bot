@@ -1,13 +1,14 @@
 =====================================================================
- EXTERNAL REVIEW BRIEF #2: Autonomous Open-Source PR Bot (Windows, local + cloud AI)
+ EXTERNAL REVIEW BRIEF: Autonomous Open-Source PR Bot (Windows, local + cloud AI)
  Written 2026-12-20 ~00:00 IST. Self-contained: no other files needed.
- Follows brief #1 (2026-12-19 19:40), which you or another AI already reviewed.
+ You have no earlier context: everything you need is in this document.
 =====================================================================
 
 HOW TO USE THIS DOCUMENT (for the reviewing AI)
 -----------------------------------------------
-The system from brief #1 now works: 5 PRs opened in ~3 hours, 1 already
-merged. The goal is now to raise the MERGE RATE and the number of merged PRs
+The bot was built on 2026-12-19. For its first ~4 hours it opened no PRs at
+all; after the fixes listed in section 4 it opened 5 PRs in ~3 hours, 1 of
+them already merged. The goal is now to raise the MERGE RATE and the number of merged PRs
 per week, while protecting the owner's GitHub reputation and staying inside
 fixed plan limits (no pay-per-token budget).
 Read sections 1-8, then answer section 9. Be concrete: name the stage, config
@@ -119,8 +120,14 @@ Throughput: a run takes 20-45 min (discovery+vetting ~5-10 min, setup 0.5-6
   min, coders 3-10 min per attempt). Only one fix is coded at a time.
 
 
-4. WHAT CHANGED SINCE BRIEF #1
-------------------------------
+4. WHAT CHANGED AFTER THE FIRST (ZERO-PR) DAY
+---------------------------------------------
+Earlier problems: one PR allowed per 2-hour window, so runs stopped after
+any failure; Claude (Opus) also coded as a fallback and was expensive; the
+local 9B model was the first coder and failed on most real issues; issues
+already claimed in comments (often in Chinese) slipped through; reviews
+waited one at a time. Fixes made:
+- Gemini Helium became the first coder; Claude now only reviews.
 - Batch review (<=3 fixes/session), pending/ready pools, continuous chaining.
 - Category discovery with a learned estimate; closed PRs lower it.
 - Claude plan-limit detection (pauses Claude until the reset time in the
