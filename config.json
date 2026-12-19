@@ -277,5 +277,10 @@
         "self-work.ps1 and the tests folder",
         "dashboard/server.js (API, file access, caching)",
         "dashboard/src (React UI)"
-    ]
+    ],
+    "selfAuditBoost": {
+        "until": "2026-12-21T00:00:00",
+        "maxIssues": 10,
+        "perDay": 7
+    }
 }
