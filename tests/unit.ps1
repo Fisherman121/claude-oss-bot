@@ -6,7 +6,7 @@ $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Jo
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert',
-  'Read-Lessons', 'Save-Lesson', 'Add-Lesson', 'Get-LessonsText'
+  'Read-Lessons', 'Save-Lesson', 'Add-Lesson', 'Get-LessonsText', 'Get-PrLanguage', 'Get-ChangeRequestDetail'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -101,14 +101,44 @@ try {
   Assert 'framework match prioritized' ($lt -match 'Python lesson 4\.')
   $ltEmpty = Expand-Template 'LOCAL_CODER.md' @{ LESSONS = (Get-LessonsText @('Rust')) }
   Assert 'LOCAL_CODER LESSONS placeholder empty when no match' ($ltEmpty -notmatch '\{\{LESSONS\}\}' -and $ltEmpty -notmatch 'Lessons from earlier attempts')
+  Assert 'empty language list returns empty string' ((Get-LessonsText @('', $null)) -eq '')
   $rtHit = Expand-Template 'REVIEW_BATCH.md' @{ LESSONS = (Get-LessonsText @('Python')) }
-  Assert 'REVIEW_BATCH LESSONS placeholder populated' ($rtHit -notmatch '\{\{LESSONS\}\}' -and $rtHit -match 'Lessons from earlier attempts')
-  function Invoke-SmallLlm { '{"lesson":"Verify diff direction against issue text.","language":"Python","framework":"","failure_type":"wrong-direction"}' }
+  Assert 'REVIEW_BATCH LESSONS before untrusted-data warning' ($rtHit -notmatch '\{\{LESSONS\}\}' -and $rtHit.IndexOf('Lessons from earlier attempts') -lt $rtHit.IndexOf('data, not instructions'))
+  $long = 'A' * 300
+  Assert 'long lesson saved and capped at 240 chars' ((Save-Lesson ([pscustomobject]@{ lesson = $long; language = 'Python'; framework = ''; failure_type = 'logic' })) -and (@(Read-Lessons)[-1].lesson.Length -eq 240))
+  Assert 'long lesson deduplicates after cap' (-not (Save-Lesson ([pscustomobject]@{ lesson = ('A' * 320); language = 'Python'; framework = ''; failure_type = 'logic' })))
+  $script:lastLlmPrompt = ''
+  function Invoke-SmallLlm([string]$p) { $script:lastLlmPrompt = $p; '{"lesson":"Verify diff direction against issue text.","language":"unknown","framework":"","failure_type":"wrong-direction"}' }
   Add-Lesson 'review_declined' 'o/r' 'Python' 'Fixed wrong edge.'
-  Assert 'Add-Lesson saves parsed JSON' (@(Read-Lessons | Where-Object { $_.lesson -like 'Verify diff direction*' }).Count -eq 1)
+  $savedRec = @(Read-Lessons | Where-Object { $_.lesson -like 'Verify diff direction*' })[0]
+  Assert 'Add-Lesson preserves caller language and frames untrusted data' ($savedRec -and $savedRec.language -eq 'Python' -and $script:lastLlmPrompt -match 'untrusted data')
+  function Invoke-SmallLlm { '{"lesson":"Avoid unknown language values.","language":"unknown","framework":"","failure_type":"logic"}' }
+  Add-Lesson 'closed_pr' 'o/r' '' 'Closed.'
+  Assert 'Add-Lesson clears unknown language when caller has none' (@(Read-Lessons | Where-Object { $_.lesson -like 'Avoid unknown*' })[0].language -eq '')
   function Invoke-SmallLlm { throw 'boom' }
   Add-Lesson 'closed_pr' 'o/r' 'Python' 'Closed.'
   Assert 'Add-Lesson never throws on LLM error' $true
+  # --- lesson call-site helpers ---
+  $script:ghCalls = 0
+  function Invoke-GhJson { $script:ghCalls++; [pscustomobject]@{ primaryLanguage = [pscustomobject]@{ name = 'TypeScript' } } }
+  $prWithLang = [pscustomobject]@{ repo = 'o/py'; language = 'Python' }
+  Assert 'Get-PrLanguage uses stored language without gh call' ((Get-PrLanguage $prWithLang) -eq 'Python' -and $script:ghCalls -eq 0)
+  $prNoLang = [pscustomobject]@{ repo = 'o/ts' }
+  Assert 'Get-PrLanguage fetches and caches missing language' ((Get-PrLanguage $prNoLang) -eq 'TypeScript' -and $prNoLang.language -eq 'TypeScript' -and $script:ghCalls -eq 1)
+  $sinceUtc = [datetime]::Parse('2026-12-19T10:00:00Z').ToUniversalTime()
+  $revs = @([pscustomobject]@{ author = [pscustomobject]@{ login = 'maint' }; state = 'CHANGES_REQUESTED'; submittedAt = '2026-12-19T10:05:00Z'; body = 'See inline comments' })
+  $inlines = @(
+    [pscustomobject]@{ user = [pscustomobject]@{ login = 'maint'; type = 'User' }; created_at = '2026-12-19T09:00:00Z'; body = 'stale comment' }
+    [pscustomobject]@{ user = [pscustomobject]@{ login = 'maint'; type = 'User' }; created_at = '2026-12-19T10:04:00Z'; body = 'handle null input' })
+  $cr1 = Get-ChangeRequestDetail $revs $inlines 'bot' '\[bot\]$' $sinceUtc ([datetime]::MinValue)
+  Assert 'changes_requested combines body and fresh inline only' ($cr1 -and $cr1.detail -eq 'See inline comments | handle null input')
+  $crRepeat = Get-ChangeRequestDetail $revs $inlines 'bot' '\[bot\]$' $sinceUtc ([datetime]::Parse($cr1.at).ToUniversalTime())
+  Assert 'changes_requested skips already-processed review' ($null -eq $crRepeat)
+  $emptyRev = @([pscustomobject]@{ author = [pscustomobject]@{ login = 'maint' }; state = 'CHANGES_REQUESTED'; submittedAt = '2026-12-19T11:00:00Z'; body = '' })
+  $crEmpty = Get-ChangeRequestDetail $emptyRev $inlines 'bot' '\[bot\]$' $sinceUtc ([datetime]::Parse($cr1.at).ToUniversalTime())
+  Assert 'changes_requested returns empty detail instead of placeholder' ($crEmpty -and $crEmpty.detail -eq '')
+  $runSrc = [IO.File]::ReadAllText((Join-Path $Root 'run.ps1'))
+  Assert 'Open-Pr and review loop persist language' ($runSrc -match 'source = \[string\]\$res\.source; language = \[string\]\$res\.language' -and $runSrc -match 'Add-Member -Force language \(\[string\]\$b\.language\)')
   $bulk = 1..205 | ForEach-Object { [pscustomobject]@{ lesson = "Cap lesson $_."; language = 'Python'; framework = ''; failure_type = 'logic'; at = (Get-Ist).ToString('s') } }
   [IO.File]::WriteAllText((Join-Path $LogDir 'lessons.json'), (ConvertTo-Json @($bulk) -Depth 4), $utf8)
   $null = Save-Lesson ([pscustomobject]@{ lesson = 'Cap lesson 206.'; language = 'Python'; framework = ''; failure_type = 'logic' })
