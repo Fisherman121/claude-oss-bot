@@ -973,7 +973,10 @@ try {
     # small one-file fixes: local model first (free, fast); anything bigger: Gemini (agy) first, the 9B model rarely finishes those
     $coderOrder = @($cfg.coders | Where-Object { $_ })
     $sz = if ($cand.localTriage) { [string]$cand.localTriage.size } else { '' }
-    if ($sz -ne 'small') { $coderOrder = @($coderOrder | Where-Object { $_ -like 'agy:*' }) + @($coderOrder | Where-Object { $_ -notlike 'agy:*' }) }
+    if ($cfg.primaryCoder -and $coderOrder -contains [string]$cfg.primaryCoder) {
+      # chosen on the dashboard (or in config.json): always first, the rest of the list as fallbacks
+      $coderOrder = @([string]$cfg.primaryCoder) + @($coderOrder | Where-Object { $_ -ne [string]$cfg.primaryCoder })
+    } elseif ($sz -ne 'small') { $coderOrder = @($coderOrder | Where-Object { $_ -like 'agy:*' }) + @($coderOrder | Where-Object { $_ -notlike 'agy:*' }) }
     Write-Log "Coder order (size=$(if($sz){$sz}else{'?'})): $($coderOrder -join ' -> ')"
     foreach ($m in $coderOrder) {
       if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { break }
