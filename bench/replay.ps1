@@ -7,13 +7,14 @@
 #                                                      editing the test, under the bot's own limits (Invoke-LocalCoder: same turns,
 #                                                      timeouts, tool permissions). Results: bench\replay-results.json.
 # Nothing here touches the bot's config, state or live view.
-param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 120)
+param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 120, [double]$NoEditMinutes = 0, [switch]$SkipDone, [int]$Limit = 0)
 $ErrorActionPreference = 'Continue'
 $Bot = Split-Path $PSScriptRoot -Parent
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 $env:GH_PROMPT_DISABLED = '1'; $env:GIT_TERMINAL_PROMPT = '0'
 $cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
+if ($NoEditMinutes -gt 0) { $cfg.noEditAbortMinutes = $NoEditMinutes }   # e.g. give slower thinkers more time before the no-edit abort
 $pe = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Bot 'run.ps1'), [ref]$null, [ref]$pe)
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 function Set-Live($e) { }   # keep the dashboard's live view for the real bot
@@ -130,6 +131,8 @@ if ($Run) {
     $tried = 0; $won = 0
     foreach ($c in $cs) {
       $dir = Join-Path $Root "case-$($c.id)"; if (-not (Test-Path $dir)) { continue }
+      if ($SkipDone -and @($res | Where-Object { $_.model -eq $m -and $_.case -eq $c.id }).Count) { continue }
+      if ($Limit -gt 0 -and $tried -ge $Limit) { break }   # -Limit N: at most N attempts this call (lets a caller yield the GPU between cases)
       if ($tried -ge 3 -and $won -eq 0) { Say "  $m solved 0 of its first 3 cases: eliminated, skipping the rest"; break }
       $tried++
       $null = G $dir reset -q --hard; $null = G $dir clean -fdq -e .venv -e node_modules
