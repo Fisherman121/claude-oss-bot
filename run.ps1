@@ -146,8 +146,35 @@ function Invoke-AgyCoder([string]$model, [string]$promptFile, [string]$workPath,
   $null = Wait-CoderProcess $proc $workPath ([double]$cfg.agyTimeoutMinutes + 1) "agy ($model)"
   Complete-Stream $stream $outFile
   Set-Live @{ model = $model; role = 'coder'; repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
-  $turns = $null; try { $j = Get-Content $outFile -Raw | ConvertFrom-Json; $turns = $j.num_turns; if ($j.status -ne 'SUCCESS') { Write-Log "agy: $($j.status) $($j.error)" } } catch {}
+  $turns = $null; try { $j = Get-Content $outFile -Raw | ConvertFrom-Json; $turns = $j.num_turns; if ($j.status -ne 'SUCCESS') { Write-Log "agy: $($j.status) $($j.error)"
+        if ("$($j.error) $($j.status)" -match '(?i)quota|exhaust|429|rate.?limit|limit (reached|exceeded)|resource_exhausted') { $null = Get-AgyQuota -Fresh } } } catch {}
   return [pscustomobject]@{ seconds = [int]((Get-Date) - $t0).TotalSeconds; turns = $turns }
+}
+
+# Gemini (agy) quota: Helium and Hydrogen share one weekly and one 5-hour limit. Read with `agy usage --json`
+# (cached 5 min in logs/agy-usage.json). Below the reserve (config agyReserveWeeklyPct / agyReserveShortPct),
+# agy coders are skipped until the bucket resets, so the bot never drains the user's whole allowance.
+function Get-AgyQuota([switch]$Fresh) {
+  $f = Join-Path $LogDir 'agy-usage.json'
+  if (-not $Fresh -and (Test-Path $f)) { try { $c = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json; if ([datetime]::Parse([string]$c.at) -gt (Get-Date).AddMinutes(-5)) { return $c } } catch {} }
+  $ErrorActionPreference = 'Continue'
+  $tmp = Join-Path $RunDir 'agy-usage.raw.json'
+  $p = Start-Process -FilePath 'agy' -ArgumentList 'usage --json' -NoNewWindow -PassThru -RedirectStandardOutput $tmp -RedirectStandardError "$tmp.err"
+  if (-not $p.WaitForExit(45000)) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; return $null }
+  try { $j = Get-Content $tmp -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+  $buckets = @(); $paused = $false; $until = $null; $why = ''
+  foreach ($g in @($j.command.data.groups)) { foreach ($b in @($g.buckets)) {
+      $rem = if ($b.PSObject.Properties.Name -contains 'remaining_fraction' -and $null -ne $b.remaining_fraction) { [double]$b.remaining_fraction } else { 1.0 }
+      $weekly = [string]$b.window -match 'week'
+      $reserve = ([double]$(if ($weekly) { $cfg.agyReserveWeeklyPct } else { $cfg.agyReserveShortPct })) / 100
+      $buckets += [pscustomobject]@{ group = [string]$g.name; window = [string]$b.window; remaining = [math]::Round($rem, 3); reset = [string]$b.reset_time }
+      if ($rem -lt $reserve) {
+        $paused = $true; $why = "$($b.window) limit at $([int]($rem * 100))% (reserve $([int]($reserve * 100))%)"
+        $r = [datetime]::Parse([string]$b.reset_time).ToUniversalTime(); if (-not $until -or $r -gt $until) { $until = $r } } } }
+  if (-not $buckets.Count) { return $null }
+  $o = [pscustomobject]@{ at = (Get-Date).ToString('o'); buckets = $buckets; paused = $paused; until = $(if ($until) { $until.ToString('o') } else { $null }); why = $why }
+  try { [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Depth 4), $utf8) } catch {}
+  return $o
 }
 
 # Gemini API (AI Studio key in gemini.key). Returns text or $null. Free tier: use for cheap text jobs only.
@@ -310,15 +337,18 @@ function Add-ModelLog([string]$model, [string]$task, [string]$prompt, [string]$r
 # weight = (prior*K + approved reviews + 2*merged PRs) / (K + candidates tried): starts at the prior, learns from results.
 function Get-CategoryWeights {
   $strength = [double]$cfg.categoryPriorStrength; $w = @{}; $stats = @{}   # (PowerShell names ignore case: no $K next to a loop $k)
-  foreach ($c in @($cfg.categories) + @([pscustomobject]@{ id = 'general'; name = 'General (language search)'; prior = $cfg.generalPrior })) { $stats[$c.id] = @{ name = $c.name; prior = [double]$c.prior; tried = 0; approved = 0; merged = 0; prs = 0 } }
+  foreach ($c in @($cfg.categories) + @([pscustomobject]@{ id = 'general'; name = 'General (language search)'; prior = $cfg.generalPrior })) { $stats[$c.id] = @{ name = $c.name; prior = [double]$c.prior; tried = 0; approved = 0; merged = 0; closed = 0; prs = 0 } }
   foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -ErrorAction SilentlyContinue)) {
     try { $e = $l | ConvertFrom-Json } catch { continue }
     $c = [string]$e.cat; if (-not $c -or -not $stats.ContainsKey($c)) { continue }
     if ($e.ev -eq 'plan') { $stats[$c].tried++ } elseif ($e.ev -eq 'review' -and $e.status -eq 'ready') { $stats[$c].approved++ } elseif ($e.ev -eq 'pr') { $stats[$c].prs++ }
   }
   $repoCat = @{}; foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -ErrorAction SilentlyContinue)) { try { $e = $l | ConvertFrom-Json; if ($e.repo -and $e.cat) { $repoCat[[string]$e.repo] = [string]$e.cat } } catch {} }
-  foreach ($p in @((Read-State).prs)) { if ($p.state -eq 'MERGED') { $c = if ($p.cat) { [string]$p.cat } else { $repoCat[[string]$p.repo] }; if ($c -and $stats.ContainsKey($c)) { $stats[$c].merged++ } } }
-  foreach ($cid in @($stats.Keys)) { $x = $stats[$cid]; $w[$cid] = [math]::Round(($x.prior * $strength + $x.approved + 2 * $x.merged) / ($strength + $x.tried), 3); $x.weight = $w[$cid] }
+  foreach ($p in @((Read-State).prs)) {
+    $c = if ($p.cat) { [string]$p.cat } else { $repoCat[[string]$p.repo] }; if (-not $c -or -not $stats.ContainsKey($c)) { continue }
+    if ($p.state -eq 'MERGED') { $stats[$c].merged++ } elseif ($p.state -eq 'CLOSED') { $stats[$c].closed++ } }
+  # a merge counts double; a PR closed unmerged counts as two more unsuccessful tries
+  foreach ($cid in @($stats.Keys)) { $x = $stats[$cid]; $w[$cid] = [math]::Round(($x.prior * $strength + $x.approved + 2 * $x.merged) / ($strength + $x.tried + 2 * $x.closed), 3); $x.weight = $w[$cid] }
   try { [IO.File]::WriteAllText((Join-Path $LogDir 'categories.json'), ($stats | ConvertTo-Json -Depth 4), $utf8) } catch {}
   return $w
 }
@@ -393,10 +423,12 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
   $cmds = @()
   switch -regex ($lang) {
     '^(JavaScript|TypeScript)$' {
-      if (Test-Path "$path\package-lock.json") { $cmds += 'npm ci --no-audit --no-fund' }
-      elseif (Test-Path "$path\pnpm-lock.yaml") { $cmds += 'npx --yes pnpm install --frozen-lockfile' }
-      elseif (Test-Path "$path\yarn.lock") { $cmds += 'npx --yes yarn install --frozen-lockfile' }
-      elseif (Test-Path "$path\package.json") { $cmds += 'npm install --no-audit --no-fund' } }
+      # packages come from the shared local cache when possible (--prefer-offline); a stale lockfile falls back to a normal install
+      $npmI = 'npm install --no-audit --no-fund --prefer-offline'
+      if (Test-Path "$path\package-lock.json") { $cmds += "npm ci --no-audit --no-fund --prefer-offline || $npmI" }
+      elseif (Test-Path "$path\pnpm-lock.yaml") { $cmds += 'npx --yes pnpm install --frozen-lockfile --prefer-offline || npx --yes pnpm install --no-frozen-lockfile --prefer-offline' }
+      elseif (Test-Path "$path\yarn.lock") { $cmds += 'npx --yes yarn install --frozen-lockfile || npx --yes yarn install' }
+      elseif (Test-Path "$path\package.json") { $cmds += $npmI } }
     '^Go$' { if (Test-Path "$path\go.mod") { $cmds += 'go mod download' } }
     '^Rust$' { if (Test-Path "$path\Cargo.toml") { $cmds += 'cargo fetch' } }
     '^Python$' {
@@ -408,6 +440,9 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
       $cmds += "$pip pytest" }
   }
   if ($cmds.Count -eq 0) { return '' }
+  # postinstall binary downloads (Electron, browsers) are what time out; tests of these projects don't need them
+  foreach ($v in 'ELECTRON_SKIP_BINARY_DOWNLOAD', 'PUPPETEER_SKIP_DOWNLOAD', 'PUPPETEER_SKIP_CHROMIUM_DOWNLOAD', 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD', 'HUSKY_SKIP_INSTALL') { Set-Item "Env:$v" '1' }
+  $env:CYPRESS_INSTALL_BINARY = '0'; $env:HUSKY = '0'
   $t0 = Get-Date; $done = @(); $failed = @()
   foreach ($c in $cmds) {
     $left = [int]$cfg.setupTimeoutMinutes * 60 - ((Get-Date) - $t0).TotalSeconds; if ($left -lt 20) { $failed += "$c (no time left)"; continue }
@@ -519,16 +554,27 @@ try {
   $keepPaths = @(@(Read-Pool 'pending') + @(Read-Pool 'ready') | ForEach-Object { [string]$_.path; [string]$_.localPath } | Where-Object { $_ })
   if (-not $DryRun) { Get-ChildItem $WorkDir -Directory -ErrorAction SilentlyContinue | Where-Object { $keepPaths -notcontains $_.FullName } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
 
-  # ---------- refresh tracked PRs; block repos that rejected us ----------
+  # ---------- refresh tracked PRs; learn from merged and closed ones; block repos that rejected us ----------
+  # bots (CLA, Codecov, Netlify, stale, review bots) and boilerplate never count as maintainer feedback
+  $botRx = '(?i)\[bot\]$|-bot$|bot$|^(codecov|netlify|vercel|coderabbitai|sonarcloud|cla-?assistant|claassistant|allcontributors|dependabot|renovate|github-actions|copilot)'
+  $noiseRx = '(?i)^\s*(thanks?( you)?( for (the|your) (pr|contribution|pull request))?[.!]*|lgtm[.!]*|\+1)\s*$|CLA|contributor license|codecov|deploy preview'
   $openPrs = @()
   foreach ($p in $state.prs) {
     if ($p.state -in @('MERGED', 'CLOSED')) { continue }
-    $info = Invoke-GhJson pr view $p.url --json 'state,mergedAt'
+    $info = Invoke-GhJson pr view $p.url --json 'state,mergedAt,comments'
     if ($info) {
       $p.state = $info.state
-      if ($info.state -eq 'CLOSED' -and -not $info.mergedAt -and $state.blockedRepos -notcontains $p.repo) {
-        $state.blockedRepos = @($state.blockedRepos) + $p.repo
-        Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again."
+      if ($info.state -eq 'MERGED') {
+        Add-Ledger @{ ev = 'pr_merged'; repo = [string]$p.repo; url = [string]$p.url; cat = [string]$p.cat; kind = [string]$p.kind }
+        Write-Log "PR merged: $($p.url)"
+      } elseif ($info.state -eq 'CLOSED' -and -not $info.mergedAt) {
+        # keep the maintainer's last word: shown on the dashboard and in the ledger
+        $last = @($info.comments | Where-Object { [string]$_.author.login -ne $ghUser -and [string]$_.author.login -notmatch $botRx }) | Select-Object -Last 1
+        $note = if ($last) { (([string]$last.body) -replace '\s+', ' ').Trim() } else { '' }; if ($note.Length -gt 280) { $note = $note.Substring(0, 277) + '...' }
+        $p | Add-Member -Force closeNote $note; $p | Add-Member -Force closedAt ((Get-Ist).ToString('s'))
+        Add-Ledger @{ ev = 'pr_closed'; repo = [string]$p.repo; url = [string]$p.url; cat = [string]$p.cat; kind = [string]$p.kind; note = $note }
+        if ($state.blockedRepos -notcontains $p.repo) { $state.blockedRepos = @($state.blockedRepos) + $p.repo }
+        Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again.$(if ($note) { " Maintainer: $note" })"
       }
     }
     if ($p.state -eq 'OPEN') { $openPrs += $p }
@@ -537,23 +583,28 @@ try {
   Write-Log "Open bot PRs: $($openPrs.Count) / $($cfg.maxOpenBotPRs)"
 
   # ---------- follow-up: answer maintainer feedback on our open PRs first (max maxFollowupsPerPr rounds per PR; bots ignored) ----------
+  # every open PR gets a feedback status for the dashboard: waiting / needs-reply / replied / approved / needs-you
   $needs = $null
   foreach ($p in $openPrs) {
-    if ([int]$p.followups -ge [int]$cfg.maxFollowupsPerPr) { continue }
     $o, $n = $p.repo.Split('/'); $num = ($p.url -split '/')[-1]
-    $v = Invoke-GhJson pr view $p.url --json 'commits,comments,reviews'
+    $v = Invoke-GhJson pr view $p.url --json 'commits,comments,reviews,reviewDecision'
     if (-not $v) { continue }
     $since = [datetime]::Parse(@($v.commits)[-1].committedDate.ToString()).ToUniversalTime()
     if ($p.lastFollowup) { $lf = [datetime]::Parse($p.lastFollowup).ToUniversalTime(); if ($lf -gt $since) { $since = $lf } }
     $fb = @()
-    # ignore bots (CLA, Codecov, Netlify, stale, review bots) and automated boilerplate; only real maintainers trigger a paid follow-up
-    $botRx = '(?i)\[bot\]$|-bot$|bot$|^(codecov|netlify|vercel|coderabbitai|sonarcloud|cla-?assistant|claassistant|allcontributors|dependabot|renovate|github-actions|copilot)'
-    $noiseRx = '(?i)^\s*(thanks?( you)?( for (the|your) (pr|contribution|pull request))?[.!]*|lgtm[.!]*|\+1)\s*$|CLA|contributor license|codecov|deploy preview'
     foreach ($c in @($v.comments)) { if ($c.author.login -ne $ghUser -and $c.author.login -notmatch $botRx -and $c.body -notmatch $noiseRx) { $fb += [pscustomobject]@{ at = $c.createdAt; who = $c.author.login } } }
     foreach ($r in @($v.reviews)) { if ($r.author.login -ne $ghUser -and $r.author.login -notmatch $botRx -and (($r.body -and $r.body -notmatch $noiseRx) -or $r.state -eq 'CHANGES_REQUESTED')) { $fb += [pscustomobject]@{ at = $r.submittedAt; who = $r.author.login } } }
     foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
-    if (@($fb | Where-Object { [datetime]::Parse($_.at.ToString()).ToUniversalTime() -gt $since }).Count -gt 0) { $needs = $p; break }
+    $new = @($fb | Where-Object { [datetime]::Parse($_.at.ToString()).ToUniversalTime() -gt $since })
+    $lastFb = @($fb | Sort-Object { [datetime]::Parse($_.at.ToString()) }) | Select-Object -Last 1
+    $outOfRounds = [int]$p.followups -ge [int]$cfg.maxFollowupsPerPr
+    $status = if ($new.Count -and $outOfRounds) { 'needs-you' } elseif ($new.Count) { 'needs-reply' } elseif ([string]$v.reviewDecision -eq 'APPROVED') { 'approved' } elseif ($fb.Count) { 'replied' } else { 'waiting' }
+    if ($status -eq 'needs-you' -and [string]$p.fb -ne 'needs-you') { Write-Log "PR $($p.url) has new maintainer feedback but the bot already replied $($p.followups) times; it needs you." }
+    $p | Add-Member -Force fb $status; $p | Add-Member -Force fbCount $fb.Count; $p | Add-Member -Force reviewDecision ([string]$v.reviewDecision)
+    if ($lastFb) { $p | Add-Member -Force lastFbAt ([string]$lastFb.at); $p | Add-Member -Force lastFbBy ([string]$lastFb.who) }
+    if (-not $needs -and $new.Count -and -not $outOfRounds) { $needs = $p }
   }
+  Save-State $state
   if ($needs -and -not $DryRun -and -not (Test-ClaudeAvailable)) { Write-Log "Follow-up on $($needs.url) waits: Claude plan limit."; $needs = $null }
   if ($needs -and -not $DryRun) {
     Write-Log "Follow-up needed on $($needs.url)."
@@ -588,6 +639,8 @@ try {
   $ready = @($ready | Where-Object { [datetime]::Parse([string]$_.at) -gt (Get-Ist).AddHours(-[int]$cfg.readyMaxAgeHours) })
   $pending = @($pending | Where-Object { [datetime]::Parse([string]$_.at) -gt (Get-Ist).AddHours(-[int]$cfg.readyMaxAgeHours) -and (Test-Path ([string]$_.path)) })
   if (-not $DryRun) { Save-Pool 'pending' $pending; Save-Pool 'ready' $ready }
+  $aq0 = Get-AgyQuota
+  if ($aq0) { Write-Log "Gemini quota (Helium + Hydrogen, shared): $(($aq0.buckets | ForEach-Object { "$($_.window) $([int]($_.remaining * 100))%" }) -join ', ')$(if ($aq0.paused) { " - below reserve, agy coders paused ($($aq0.why))" })." }
   Write-Log "Queues: $($pending.Count) fix(es) waiting for review, $($ready.Count) approved and waiting for a PR slot; Claude reviews in the last hour: $(Get-ReviewsLastHour)/$($cfg.maxReviewsPerHour)."
 
   # opens one queued, approved fix if this window has no PR yet; re-checks it first (it may have gone stale while queued)
@@ -974,9 +1027,17 @@ try {
     $coderOrder = @($cfg.coders | Where-Object { $_ })
     $sz = if ($cand.localTriage) { [string]$cand.localTriage.size } else { '' }
     if ($cfg.primaryCoder -and $coderOrder -contains [string]$cfg.primaryCoder) {
-      # chosen on the dashboard (or in config.json): always first, the rest of the list as fallbacks
-      $coderOrder = @([string]$cfg.primaryCoder) + @($coderOrder | Where-Object { $_ -ne [string]$cfg.primaryCoder })
+      # chosen on the dashboard (or in config.json): always first; then other agy models, then local ones
+      $rest = @($coderOrder | Where-Object { $_ -ne [string]$cfg.primaryCoder })
+      $coderOrder = @([string]$cfg.primaryCoder) + @($rest | Where-Object { $_ -like 'agy:*' }) + @($rest | Where-Object { $_ -notlike 'agy:*' })
     } elseif ($sz -ne 'small') { $coderOrder = @($coderOrder | Where-Object { $_ -like 'agy:*' }) + @($coderOrder | Where-Object { $_ -notlike 'agy:*' }) }
+    if (@($coderOrder | Where-Object { $_ -like 'agy:*' }).Count) {
+      $aq = Get-AgyQuota
+      if ($aq -and $aq.paused -and @($coderOrder | Where-Object { $_ -notlike 'agy:*' }).Count) {
+        Write-Log "Gemini quota low ($($aq.why)); skipping agy coders until $(([datetime]::Parse([string]$aq.until)).ToLocalTime().ToString('ddd HH:mm'))."
+        $coderOrder = @($coderOrder | Where-Object { $_ -notlike 'agy:*' })
+      }
+    }
     Write-Log "Coder order (size=$(if($sz){$sz}else{'?'})): $($coderOrder -join ' -> ')"
     foreach ($m in $coderOrder) {
       if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { break }
