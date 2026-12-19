@@ -208,5 +208,5 @@
     "typoMinFixes":  2,
     "followupBudgetUsd":  0.75,
     "maxFollowupsPerPr":  2,
-    "maxPrsPerDay":  4
+    "maxPrsPerDay":  12
 }

@@ -592,9 +592,13 @@ try {
 
   # opens one queued, approved fix if this window has no PR yet; re-checks it first (it may have gone stale while queued)
   function Publish-Ready {
-    if ($DryRun -or -not $canPublish -or $script:prThisWindow) { return }
+    if ($DryRun) { return }
     $q = @(Read-Pool 'ready'); $keep = @(); $done = $false
     foreach ($it in $q) {
+      # caps are re-counted per PR: the open-PR and daily limits are the only things that make a fix wait
+      $st0 = Read-State; $todayIst = (Get-Ist).ToString('yyyy-MM-dd')
+      $openNow = @($st0.prs | Where-Object { $_.state -eq 'OPEN' }).Count; $todayNow = @($st0.prs | Where-Object { ([string]$_.at).StartsWith($todayIst) }).Count
+      if ($openNow -ge [int]$cfg.maxOpenBotPRs -or $todayNow -ge [int]$cfg.maxPrsPerDay) { $done = $true }
       if ($done) { $keep += $it; continue }
       $why = @()
       $iv = Invoke-GhJson issue view $it.issue -R $it.repo --json 'state,comments'
@@ -604,7 +608,7 @@ try {
       if (-not (Invoke-Gh api "repos/$($it.fork)/branches/$($it.branch)" --jq .name)) { $why += 'branch missing on fork' }
       if ($why.Count) { Write-Log "Queued fix $($it.repo)#$($it.issue) dropped: $($why -join '; ')."; $state.attemptedIssues = @($state.attemptedIssues) + "$($it.repo)#$($it.issue)"; Save-State $state; continue }
       $url = Open-Pr $it ([string]$it.kind) ([string]$it.model)
-      if ($url) { $done = $true; $script:prThisWindow = $true; $script:progress = $true } else { $keep += $it; $done = $true }
+      if ($url) { $script:prThisWindow = $true; $script:progress = $true } else { $keep += $it }
     }
     Save-Pool 'ready' $keep
   }
@@ -747,8 +751,10 @@ try {
   Write-Log "Repo pool by category: $catCount"
   Write-Log "Repo pool: $($repoPool.Count) repos ($($globalIssues.Count) with search-matched issues), $($repoList.Count) eligible."
 
-  $aiTerm = '(?i)(\bAI\b|\bLLMs?\b|chatgpt|copilot|claude|generative|language model|machine[- ]generated|AI[- ](generated|assisted|tools?))'
-  $banTerm = '(?i)(not (be )?accept|prohibit|\bban(ned)?\b|forbid|not allowed|not permitted|do not (submit|use|open|send)|don''t (submit|use|open|send)|will be (closed|rejected)|must not|\breject|disallow|refrain)'
+  $aiTerm = '(?i)(\bAI\b|\bLLMs?\b|chatgpt|copilot|claude|cursor|gemini|generative|language model|machine[- ]generated|AI[- ](generated|assisted|tools?)|(coding|autonomous|AI) agents?|automated (pull requests|PRs|contributions|submissions)|vibe[- ]cod)'
+  # bans, plus "a human must review/sign off" rules: this bot opens PRs without a human in the loop
+  $banTerm = '(?i)(not (be )?(accept|welcome|merged|considered|reviewed)|prohibit|\bban(ned)?\b|forbid|not allowed|not permitted|do not (submit|use|open|send)|don''t (submit|use|open|send)|will be (closed|rejected|ignored)|must not|may not|cannot|can not|can''t|should not|\breject|disallow|refrain|independently|autonomous(ly)?|fully automated|without (a )?human|human (oversight|review|sign[- ]?off|in the loop)|human must|requires? (a )?human|(reviewed|approved|signed)( off)? by (a )?human|zero[- ]tolerance|close (them|it|such|these) without|low[- ]effort)'
+  $policyVersion = 2   # bump when the policy check changes: cached OK verdicts from older checks are re-vetted
   $repoInfo = @{}; $why = @{}; $pre = @(); $checked = 0
   function Add-Why($k) { if ($why.ContainsKey($k)) { $why[$k]++ } else { $why[$k] = 1 } }
   $minCreated = $now.AddDays(-[int]$cfg.maxIssueAgeDays); $maxCreated = $now.AddDays(-[int]$cfg.minIssueAgeDays)
@@ -762,7 +768,7 @@ try {
     $checked++
     $ce = $cache[$r]
     $ttlCut = if ($ce -and -not $ce.ok) { (Get-Date).AddHours(-[int]$cfg.repoRejectCacheHours) } else { $cacheCut }   # rejections are kept longer
-    if ($ce -and [datetime]::Parse([string]$ce.at) -gt $ttlCut -and [string]$ce.why -ne 'no CONTRIBUTING' -and ((-not $ce.ok) -or $ce.PSObject.Properties.Name -contains 'needsAssign')) {
+    if ($ce -and [datetime]::Parse([string]$ce.at) -gt $ttlCut -and [string]$ce.why -ne 'no CONTRIBUTING' -and ((-not $ce.ok) -or ($ce.PSObject.Properties.Name -contains 'needsAssign' -and [int]$ce.pv -ge $policyVersion))) {
       if (-not $ce.ok) { Add-Why ([string]$ce.why); continue }
       $snips = @($ce.snips); $issueFirst = [bool]$ce.issueFirst; $noTypo = [bool]$ce.noTypo; $needsAssign = [bool]$ce.needsAssign
     } else {
@@ -791,7 +797,7 @@ try {
       if ($needsAssign) { $issueFirst = $true }
       $snips = @($snips | Select-Object -First 8)
       $m0 = $repoPool[$r]
-      $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $true; snips = $snips; issueFirst = [bool]$issueFirst; noTypo = [bool]$noTypo; needsAssign = [bool]$needsAssign
+      $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $true; pv = $policyVersion; snips = $snips; issueFirst = [bool]$issueFirst; noTypo = [bool]$noTypo; needsAssign = [bool]$needsAssign
         stars = $m0.stargazersCount; license = $m0.license.key; defaultBranch = $m0.defaultBranch; language = [string]$m0.language }
     }
     $m = $repoPool[$r]
@@ -836,7 +842,7 @@ try {
   foreach ($k in @($cache.Keys)) {
     $ce = $cache[$k]
     if ($repoInfo.ContainsKey($k) -or -not $ce.ok -or -not $ce.defaultBranch -or $state.blockedRepos -contains $k -or $openRepos -contains $k) { continue }
-    if ([datetime]::Parse([string]$ce.at) -lt $poolCut) { continue }
+    if ([datetime]::Parse([string]$ce.at) -lt $poolCut -or [int]$ce.pv -lt $policyVersion) { continue }
     $repoInfo[$k] = [pscustomobject]@{ stars = $ce.stars; license = $ce.license; defaultBranch = $ce.defaultBranch; language = [string]$ce.language; aiPolicySnippets = @($ce.snips); issueFirst = [bool]$ce.issueFirst; noTypo = [bool]$ce.noTypo }
   }
   Write-Log "Vetted $checked repos ($fetched fetched, $($checked - $fetched) from cache); $($pre.Count) candidate issues. Rejected: $(($why.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')"
@@ -1263,7 +1269,7 @@ try {
     Write-Log "Validation failed, PR not opened: $($problems -join '; ')"
     if (-not $script:prThisWindow) { Set-WindowOutcome $state $win 'none' ("validation: " + ($problems -join '; ')) }; exit 0
   }
-  if (-not $canPublish -or $script:prThisWindow) {
+  if (-not $canPublish) {
     $res | Add-Member -Force at (Get-Ist).ToString('s'); $res | Add-Member -Force kind $prKind; $res | Add-Member -Force model $(if ($localOk) { [string]$localOk.model } else { 'claude-fallback' })
     if (-not $res.baseBranch) { $res | Add-Member -Force baseBranch $base }
     Save-Pool 'ready' (@(Read-Pool 'ready') + $res); Write-Log "Approved $($res.repo); queued for the next free PR slot."; exit 0
