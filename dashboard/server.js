@@ -137,6 +137,24 @@ function coderStatsFromLog(lines) {
   return out;
 }
 
+function quotaHistory() {
+  const cut = Date.now() - 14 * 864e5;
+  const history = [];
+  for (const l of read(path.join(BOT, 'logs', 'agy-usage-history.jsonl'), '').split(/\r?\n/)) {
+    if (!l) continue;
+    try {
+      const e = JSON.parse(l);
+      const t = Date.parse(e.at);
+      if (!Number.isFinite(t) || t < cut || !e.window || typeof e.remaining !== 'number') continue;
+      history.push({ at: e.at, window: e.window, remaining: e.remaining });
+    } catch { }
+  }
+  history.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const lim = json(path.join(BOT, 'logs', 'claude-limit.json'));
+  const claudeLimit = lim ? { ...lim, active: Date.parse(lim.until) > Date.now() } : null;
+  return { current: json(path.join(BOT, 'logs', 'agy-usage.json')), history, claudeLimit };
+}
+
 async function status() {
   const cfg = json(path.join(BOT, 'config.json'), {});
   const state = json(path.join(BOT, 'state.json'), {});
@@ -296,6 +314,10 @@ const handler = async (req, res) => {
     if (url.pathname === '/api/status') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(await status()));
+    }
+    if (url.pathname === '/api/quota-history' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(quotaHistory()));
     }
     if (url.pathname === '/api/live') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });

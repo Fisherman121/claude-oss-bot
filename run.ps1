@@ -347,6 +347,16 @@ function Get-AgyQuota([switch]$Fresh) {
   if ($paused -and -not $wasPaused) { Send-Alert 'OSS bot: Gemini quota low' "$why. Gemini coders paused until $($until.ToLocalTime().ToString('ddd HH:mm')); the local model codes meanwhile." '' 'default' 'hourglass' }
   $o = [pscustomobject]@{ at = (Get-Date).ToString('o'); buckets = $buckets; paused = $paused; until = $(if ($until) { $until.ToString('o') } else { $null }); why = $why }
   try { [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Depth 4), $utf8) } catch {}
+  try {
+    $hf = Join-Path $LogDir 'agy-usage-history.jsonl'; $cut = (Get-Date).ToUniversalTime().AddDays(-14); $keep = @()
+    if (Test-Path $hf) {
+      foreach ($ln in @(Get-Content $hf -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        try { $e = $ln | ConvertFrom-Json; if ($e -and [datetime]::Parse([string]$e.at).ToUniversalTime() -ge $cut) { $keep += $ln } } catch {}
+      }
+    }
+    foreach ($b in @($buckets)) { $keep += (([ordered]@{ at = $o.at; window = [string]$b.window; remaining = $b.remaining }) | ConvertTo-Json -Compress) }
+    [IO.File]::WriteAllLines($hf, [string[]]$keep, $utf8)
+  } catch {}
   return $o
 }
 
