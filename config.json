@@ -263,5 +263,19 @@
     "selfMergeBudgetUsd": 1.0,
     "selfProtectedPaths": "^(\\.gitignore|self-work\\.ps1|install-task\\.ps1|uninstall\\.ps1|local-coder-settings\\.json|tests/|SELF_REVIEW\\.md|SELF_CODER\\.md)",
     "selfProtectedRx": "Get-PacingBlock|Get-BotPause|Set-BotPause|spamRx|claSignedOwners|agyReserve|maxPrsPerDay|maxOpen|gh pr (create|merge)|git push|gemini\\.key|ntfy\\.topic|Test-FixGate|Test-ClaudeAvailable",
-    "selfQuotaWaitHours": 4
+    "selfQuotaWaitHours": 4,
+    "selfAuditor": "agy:Gemini Helium (High)",
+    "selfAuditMaxIssues": 3,
+    "selfAuditMaxLines": 80,
+    "selfAuditWhenIdle": true,
+    "selfAuditPerDay": 2,
+    "selfAuditAreas": [
+        "run.ps1: discovery, vetting and triage",
+        "run.ps1: coding, setup and the pre-review gate",
+        "run.ps1: Claude review, publishing and pacing",
+        "run.ps1: PR refresh, maintainer feedback and lifecycle (CI fix, ping, stale close)",
+        "self-work.ps1 and the tests folder",
+        "dashboard/server.js (API, file access, caching)",
+        "dashboard/src (React UI)"
+    ]
 }
