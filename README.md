@@ -35,6 +35,7 @@ Windows (IST): 19:00â€“00:00, 00:00â€“05:00, 05:00â€“10:00, 10:00
 | `logs/bot.log` | One line per step, incl. Claude token usage and cost per session |
 | `runs/<timestamp>/` | Candidates, prompt, Claude JSON output, result, PR body for each run |
 | `ask-local.ps1` | Local-model helper Claude can call to summarise large text |
+| `harvest-backlog.ps1` | Reads the last 24 h of `logs/bot.log`, asks the local model for probable causes, and files up to 3 `self-work`/`harvested` issues (`-DryRun` previews) |
 | `local-coder-settings.json` | Settings for local-model sessions (points them at Ollama) |
 
 ## Speed-ups (added 2026-12-19)
