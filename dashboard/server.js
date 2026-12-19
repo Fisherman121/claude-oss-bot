@@ -223,6 +223,47 @@ async function workDiff(wp) {
   for (const f of extra) { const c = read(path.join(wp, f), '').replace(/\r?\n$/, ''); if (c.length < 60000) { const ls = c.split(/\r?\n/); files.push({ file: f, add: ls.length, del: 0, untracked: true }); newFiles += `diff --git a/${f} b/${f}\nnew file\n--- /dev/null\n+++ b/${f}\n@@ -0,0 +1,${ls.length} @@\n` + ls.slice(0, 300).map(x => '+' + x).join('\n') + '\n'; } }
   return { files, diff: clip(diff + newFiles, 300000), commits: head.split(/\r?\n/).filter(Boolean) };
 }
+
+// ---------- IDE view: file tree and file contents of the live session's working copy ----------
+const SECRET = /(^|[\\/])(gemini\.key|[^\\/]*\.key|ntfy\.topic|\.env[^\\/]*|state\.json|ledger\.jsonl)$/i;
+async function liveTree() {
+  const lv = json(path.join(BOT, 'logs', 'live.json')); const wp = lv?.workPath;
+  if (!wp || !fs.existsSync(path.join(wp, '.git'))) return { files: [] };
+  const [tracked, other] = await Promise.all([git(wp, ['ls-files']), git(wp, ['ls-files', '--others', '--exclude-standard'])]);
+  const files = [...tracked.split(/\r?\n/), ...other.split(/\r?\n/)].filter(f => f && !SECRET.test(f) && !/^(\.venv|node_modules)\//.test(f)).slice(0, 4000);
+  return { root: path.basename(wp), files };
+}
+async function liveFile(rel) {
+  const lv = json(path.join(BOT, 'logs', 'live.json')); const wp = lv?.workPath;
+  if (!wp || !rel || SECRET.test(rel)) return { error: 'not available' };
+  const full = path.resolve(wp, rel);
+  if (!full.startsWith(path.resolve(wp) + path.sep)) return { error: 'outside the working copy' };
+  let st; try { st = fs.statSync(full); } catch { return { error: 'deleted', deleted: true } }
+  if (st.isDirectory() || st.size > 600000) return { error: st.isDirectory() ? 'folder' : 'file too large to show' };
+  const text = read(full, '');
+  if (/\u0000/.test(text.slice(0, 4000))) return { error: 'binary file' };
+  const base = ((await git(wp, ['for-each-ref', '--format=%(objectname)', 'refs/remotes'])).split(/\s+/)[0]) || 'HEAD';
+  const d = await git(wp, ['diff', '-U0', '--no-color', base, '--', rel]);
+  const added = [], removedAt = {};
+  for (const m of d.matchAll(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const del = m[1] === undefined ? 1 : +m[1], start = +m[2], n = m[3] === undefined ? 1 : +m[3];
+    for (let i = 0; i < n; i++) added.push(start + i);
+    if (del) removedAt[n ? start : start + 1] = (removedAt[n ? start : start + 1] || 0) + del;
+  }
+  const isNew = !(await git(wp, ['ls-files', '--', rel])).trim();
+  return { path: rel, text, added: isNew ? text.split(/\r?\n/).map((_, i) => i + 1) : added, removedAt, size: st.size, mtime: st.mtime.toISOString() };
+}
+
+// ---------- self-work mode ----------
+const SELF_REPO = () => (json(path.join(BOT, 'config.json'), {}).selfRepo || '');
+const selfPrs = () => cached('selfprs', 45000, async () => {
+  const o = await run('gh', ['pr', 'list', '-R', SELF_REPO(), '--label', 'self-work', '--state', 'all', '--limit', '15', '--json', 'number,title,state,url,labels,createdAt,headRefName'], 20000);
+  return o ? JSON.parse(o) : [];
+});
+const selfBacklog = () => cached('selfbl', 45000, async () => {
+  const o = await run('gh', ['issue', 'list', '-R', SELF_REPO(), '--label', 'self-work', '--state', 'open', '--limit', '30', '--json', 'number,title,labels,url'], 20000);
+  return o ? JSON.parse(o) : [];
+});
 async function live() {
   const lv = json(path.join(BOT, 'logs', 'live.json'));
   if (!lv) return { session: null };
@@ -259,6 +300,41 @@ const handler = async (req, res) => {
     if (url.pathname === '/api/live') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(await live()));
+    }
+    if (url.pathname === '/api/live/tree') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(await cached('tree', 4000, liveTree)));
+    }
+    if (url.pathname === '/api/live/file') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(await liveFile(url.searchParams.get('f') || '')));
+    }
+    if (url.pathname === '/api/self' && req.method === 'GET') {
+      const [prs, backlog] = await Promise.all([selfPrs(), selfBacklog()]);
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ status: json(path.join(BOT, 'logs', 'self-work.json')), prs, backlog }));
+    }
+    if (url.pathname === '/api/self' && req.method === 'POST') {
+      const origin = req.headers.origin;
+      if ((origin && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(origin)) || !String(req.headers['content-type'] || '').startsWith('application/json')) { res.writeHead(403); return res.end(); }
+      let body = ''; for await (const ch of req) { body += ch; if (body.length > 8000) break; }
+      let b = {}; try { b = JSON.parse(body); } catch { }
+      const reply = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); return res.end(JSON.stringify(o)); };
+      if (b.action === 'start' || b.action === 'morning') {
+        const st = json(path.join(BOT, 'logs', 'self-work.json'));
+        if (st?.active && Date.now() - Date.parse(st.updated || 0) < 3 * 3600e3) return reply(409, { error: 'self-work is already running' });
+        const name = b.action === 'start' ? 'ClaudeOssBotSelfWork' : 'ClaudeOssBotSelfMerge';
+        const ok = await run('powershell.exe', ['-NoProfile', '-Command', `Start-ScheduledTask -TaskName ${name}; 'ok'`]);
+        return reply(ok ? 200 : 500, ok ? { ok: true } : { error: 'could not start the task' });
+      }
+      if (b.action === 'add') {
+        const title = String(b.title || '').trim().slice(0, 200), text = String(b.body || '').trim().slice(0, 6000);
+        if (title.length < 4) return reply(400, { error: 'title too short' });
+        const o = await run('gh', ['issue', 'create', '-R', SELF_REPO(), '--title', title, '--body', text || title, '--label', 'self-work'], 20000);
+        delete cache.selfbl;
+        return reply(o ? 200 : 500, o ? { ok: true, url: o.trim() } : { error: 'gh issue create failed' });
+      }
+      return reply(400, { error: 'unknown action' });
     }
     if (url.pathname === '/api/activity') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
