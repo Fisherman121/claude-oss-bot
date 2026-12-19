@@ -390,7 +390,7 @@ function Invoke-SmallLlm([string]$prompt, [int]$ctx = 16384) {
 }
 # Short label for a small-model prompt, for the dashboard activity feed.
 function Get-LlmTask([string]$p) {
-  if ($p -match 'Rate this GitHub issue') { 'triage' } elseif ($p -match '(?i)plan|targetFiles') { 'plan' }
+  if ($p -match 'Rate this GitHub issue') { 'triage' } elseif ($p -match '(?i)failure_type') { 'lesson' } elseif ($p -match '(?i)plan|targetFiles') { 'plan' }
   elseif ($p -match '(?i)typo|codespell|spelling') { 'typo vetting' } elseif ($p -match '(?i)lint|finding') { 'lint vetting' } else { 'small job' }
 }
 
@@ -582,6 +582,58 @@ function Read-Pool([string]$name) {
   return @()
 }
 function Save-Pool([string]$name, $items) { [IO.File]::WriteAllText((Join-Path $Bot "$name.json"), (ConvertTo-Json @($items) -Depth 8), $utf8) }
+# Lesson memory (logs/lessons.json): capped at 200 entries, de-duplicated by lesson text.
+function Read-Lessons {
+  $f = Join-Path $LogDir 'lessons.json'
+  if (Test-Path $f) { try { $d = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json; return @($d | ForEach-Object { $_ } | Where-Object { $_ -and [string]$_.lesson }) } catch {} }
+  return @()
+}
+function Save-Lesson($entry) {
+  if (-not $entry -or -not ([string]$entry.lesson).Trim()) { return $false }
+  $txt = (([string]$entry.lesson) -replace '\s+', ' ').Trim()
+  $all = @(Read-Lessons)
+  $key = $txt.ToLower()
+  if (@($all | Where-Object { ((([string]$_.lesson) -replace '\s+', ' ').Trim().ToLower()) -eq $key }).Count) { return $false }
+  $rec = [pscustomobject]@{ lesson = $txt; language = ([string]$entry.language).Trim(); framework = ([string]$entry.framework).Trim()
+    failure_type = ([string]$entry.failure_type).Trim(); at = (Get-Ist).ToString('s') }
+  $all = @($all) + $rec
+  if ($all.Count -gt 200) { $all = @($all | Select-Object -Last 200) }
+  [IO.File]::WriteAllText((Join-Path $LogDir 'lessons.json'), (ConvertTo-Json @($all) -Depth 4), $utf8)
+  return $true
+}
+function Add-Lesson([string]$source, [string]$repo, [string]$language, [string]$detail) {
+  try {
+    if (-not $detail) { return }
+    $d = ($detail -replace '\s+', ' ').Trim()
+    if ($d.Length -gt 800) { $d = $d.Substring(0, 800) }
+    $langHint = if ($language) { $language } else { 'unknown' }
+    $prompt = "Extract ONE short, generalizable lesson for an automated OSS coding bot from this failure ($source) on $repo (language: $langHint). Avoid repo-specific names. Reply as JSON only: {`"lesson`": `"one sentence`", `"language`": `"$langHint or inferred`", `"framework`": `"framework if obvious else empty string`", `"failure_type`": `"short category like wrong-direction, missing-test, scope, style, policy, logic`"}`n`nDETAILS:`n$d"
+    $raw = Invoke-SmallLlm $prompt 4096
+    if (-not $raw) { return }
+    $obj = $raw | ConvertFrom-Json
+    if ($obj -and $obj.lesson) {
+      if (-not $obj.language -and $language) { $obj | Add-Member -Force language $language }
+      if (Save-Lesson $obj) { Write-Log "Lesson saved ($source): $([string]$obj.lesson)" }
+    }
+  } catch {}
+}
+function Get-LessonsText([string[]]$languages, [string]$framework = '', [int]$top = 3) {
+  $all = @(Read-Lessons)
+  if (-not $all.Count) { return '' }
+  $ls = @($languages | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim().ToLower() } | Sort-Object -Unique)
+  $fw = ([string]$framework).Trim().ToLower()
+  $scored = @()
+  foreach ($x in $all) {
+    $xl = ([string]$x.language).Trim().ToLower(); $xf = ([string]$x.framework).Trim().ToLower()
+    $score = 0
+    if ($ls.Count -and $xl -and ($ls -contains $xl)) { $score += 2 }
+    if ($fw -and $xf -and ($xf -eq $fw)) { $score += 2 }
+    if ($score -gt 0 -or (-not $ls.Count -and -not $fw)) { $scored += [pscustomobject]@{ score = $score; at = [string]$x.at; lesson = ([string]$x.lesson).Trim() } }
+  }
+  $pick = @($scored | Sort-Object @{ Expression = 'score'; Descending = $true }, @{ Expression = 'at'; Descending = $true } | Select-Object -First $top)
+  if (-not $pick.Count) { return '' }
+  return "## Lessons from earlier attempts`n" + (($pick | ForEach-Object { "- $($_.lesson)" }) -join "`n")
+}
 function Get-ReviewsLastHour {
   $cut = (Get-Ist).AddHours(-1); $n = 0
   foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -Tail 300 -ErrorAction SilentlyContinue)) {
@@ -785,6 +837,7 @@ try {
         else {
         if ($state.blockedRepos -notcontains $p.repo) { $state.blockedRepos = @($state.blockedRepos) + $p.repo }
         Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again.$(if ($note) { " Maintainer: $note" })"
+        if (-not $DryRun -and $note) { Add-Lesson 'closed_pr' ([string]$p.repo) ([string]$p.language) $note }
         Send-Alert "PR closed: $($p.repo)" "Closed without merging; the bot won't contribute to this repo again.$(if ($note) { " Maintainer: $note" })" $p.url 'default' 'x' }
       }
     }
@@ -805,7 +858,15 @@ try {
     $fb = @()
     foreach ($c in @($v.comments)) { if ($c.author.login -ne $ghUser -and $c.author.login -notmatch $botRx -and $c.body -notmatch $noiseRx) { $fb += [pscustomobject]@{ at = $c.createdAt; who = $c.author.login } } }
     foreach ($r in @($v.reviews)) { if ($r.author.login -ne $ghUser -and $r.author.login -notmatch $botRx -and (($r.body -and $r.body -notmatch $noiseRx) -or $r.state -eq 'CHANGES_REQUESTED')) { $fb += [pscustomobject]@{ at = $r.submittedAt; who = $r.author.login } } }
-    foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
+    $rc = @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")
+    foreach ($c in $rc) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
+    $cr = @($v.reviews | Where-Object { $_.author.login -ne $ghUser -and $_.author.login -notmatch $botRx -and $_.state -eq 'CHANGES_REQUESTED' -and $_.submittedAt -and [datetime]::Parse($_.submittedAt.ToString()).ToUniversalTime() -gt $since })
+    if (-not $DryRun -and $cr.Count) {
+      $crTxt = (@($cr | ForEach-Object { [string]$_.body }) | Where-Object { $_ }) -join ' | '
+      if (-not $crTxt) { $crTxt = (@($rc | Where-Object { $_ -and $_.user.login -ne $ghUser -and $_.user.login -notmatch $botRx -and $_.user.type -ne 'Bot' -and $_.body } | Select-Object -Last 3 | ForEach-Object { [string]$_.body }) -join ' | ') }
+      if (-not $crTxt) { $crTxt = 'Maintainer requested changes on the PR.' }
+      Add-Lesson 'changes_requested' ([string]$p.repo) ([string]$p.language) $crTxt
+    }
     # kill switch: a maintainer calling it spam / AI slop pauses everything; a CLA/DCO bot means the owner must act
     $spamRx = '(?i)\bspam\b|ai[- ]?slop|\bslop\b|please stop|stop (sending|opening|submitting)|(don''t|do not) (send|open|submit) (more|any|these|such)|low[- ]effort (ai|pr|bot)|bot[- ]spam'
     $hits = @(@($v.comments) + @($v.reviews) | Where-Object { $_ -and [string]$_.author.login -ne $ghUser -and [string]$_.author.login -notmatch $botRx -and [string]$_.body -match $spamRx })
@@ -1303,7 +1364,7 @@ try {
     }
     $setupNote = Invoke-ProjectSetup $cand.language $path (Join-Path $RunDir "setup-$($cand.issue).log")
     $lr = Join-Path $RunDir "local-result-$($cand.issue).json"
-    $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; PLAN = $planText; PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
+    $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; PLAN = $planText; LESSONS = (Get-LessonsText @([string]$cand.language) ([string]$cand.framework)); PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
     $lpf = Join-Path $RunDir "local-prompt-$($cand.issue).md"; [IO.File]::WriteAllText($lpf, $lp, $utf8)
     $ok = $false; $usedModel = $null
     Write-Log "Coder order (size=$(if($sz){$sz}else{'?'})): $($coderOrder -join ' -> ')"
@@ -1346,7 +1407,7 @@ try {
         $n++; $b | Add-Member -Force result (Join-Path $RunDir "review-$n.json")
         $items += "### Fix $n of $($batch.Count): $($b.repo)#$($b.issue) - $($b.title)`n- REPO: ``$($b.repo)``  ISSUE: $($b.issue)  REPO_NAME: ``$($b.repoName)```n- PATH: ``$($b.path)```n- BRANCH: ``$($b.branch)``  BASE: ``$($b.base)```n- Local coder's report: $($b.summary)`n- RESULT file: ``$($b.result)``"
       }
-      $rp = Expand-Template 'REVIEW_BATCH.md' @{ GH_USER = $ghUser; COUNT = $batch.Count; ITEMS = ($items -join "`n`n") }
+      $rp = Expand-Template 'REVIEW_BATCH.md' @{ GH_USER = $ghUser; COUNT = $batch.Count; ITEMS = ($items -join "`n`n"); LESSONS = (Get-LessonsText @($batch | ForEach-Object { [string]$_.language })) }
       $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
       $budget = [double]$cfg.claudeMaxBudgetUsd + [double]$cfg.reviewBudgetPerExtraFixUsd * ($batch.Count - 1)
       Write-Log "Reviewer: Claude reviewing $($batch.Count) fix(es) in one session: $(($batch | ForEach-Object { "$($_.repo)#$($_.issue)" }) -join ', ') (cap `$$budget)"
@@ -1367,7 +1428,10 @@ try {
           if (-not $r.localPath) { $r | Add-Member -Force localPath $b.path }
           $ready += $r; $reviewedNow++
           Write-Log "Review: approved $($b.repo)#$($b.issue)."
-        } else { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })" }
+        } else {
+          Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })"
+          if ($r -and $r.reason) { Add-Lesson 'review_declined' ([string]$b.repo) ([string]$b.language) ([string]$r.reason) }
+        }
       }
       Save-Pool 'ready' $ready
       $left = @(Read-Pool 'pending' | Where-Object { $k = "$($_.repo)#$($_.issue)"; @($batch | Where-Object { "$($_.repo)#$($_.issue)" -eq $k }).Count -eq 0 })
@@ -1409,7 +1473,7 @@ try {
       $ErrorActionPreference = 'Stop'
       $lr = Join-Path $RunDir 'local-result-proactive.json'
       $body = "A static analyser ($tool) reported these possible defects on the default branch. For each one, decide whether it is a REAL bug (it would fail or misbehave at runtime). Fix only the real ones, minimally; leave false positives (e.g. names defined dynamically, intentional patterns, environment/config problems) untouched and mention them in your summary. If none are real, set ok=false.`n`n$list"
-      $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); PLAN = ''; PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
+      $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); PLAN = ''; LESSONS = (Get-LessonsText @($plang)); PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
       $lp = $lp.Replace('ISSUE #0 in', 'TASK in').Replace(' (#0)', '')
       $lpf = Join-Path $RunDir 'local-prompt-proactive.md'; [IO.File]::WriteAllText($lpf, $lp, $utf8)
       $defBranch = $repoInfo[$r].defaultBranch

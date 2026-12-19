@@ -5,7 +5,8 @@ $Root = Split-Path $PSScriptRoot -Parent
 $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'run.ps1'), [ref]$null, [ref]$e)
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
-  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert'
+  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert',
+  'Read-Lessons', 'Save-Lesson', 'Add-Lesson', 'Get-LessonsText'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -87,6 +88,31 @@ try {
   Assert 'pool round-trips two items' (@(Read-Pool 'pending').Count -eq 2)
   Save-Pool 'pending' @([pscustomobject]@{ repo = 'a/b'; issue = 1 })
   Assert 'pool round-trips one item' (@(Read-Pool 'pending').Count -eq 1)
+
+  # --- lesson memory ---
+  Assert 'lessons empty returns empty string' ((Get-LessonsText @('Python')) -eq '')
+  Assert 'save lesson succeeds' (Save-Lesson ([pscustomobject]@{ lesson = 'Run targeted tests before committing.'; language = 'Python'; framework = 'pytest'; failure_type = 'missing-test' }))
+  Assert 'duplicate lesson ignored (case/space)' (-not (Save-Lesson ([pscustomobject]@{ lesson = '  run targeted  tests before committing. '; language = 'Python'; framework = ''; failure_type = 'missing-test' })))
+  Assert 'non-matching language returns empty' ((Get-LessonsText @('Go')) -eq '')
+  foreach ($i in 1..4) { $null = Save-Lesson ([pscustomobject]@{ lesson = "Python lesson $i."; language = 'Python'; framework = $(if ($i -eq 4) { 'django' } else { 'flask' }); failure_type = 'logic' }) }
+  $lt = Get-LessonsText @('Python') 'django'
+  Assert 'lessons heading included' ($lt -match '^## Lessons from earlier attempts')
+  Assert 'lessons top 3 injected' (@($lt -split "`n" | Where-Object { $_ -like '- *' }).Count -eq 3)
+  Assert 'framework match prioritized' ($lt -match 'Python lesson 4\.')
+  $ltEmpty = Expand-Template 'LOCAL_CODER.md' @{ LESSONS = (Get-LessonsText @('Rust')) }
+  Assert 'LOCAL_CODER LESSONS placeholder empty when no match' ($ltEmpty -notmatch '\{\{LESSONS\}\}' -and $ltEmpty -notmatch 'Lessons from earlier attempts')
+  $rtHit = Expand-Template 'REVIEW_BATCH.md' @{ LESSONS = (Get-LessonsText @('Python')) }
+  Assert 'REVIEW_BATCH LESSONS placeholder populated' ($rtHit -notmatch '\{\{LESSONS\}\}' -and $rtHit -match 'Lessons from earlier attempts')
+  function Invoke-SmallLlm { '{"lesson":"Verify diff direction against issue text.","language":"Python","framework":"","failure_type":"wrong-direction"}' }
+  Add-Lesson 'review_declined' 'o/r' 'Python' 'Fixed wrong edge.'
+  Assert 'Add-Lesson saves parsed JSON' (@(Read-Lessons | Where-Object { $_.lesson -like 'Verify diff direction*' }).Count -eq 1)
+  function Invoke-SmallLlm { throw 'boom' }
+  Add-Lesson 'closed_pr' 'o/r' 'Python' 'Closed.'
+  Assert 'Add-Lesson never throws on LLM error' $true
+  $bulk = 1..205 | ForEach-Object { [pscustomobject]@{ lesson = "Cap lesson $_."; language = 'Python'; framework = ''; failure_type = 'logic'; at = (Get-Ist).ToString('s') } }
+  [IO.File]::WriteAllText((Join-Path $LogDir 'lessons.json'), (ConvertTo-Json @($bulk) -Depth 4), $utf8)
+  $null = Save-Lesson ([pscustomobject]@{ lesson = 'Cap lesson 206.'; language = 'Python'; framework = ''; failure_type = 'logic' })
+  Assert 'lessons capped at 200' (@(Read-Lessons).Count -eq 200 -and @(Read-Lessons)[-1].lesson -eq 'Cap lesson 206.')
 } catch { Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $script:fails++ }
 finally { Set-Location $env:TEMP; Remove-Item -Recurse -Force $Bot -ErrorAction SilentlyContinue }
 Write-Host "unit tests: $script:fails failure(s)"
