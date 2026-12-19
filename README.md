@@ -36,6 +36,7 @@ Windows (IST): 19:00â€“00:00, 00:00â€“05:00, 05:00â€“10:00, 10:00
 | `runs/<timestamp>/` | Candidates, prompt, Claude JSON output, result, PR body for each run |
 | `ask-local.ps1` | Local-model helper Claude can call to summarise large text |
 | `local-coder-settings.json` | Settings for local-model sessions (points them at Ollama) |
+| `digest.ps1` | Daily 08:45 IST summary (`ClaudeOssBotDigest`): writes `logs/digest.json` and sends one ntfy alert |
 
 ## Speed-ups (added 2026-12-19)
 - **Repo cache** `repo-cache.json`: CONTRIBUTING / AI-policy verdicts reused for `repoCacheHours` (24 h).
