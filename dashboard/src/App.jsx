@@ -225,7 +225,7 @@ function Prs({ st }) {
       {prs.length ? <table><thead><tr><th>Repository</th><th>State</th><th>Maintainer</th><th className="num">Opened</th></tr></thead><tbody>
         {prs.slice(0, 10).map(p => <tr key={p.url}>
           <td><a href={p.url} target="_blank" rel="noreferrer">{p.repo}</a>{p.issue ? <span className="reason"> #{p.issue}</span> : null}</td>
-          <td>{state(p)}</td><td className="fbcell">{fb(p)}</td><td className="num">{dayHm(p.at)}</td></tr>)}
+          <td>{state(p)}{p.state === 'OPEN' && p.ci === 'failing' ? <span className="badge bad" style={{ marginLeft: 6 }}>CI failing</span> : null}{p.state === 'OPEN' && p.pinged ? <span className="reason"> · pinged</span> : null}</td><td className="fbcell">{fb(p)}</td><td className="num">{dayHm(p.at)}</td></tr>)}
       </tbody></table>
         : <div className="empty"><b>No pull requests yet.</b> One opens only after a fix passes its tests and Claude’s review, or a typo fix passes the vetting model. Up to {st.config.maxPrsPerDay} a day.</div>}
     </section>
@@ -291,7 +291,7 @@ function Categories({ st }) {
       <h2 id="cat-h">Where it looks first <span className="meta">success estimate, learns from results</span></h2>
       {rows.length ? <table><thead><tr><th>Area</th><th className="num">Tried</th><th className="num">Approved</th><th className="num">Merged</th><th className="num">Closed</th><th>Estimate</th></tr></thead><tbody>
         {rows.map(([id, v], i) => <tr key={id}>
-          <td>{v.name}</td><td className="num">{v.tried}</td><td className="num">{v.approved}</td><td className="num">{v.merged}</td><td className="num">{v.closed ?? 0}</td>
+          <td>{v.name}{v.explore ? <span className="badge info" style={{ marginLeft: 6 }}>trying this run</span> : null}</td><td className="num">{v.tried}</td><td className="num">{v.approved}</td><td className="num">{v.merged}</td><td className="num">{v.closed ?? 0}</td>
           <td><div className="rate"><div className="meter" role="meter" aria-valuenow={Math.round(v.weight * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={`${v.name} estimate`}><div style={{ width: `${Math.min(100, v.weight * 200)}%`, background: i === 0 ? 'var(--good)' : undefined }} /></div><span className="num">{Math.round(v.weight * 100)}%</span></div></td></tr>)}
       </tbody></table> : <div className="empty">Category estimates appear after the next discovery run.</div>}
     </section>
