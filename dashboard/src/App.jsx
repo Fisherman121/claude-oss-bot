@@ -167,6 +167,58 @@ function Now({ st, now }) {
   );
 }
 
+/* ---------- pipeline funnel (ledger.jsonl) ---------- */
+function PipelineFunnel() {
+  const [days, setDays] = useState(7);
+  const [lang, setLang] = useState('');
+  const [cat, setCat] = useState('');
+  const qs = `/api/funnel?days=${days}&lang=${encodeURIComponent(lang)}&cat=${encodeURIComponent(cat)}`;
+  const [data, err] = usePoll(qs, 15000);
+  const stages = data?.stages || [];
+  const max = Math.max(1, ...stages.map(s => s.count));
+  const hasData = stages.some(s => s.count > 0);
+  return (
+    <section className="panel span-12" aria-labelledby="pfunnel-h">
+      <h2 id="pfunnel-h" className="pfunnel-head">Pipeline funnel <span className="meta">from ledger.jsonl · last {days} {days === 1 ? 'day' : 'days'}</span>
+        <span className="right pfunnel-controls">
+          <span className="tabs" role="group" aria-label="Time range">
+            {[1, 7, 30].map(d => <button key={d} aria-pressed={days === d} onClick={() => setDays(d)}>{d}d</button>)}
+          </span>
+          <select aria-label="Filter by language" value={lang} onChange={e => setLang(e.target.value)}>
+            <option value="">All languages</option>
+            {(data?.langs || []).map(l => <option key={l} value={l}>{l}</option>)}
+          </select>
+          <select aria-label="Filter by category" value={cat} onChange={e => setCat(e.target.value)}>
+            <option value="">All categories</option>
+            {(data?.cats || []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </span>
+      </h2>
+      {!data ? (err ? <div className="empty">Could not load funnel data.</div> : <div className="skeleton" style={{ height: 180 }} />)
+        : !hasData ? <div className="empty">No pipeline events match the selected filters in the last {days} {days === 1 ? 'day' : 'days'}.</div>
+          : (
+            <div className="pfunnel" role="list" aria-label="Pipeline conversion stages">
+              {stages.map((s, i) => {
+                const w = s.count > 0 ? Math.max(2, (s.count / max) * 100) : 0;
+                const rowCls = ['pf-row', s.biggestDrop ? 'drop' : '', s.key === 'merged' ? 'goal' : ''].filter(Boolean).join(' ');
+                return (
+                  <div key={s.key} role="listitem" className={rowCls}>
+                    <div className="pf-label">{s.label}{s.biggestDrop && <span className="badge bad" style={{ marginLeft: 8 }}>biggest drop</span>}</div>
+                    <div className="pf-track"><div className="pf-fill" style={{ width: `${w}%` }} /></div>
+                    <div className="pf-count">{s.count}</div>
+                    <div className="pf-conv">
+                      {i === 0 ? <span className="reason">start</span> : s.conv !== null ? <>{s.conv}%{s.drop > 0 ? <span className="pf-loss"> (−{s.drop})</span> : null}</> : <span className="reason">—</span>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+      {(lang || cat) && data ? <div className="pfunnel-note">Events without a language or category field inherit it from the same repo when known.</div> : null}
+    </section>
+  );
+}
+
 /* ---------- live log ---------- */
 function Log() {
   const [f, setF] = useState('bot');
@@ -405,6 +457,7 @@ function Dashboard() {
         <main className="grid">
           <Now st={st} now={now} />
           <Tracks st={st} now={now} setTip={setTip} />
+          <PipelineFunnel />
           <Log />
           <div className="span-5 side">
             <Prs st={st} />

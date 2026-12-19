@@ -137,6 +137,75 @@ function coderStatsFromLog(lines) {
   return out;
 }
 
+// pipeline funnel from ledger.jsonl with optional days (1/7/30), lang, cat filters
+const parseAt = s => {
+  if (!s) return NaN;
+  const str = String(s);
+  return Date.parse(/[Zz]|[+-]\d{2}:?\d{2}$/.test(str) ? str : str + '+05:30');
+};
+function funnel(daysParam, langParam = '', catParam = '') {
+  const d = Number(daysParam);
+  const days = d === 1 || d === 7 || d === 30 ? d : 7;
+  const lang = String(langParam || '').trim(), langLow = lang.toLowerCase();
+  const cat = String(catParam || '').trim(), catLow = cat.toLowerCase();
+  const cfg = json(path.join(BOT, 'config.json'), {});
+  const catNames = Object.fromEntries((cfg.categories || []).filter(c => c?.id).map(c => [String(c.id), String(c.name || c.id)]));
+  if (!catNames.general) catNames.general = 'General (language search)';
+  const events = [];
+  for (const l of read(path.join(BOT, 'ledger.jsonl'), '').split(/\r?\n/)) {
+    if (!l.trim()) continue;
+    try { const e = JSON.parse(l); if (e && typeof e === 'object') events.push(e); } catch { }
+  }
+  const langMap = new Map(), catSet = new Set(), repoLang = new Map(), repoCat = new Map();
+  for (const e of events) {
+    const r = e.repo ? String(e.repo) : '';
+    const el = e.lang ? String(e.lang).trim() : '';
+    const ec = e.cat ? String(e.cat).trim() : '';
+    if (el) { const lo = el.toLowerCase(); if (!langMap.has(lo)) langMap.set(lo, el); if (r) repoLang.set(r, el); }
+    if (ec) { catSet.add(ec); if (r) repoCat.set(r, ec); }
+  }
+  const cutoff = Date.now() - days * 864e5;
+  const counts = { planned: 0, coded: 0, testsPassed: 0, approved: 0, prOpened: 0, merged: 0 };
+  let totalEvents = 0;
+  for (const e of events) {
+    const t = parseAt(e.at);
+    if (Number.isNaN(t) || t < cutoff) continue;
+    const r = e.repo ? String(e.repo) : '';
+    const evLang = e.lang ? String(e.lang).trim() : (r ? repoLang.get(r) || '' : '');
+    const evCat = e.cat ? String(e.cat).trim() : (r ? repoCat.get(r) || '' : '');
+    if (langLow && evLang.toLowerCase() !== langLow) continue;
+    if (catLow && evCat.toLowerCase() !== catLow) continue;
+    totalEvents++;
+    if (e.ev === 'plan') counts.planned++;
+    else if (e.ev === 'coder') {
+      if (Number(e.commits) > 0) counts.coded++;
+      if (e.ok === true || e.testsPassed === true) counts.testsPassed++;
+    } else if (e.ev === 'review' && (e.status === 'ready' || e.approved === true)) counts.approved++;
+    else if (e.ev === 'pr') counts.prOpened++;
+    else if (e.ev === 'pr_merged') counts.merged++;
+  }
+  const defs = [
+    ['planned', 'Candidates planned'], ['coded', 'Coded with commits'], ['testsPassed', 'Tests passed'],
+    ['approved', 'Claude approved'], ['prOpened', 'PR opened'], ['merged', 'Merged'],
+  ];
+  let dropIdx = -1, maxDrop = 0, maxDropPct = 0;
+  const stages = defs.map(([key, label], i) => {
+    const count = counts[key];
+    const prev = i > 0 ? counts[defs[i - 1][0]] : null;
+    const conv = prev && prev > 0 ? Math.round((count / prev) * 100) : null;
+    const drop = prev !== null && prev > count ? prev - count : 0;
+    const dropPct = prev && prev > 0 && drop > 0 ? Math.round((drop / prev) * 100) : 0;
+    if (drop > maxDrop || (drop > 0 && drop === maxDrop && dropPct > maxDropPct)) {
+      maxDrop = drop; maxDropPct = dropPct; dropIdx = i;
+    }
+    return { key, label, count, conv, drop, biggestDrop: false };
+  });
+  if (dropIdx >= 0) stages[dropIdx].biggestDrop = true;
+  const langs = [...langMap.values()].sort((a, b) => a.localeCompare(b));
+  const cats = [...catSet].sort((a, b) => a.localeCompare(b)).map(id => ({ id, name: catNames[id] || id }));
+  return { days, lang, cat, totalEvents, langs, cats, stages, biggestDrop: dropIdx >= 0 ? stages[dropIdx].key : null };
+}
+
 async function status() {
   const cfg = json(path.join(BOT, 'config.json'), {});
   const state = json(path.join(BOT, 'state.json'), {});
@@ -296,6 +365,10 @@ const handler = async (req, res) => {
     if (url.pathname === '/api/status') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(await status()));
+    }
+    if (url.pathname === '/api/funnel') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(funnel(url.searchParams.get('days'), url.searchParams.get('lang'), url.searchParams.get('cat'))));
     }
     if (url.pathname === '/api/live') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
