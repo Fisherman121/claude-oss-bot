@@ -84,8 +84,9 @@ function Invoke-Audit {
   $wt = Join-Path $SelfDir 'audit'; Remove-Worktree $wt
   $null = Invoke-Git $Bot worktree add -q --detach $wt origin/main
   Copy-Item (Join-Path $LogDir 'bot.log') (Join-Path $wt 'logs-bot.log') -ErrorAction SilentlyContinue
-  $all = @(Invoke-GhJson issue list -R $Repo --state all --limit 300 --json 'number,title') | Where-Object { $_ }
-  $known = (@($all | Where-Object { $_.title -match '^Bug' } | ForEach-Object { "- $($_.title)" }) | Select-Object -First 60) -join "`n"
+  $all = @(Invoke-GhJson issue list -R $Repo --state all --limit 300 --json 'number,title,author') | Where-Object { $_ }
+  # public repo: only the owner's own issue titles go into a prompt
+  $known = (@($all | Where-Object { $_.title -match '^Bug' -and [string]$_.author.login -eq $ghUser } | ForEach-Object { "- $($_.title)" }) | Select-Object -First 60) -join "`n"
   $pf = Join-Path $RunDir 'audit.md'
   [IO.File]::WriteAllText($pf, ((Expand-Template 'SELF_AUDIT.md' @{ AREA = $area; KNOWN = $(if ($known) { $known } else { '(none yet)' }); MAX = [int]$cfg.selfAuditMaxIssues }) -replace 'logs/bot.log', 'logs-bot.log'), $utf8)
   $script:liveRole = 'auditor'
@@ -134,8 +135,9 @@ try {
     # ---------------- coding ----------------
     Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }   # last run's worktrees
     $auditIssues = @(); if ($Audit) { $auditIssues = @(Invoke-Audit) }
-    $j = Invoke-GhJson issue list -R $Repo --label self-work --state open --limit 50 --json 'number,title,body,labels'
-    $issues = @($j) | Where-Object { $_ } | Sort-Object number
+    $j = Invoke-GhJson issue list -R $Repo --label self-work --state open --limit 50 --json 'number,title,body,labels,author'
+    # public repo: only issues the owner (or this bot, same account) wrote are ever worked on
+    $issues = @($j) | Where-Object { $_ -and [string]$_.author.login -eq $ghUser } | Sort-Object number
     if ($Issue) { $issues = @($issues | Where-Object { $_.number -eq $Issue }) }
     if ($Audit) { $issues = @($issues | Where-Object { $auditIssues -contains [int]$_.number }) }
     $openJ = Invoke-GhJson pr list -R $Repo --state open --limit 100 --json 'headRefName'
@@ -253,8 +255,9 @@ try {
     # ---------------- morning: Claude decides what to merge ----------------
     Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }
     if (-not (Test-ClaudeAvailable)) { $status.active = $false; Set-Phase 'Claude plan limit reached; merge pass postponed'; exit 0 }
-    $j = Invoke-GhJson pr list -R $Repo --state open --label self-work --limit 30 --json 'number,title,body,labels,headRefName,url'
-    $cands = @(@($j) | Where-Object { $_ -and (@($_.labels.name) -contains 'helium-approved') -and (@($_.labels.name) -notcontains 'dummy') -and (@($_.labels.name) -notcontains 'claude-held') } | Sort-Object number)
+    $j = Invoke-GhJson pr list -R $Repo --state open --label self-work --limit 30 --json 'number,title,body,labels,headRefName,url,author,isCrossRepository'
+    # public repo: only the bot's own self/issue-N branches in this repo, opened from the owner's account
+    $cands = @(@($j) | Where-Object { $_ -and [string]$_.author.login -eq $ghUser -and -not $_.isCrossRepository -and [string]$_.headRefName -like 'self/issue-*' -and (@($_.labels.name) -contains 'helium-approved') -and (@($_.labels.name) -notcontains 'dummy') -and (@($_.labels.name) -notcontains 'claude-held') } | Sort-Object number)
     $cands = @($cands | Select-Object -First ([int]$cfg.selfMergeMax))
     if (-not $cands.Count) { $status.active = $false; Set-Phase 'morning: no Helium-approved self-work PRs to look at'; exit 0 }
     $sections = @(); $byNum = @{}
