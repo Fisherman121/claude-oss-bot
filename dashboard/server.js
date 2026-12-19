@@ -143,47 +143,72 @@ const parseAt = s => {
   const str = String(s);
   return Date.parse(/[Zz]|[+-]\d{2}:?\d{2}$/.test(str) ? str : str + '+05:30');
 };
+const FUNNEL_EVS = new Set(['plan', 'coder', 'review', 'pr', 'pr_merged']);
+const isProactive = e => String(e.tag || '').trim().toLowerCase() === 'proactive' || /^lint:/i.test(String(e.source || '').trim());
+const issueKey = (r, id, run, idx) => (r && id !== undefined && id !== null && String(id).trim() !== '' && String(id).trim() !== '0')
+  ? `${r}#${String(id).trim().toLowerCase()}`
+  : `${r || ''}:${run || ''}:${idx}`;
+let ledgerCache = { mtime: -1, size: -1, events: [] };
+function readLedger() {
+  const file = path.join(BOT, 'ledger.jsonl');
+  let st; try { st = fs.statSync(file); } catch { ledgerCache = { mtime: -1, size: -1, events: [] }; return []; }
+  if (st.mtimeMs === ledgerCache.mtime && st.size === ledgerCache.size) return ledgerCache.events;
+  const events = [];
+  for (const l of read(file, '').split(/\r?\n/)) {
+    if (!l.trim()) continue;
+    try { const e = JSON.parse(l); if (e && typeof e === 'object') events.push(e); } catch { }
+  }
+  ledgerCache = { mtime: st.mtimeMs, size: st.size, events };
+  return events;
+}
 function funnel(daysParam, langParam = '', catParam = '') {
   const d = Number(daysParam);
   const days = d === 1 || d === 7 || d === 30 ? d : 7;
   const lang = String(langParam || '').trim(), langLow = lang.toLowerCase();
   const cat = String(catParam || '').trim(), catLow = cat.toLowerCase();
   const cfg = json(path.join(BOT, 'config.json'), {});
-  const catNames = Object.fromEntries((cfg.categories || []).filter(c => c?.id).map(c => [String(c.id), String(c.name || c.id)]));
+  const catNames = Object.fromEntries((cfg.categories || []).filter(c => c?.id).map(c => [String(c.id).trim().toLowerCase(), String(c.name || c.id)]));
   if (!catNames.general) catNames.general = 'General (language search)';
-  const events = [];
-  for (const l of read(path.join(BOT, 'ledger.jsonl'), '').split(/\r?\n/)) {
-    if (!l.trim()) continue;
-    try { const e = JSON.parse(l); if (e && typeof e === 'object') events.push(e); } catch { }
-  }
-  const langMap = new Map(), catSet = new Set(), repoLang = new Map(), repoCat = new Map();
+  const events = readLedger();
+  const repoLang = new Map(), repoCat = new Map();
   for (const e of events) {
-    const r = e.repo ? String(e.repo) : '';
+    const r = e.repo ? String(e.repo).trim().toLowerCase() : '';
     const el = e.lang ? String(e.lang).trim() : '';
     const ec = e.cat ? String(e.cat).trim() : '';
-    if (el) { const lo = el.toLowerCase(); if (!langMap.has(lo)) langMap.set(lo, el); if (r) repoLang.set(r, el); }
-    if (ec) { catSet.add(ec); if (r) repoCat.set(r, ec); }
+    if (r && el) repoLang.set(r, el);
+    if (r && ec) repoCat.set(r, ec);
   }
   const cutoff = Date.now() - days * 864e5;
-  const counts = { planned: 0, coded: 0, testsPassed: 0, approved: 0, prOpened: 0, merged: 0 };
+  const langMap = new Map(), catMap = new Map();
+  const sets = { planned: new Set(), coded: new Set(), testsPassed: new Set(), approved: new Set(), prOpened: new Set(), merged: new Set() };
   let totalEvents = 0;
-  for (const e of events) {
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
     const t = parseAt(e.at);
-    if (Number.isNaN(t) || t < cutoff) continue;
-    const r = e.repo ? String(e.repo) : '';
+    if (Number.isNaN(t) || t < cutoff || !FUNNEL_EVS.has(e.ev)) continue;
+    const r = e.repo ? String(e.repo).trim().toLowerCase() : '';
     const evLang = e.lang ? String(e.lang).trim() : (r ? repoLang.get(r) || '' : '');
     const evCat = e.cat ? String(e.cat).trim() : (r ? repoCat.get(r) || '' : '');
+    if (evLang) { const lo = evLang.toLowerCase(); if (!langMap.has(lo)) langMap.set(lo, evLang); }
+    if (evCat) { const lo = evCat.toLowerCase(); if (!catMap.has(lo)) catMap.set(lo, evCat); }
     if (langLow && evLang.toLowerCase() !== langLow) continue;
     if (catLow && evCat.toLowerCase() !== catLow) continue;
     totalEvents++;
-    if (e.ev === 'plan') counts.planned++;
+    if (e.ev === 'plan') sets.planned.add(issueKey(r, e.issue, e.run, i));
     else if (e.ev === 'coder') {
-      if (Number(e.commits) > 0) counts.coded++;
-      if (e.ok === true || e.testsPassed === true) counts.testsPassed++;
-    } else if (e.ev === 'review' && (e.status === 'ready' || e.approved === true)) counts.approved++;
-    else if (e.ev === 'pr') counts.prOpened++;
-    else if (e.ev === 'pr_merged') counts.merged++;
+      const k = issueKey(r, e.tag, e.run, i);
+      if (Number(e.commits) > 0) sets.coded.add(k);
+      // proactive coder runs use $needTests=$false, so ok===true alone does not prove tests passed
+      if (e.testsPassed === true || (e.testsPassed === undefined && e.ok === true && !isProactive(e))) sets.testsPassed.add(k);
+    } else if (e.ev === 'review' && (e.status === 'ready' || e.approved === true)) {
+      sets.approved.add(issueKey(r, e.issue, e.run, i));
+    } else if (e.ev === 'pr') {
+      sets.prOpened.add(e.url ? String(e.url).trim().toLowerCase() : `${r}:${e.run || ''}:${i}`);
+    } else if (e.ev === 'pr_merged') {
+      sets.merged.add(e.url ? String(e.url).trim().toLowerCase() : `${r}:${e.run || ''}:${i}`);
+    }
   }
+  const counts = Object.fromEntries(Object.entries(sets).map(([k, s]) => [k, s.size]));
   const defs = [
     ['planned', 'Candidates planned'], ['coded', 'Coded with commits'], ['testsPassed', 'Tests passed'],
     ['approved', 'Claude approved'], ['prOpened', 'PR opened'], ['merged', 'Merged'],
@@ -202,7 +227,7 @@ function funnel(daysParam, langParam = '', catParam = '') {
   });
   if (dropIdx >= 0) stages[dropIdx].biggestDrop = true;
   const langs = [...langMap.values()].sort((a, b) => a.localeCompare(b));
-  const cats = [...catSet].sort((a, b) => a.localeCompare(b)).map(id => ({ id, name: catNames[id] || id }));
+  const cats = [...catMap.values()].sort((a, b) => a.localeCompare(b)).map(id => ({ id, name: catNames[id.toLowerCase()] || id }));
   return { days, lang, cat, totalEvents, langs, cats, stages, biggestDrop: dropIdx >= 0 ? stages[dropIdx].key : null };
 }
 

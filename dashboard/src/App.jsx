@@ -13,7 +13,12 @@ function usePoll(url, ms) {
   const [err, setErr] = useState(false);
   useEffect(() => {
     let alive = true;
-    const tick = () => fetch(url).then(r => r.json()).then(d => { if (alive) { setData(d); setErr(false); } }).catch(() => alive && setErr(true));
+    setData(null);
+    setErr(false);
+    const tick = () => fetch(url)
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then(d => { if (alive) { setData(d); setErr(false); } })
+      .catch(() => { if (alive) setErr(true); });
     tick(); const id = setInterval(tick, ms);
     return () => { alive = false; clearInterval(id); };
   }, [url, ms]);
@@ -172,8 +177,16 @@ function PipelineFunnel() {
   const [days, setDays] = useState(7);
   const [lang, setLang] = useState('');
   const [cat, setCat] = useState('');
+  const [opts, setOpts] = useState({ days: 7, langs: [], cats: [] });
   const qs = `/api/funnel?days=${days}&lang=${encodeURIComponent(lang)}&cat=${encodeURIComponent(cat)}`;
   const [data, err] = usePoll(qs, 15000);
+  useEffect(() => {
+    if (data) setOpts({ days: data.days, langs: data.langs || [], cats: data.cats || [] });
+  }, [data]);
+  const baseLangs = data?.langs || (opts.days === days ? opts.langs : []);
+  const langs = lang && !baseLangs.some(l => l.toLowerCase() === lang.toLowerCase()) ? [...baseLangs, lang] : baseLangs;
+  const baseCats = data?.cats || (opts.days === days ? opts.cats : []);
+  const cats = cat && !baseCats.some(c => c.id.toLowerCase() === cat.toLowerCase()) ? [...baseCats, { id: cat, name: cat }] : baseCats;
   const stages = data?.stages || [];
   const max = Math.max(1, ...stages.map(s => s.count));
   const hasData = stages.some(s => s.count > 0);
@@ -186,15 +199,16 @@ function PipelineFunnel() {
           </span>
           <select aria-label="Filter by language" value={lang} onChange={e => setLang(e.target.value)}>
             <option value="">All languages</option>
-            {(data?.langs || []).map(l => <option key={l} value={l}>{l}</option>)}
+            {langs.map(l => <option key={l} value={l}>{l}</option>)}
           </select>
           <select aria-label="Filter by category" value={cat} onChange={e => setCat(e.target.value)}>
             <option value="">All categories</option>
-            {(data?.cats || []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            {cats.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
         </span>
       </h2>
-      {!data ? (err ? <div className="empty">Could not load funnel data.</div> : <div className="skeleton" style={{ height: 180 }} />)
+      {data && err ? <div className="pfunnel-err" role="alert">Could not refresh funnel data — showing last loaded values.</div> : null}
+      {!data ? (err ? <div className="empty" role="alert">Could not load funnel data.</div> : <div className="skeleton" style={{ height: 180 }} />)
         : !hasData ? <div className="empty">No pipeline events match the selected filters in the last {days} {days === 1 ? 'day' : 'days'}.</div>
           : (
             <div className="pfunnel" role="list" aria-label="Pipeline conversion stages">
@@ -203,7 +217,7 @@ function PipelineFunnel() {
                 const rowCls = ['pf-row', s.biggestDrop ? 'drop' : '', s.key === 'merged' ? 'goal' : ''].filter(Boolean).join(' ');
                 return (
                   <div key={s.key} role="listitem" className={rowCls}>
-                    <div className="pf-label">{s.label}{s.biggestDrop && <span className="badge bad" style={{ marginLeft: 8 }}>biggest drop</span>}</div>
+                    <div className="pf-label">{s.label}{s.biggestDrop && <span className="badge bad">biggest drop</span>}</div>
                     <div className="pf-track"><div className="pf-fill" style={{ width: `${w}%` }} /></div>
                     <div className="pf-count">{s.count}</div>
                     <div className="pf-conv">
@@ -214,7 +228,10 @@ function PipelineFunnel() {
               })}
             </div>
           )}
-      {(lang || cat) && data ? <div className="pfunnel-note">Events without a language or category field inherit it from the same repo when known.</div> : null}
+      <div className="pfunnel-note">
+        Unique issues/PRs per stage (proactive lint runs require no tests and are excluded from Tests passed unless logged). Typo fixes skip planning/coding and PRs opened before this window can merge within it, so conversion % may exceed 100%.
+        {(lang || cat) && data ? ' Events without a language or category inherit it from the same repo when known.' : ''}
+      </div>
     </section>
   );
 }
