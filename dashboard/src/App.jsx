@@ -1,0 +1,369 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  GitPullRequest, GitMerge, MessageSquare, Minus, CirclePause, CircleX, Check, CircleDot, Circle, Clock, Cpu,
+  CalendarClock, ChevronRight, TriangleAlert, CircleCheck,
+  Eye, Activity as ActivityIcon,
+} from 'lucide-react';
+import { FloatWin, LiveCoder, Activity } from './Live.jsx';
+
+/* ---------- data hooks & formatting ---------- */
+function usePoll(url, ms) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const tick = () => fetch(url).then(r => r.json()).then(d => { if (alive) { setData(d); setErr(false); } }).catch(() => alive && setErr(true));
+    tick(); const id = setInterval(tick, ms);
+    return () => { alive = false; clearInterval(id); };
+  }, [url, ms]);
+  return [data, err];
+}
+function useNow(ms = 1000) { const [n, setN] = useState(Date.now()); useEffect(() => { const i = setInterval(() => setN(Date.now()), ms); return () => clearInterval(i); }, [ms]); return n; }
+
+const IST = 5.5 * 3600e3;
+const ist = (d, o) => new Date(d).toLocaleString('en-GB', { timeZone: 'Asia/Kolkata', ...o });
+const hm = d => ist(d, { hour: '2-digit', minute: '2-digit' });
+const dayHm = d => ist(d, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const money = v => '$' + (v || 0).toFixed(2);
+const pad = n => String(n).padStart(2, '0');
+const istDate = ms => new Date(ms + IST).toISOString().slice(0, 10);
+const ago = (t, now) => { const m = Math.round((now - new Date(t).getTime()) / 60e3); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.floor(m / 60)} h ${m % 60} min ago`; };
+
+const OUTCOME = {
+  pr: { label: 'PR opened', Icon: GitPullRequest },
+  followup: { label: 'Answered review', Icon: MessageSquare },
+  none: { label: 'No PR', Icon: Minus },
+  capped: { label: 'Capped', Icon: CirclePause },
+  error: { label: 'Error', Icon: CircleX },
+};
+const KIND = { issue: 'Issue fix', typo: 'Typo fix', proactive: 'Lint fix', fallback: 'Claude fix' };
+
+/* plain-language description of the newest log line */
+function describe(text = '') {
+  let m;
+  if ((m = text.match(/(\S+(?: \S+)*?) working on (\S+\/\S+?)#(\d+)/))) return <>{m[1].replace(/^agy:/, '')} is writing a fix for <mark>{m[2]} #{m[3]}</mark></>;
+  if ((m = text.match(/preparing (\S+\/\S+?)#(\d+)/))) return <>Preparing <mark>{m[1]} #{m[2]}</mark></>;
+  if ((m = text.match(/Reviewer: Claude reviewing (.+)/))) return <>Claude is reviewing the fix for <mark>{m[1].replace(/#/, ' #')}</mark></>;
+  if (/Claude fallback/.test(text)) return <>Claude is attempting a fix itself</>;
+  if ((m = text.match(/^Planner: (.+)/))) return <>Planning the fix: {m[1]}</>;
+  if (/Setup \(/.test(text)) return <>Installing the project’s dependencies</>;
+  if (/Global issue search|Repo pool|Skip .*restrict AI|Vetted/.test(text)) return <>Searching GitHub for fixable issues</>;
+  if (/Local triage/.test(text)) return <>Ranking candidate issues</>;
+  if (/^Typo/.test(text)) return <>Checking documentation for typos</>;
+  if (/^Proactive/.test(text)) return <>Running static analysis on vetted repos</>;
+  if ((m = text.match(/^PR opened: (\S+)/))) return <>Opened a pull request: <a href={m[1]} target="_blank" rel="noreferrer">{m[1].replace('https://github.com/', '')}</a></>;
+  return text;
+}
+
+/* ---------- window tracks (24 h per row, 2 h windows) ---------- */
+function windowSegments(dayMs, starts) {
+  const s = [...starts].sort((a, b) => a - b);
+  const len = h => { const i = s.indexOf(h); const nx = s[(i + 1) % s.length]; return nx > h ? nx - h : nx + 24 - h; };
+  const segs = [];
+  const prevDay = istDate(dayMs - 864e5), day = istDate(dayMs);
+  for (const h of s) {
+    const L = len(h);
+    if (h + L > 24) segs.push({ id: `${prevDay}@${pad(h)}`, from: 0, to: h + L - 24, startMs: dayMs - 864e5 + h * 3600e3, L });
+    segs.push({ id: `${day}@${pad(h)}`, from: h, to: Math.min(24, h + L), startMs: dayMs + h * 3600e3, L });
+  }
+  return segs.sort((a, b) => a.from - b.from);
+}
+
+function Tracks({ st, now, setTip }) {
+  const wmap = Object.fromEntries(st.state.windows.map(w => [w.id, w]));
+  const todayStart = Date.parse(istDate(now) + 'T00:00:00+05:30');
+  const rows = [{ label: 'Today', ms: todayStart }, { label: 'Yesterday', ms: todayStart - 864e5 }];
+  const nowH = (now - todayStart) / 3600e3;
+  return (
+    <section className="panel span-12" aria-labelledby="tracks-h">
+      <h2 id="tracks-h">Windows <span className="meta">one PR at most per two-hour window · times in IST</span></h2>
+      <div className="tracks">
+        <span />
+        <div className="hours" aria-hidden="true">{[...Array(24)].map((_, h) => <span key={h}>{h % 3 === 0 ? pad(h) : ''}</span>)}</div>
+        {rows.map(r => (
+          <Row key={r.label} r={r} st={st} wmap={wmap} now={now} nowH={nowH} setTip={setTip} />
+        ))}
+      </div>
+      <div className="legend">
+        {Object.entries(OUTCOME).map(([k, o]) => <span key={k}><i className={'seg ' + k} style={{ display: 'inline-block', padding: 0 }} />{o.label}</span>)}
+        <span><i style={{ background: 'transparent', borderStyle: 'dashed' }} />Upcoming</span>
+        <span><i style={{ background: 'var(--marker)', borderColor: '#e0c443' }} />Current window</span>
+      </div>
+    </section>
+  );
+}
+function Row({ r, st, wmap, now, nowH, setTip }) {
+  const segs = windowSegments(r.ms, st.window.starts);
+  return (
+    <>
+      <div className="day">{r.label}<br /><span style={{ color: 'var(--ink-3)', fontSize: 12 }}>{ist(r.ms, { day: 'numeric', month: 'short' })}</span></div>
+      <div className="track">
+        {segs.map(sg => {
+          const o = wmap[sg.id]; const meta = o && OUTCOME[o.outcome];
+          const isCur = sg.id === st.window.id, future = sg.startMs > now;
+          const cls = ['seg', o?.outcome || (future ? 'future' : ''), isCur ? 'current' : ''].join(' ');
+          const span = sg.to - sg.from;
+          return (
+            <div key={sg.id + sg.from} className={cls} style={{ gridColumn: `${sg.from + 1} / span ${span}` }} tabIndex={0}
+              aria-label={`${hm(sg.startMs)} window: ${meta?.label || (future ? 'upcoming' : 'not run')}`}
+              onMouseMove={e => setTip({ x: e.clientX, y: e.clientY, body: <><b>{dayHm(sg.startMs)}–{hm(sg.startMs + sg.L * 3600e3)}</b><br />{meta?.label || (future ? 'Upcoming' : isCur ? 'In progress' : 'Not run (PC off or asleep)')}{o?.attempts ? <span className="dim"> · {o.attempts} attempt{o.attempts > 1 ? 's' : ''}</span> : null}{o?.detail ? <><br /><span className="dim">{String(o.detail).slice(0, 260)}</span></> : null}</> })}
+              onMouseLeave={() => setTip(null)}>
+              {span >= 2 && meta && <meta.Icon size={14} aria-hidden="true" />}
+              {span >= 2 && <span>{meta ? meta.label : isCur ? 'Now' : ''}</span>}
+            </div>
+          );
+        })}
+        {r.label === 'Today' && <div className="needle" style={{ left: `calc(${(nowH / 24) * 100}% - 1px)` }} aria-hidden="true" />}
+      </div>
+    </>
+  );
+}
+
+/* ---------- now + funnel ---------- */
+function Now({ st, now }) {
+  const p = st.pipeline || {};
+  const running = st.task?.state === 'Running';
+  const cur = p.current;
+  const next = st.task?.next;
+  const left = next ? Math.max(0, Date.parse(next) - now) : 0;
+  const cd = `${pad(Math.floor(left / 3600e3))}:${pad(Math.floor(left / 60e3) % 60)}:${pad(Math.floor(left / 1e3) % 60)}`;
+  const cap = st.config.maxPrsPerDay;
+  const steps = [
+    { n: p.runs ?? 0, l: 'runs' },
+    { n: p.reposVetted ?? 0, l: 'repos vetted' },
+    { n: p.candidates ?? 0, l: 'candidate issues' },
+    { n: p.coderTries ?? 0, sub: `${p.coderOk ?? 0} ok`, l: 'fix attempts' },
+    { n: p.reviews ?? 0, l: 'Claude reviews' },
+    { n: p.prs ?? 0, sub: cap ? `of ${cap}` : '', l: 'PRs opened', goal: true },
+  ];
+  return (
+    <section className="panel span-12" aria-live="polite">
+      <div className="now">
+        <div>
+          <div className="state-line">
+            <span className={'dot ' + (running ? 'good live' : 'good')} />
+            {running ? <>Run in progress{cur?.runStarted && <> · started {hm(cur.runStarted)}</>}</> : <>Idle · window {hm(st.window.start)}–{hm(st.window.end)}</>}
+          </div>
+          <h2 className="headline">
+            {running && cur ? describe(cur.text) : <>Next run in <span className="countdown">{cd}</span></>}
+          </h2>
+          <div className="subline">
+            {running && cur ? <>Last activity {ago(cur.at, now)}<span className="sep">/</span>window {hm(st.window.start)}–{hm(st.window.end)}</>
+              : p.lastEnd ? <>Last run: <span className="reason">{p.lastEnd.replace(/^\S+ \S+ IST\s+/, '').slice(0, 220)}</span></> : 'No runs yet today.'}
+          </div>
+        </div>
+        <div>
+          <div className="funnel" role="list" aria-label="Pipeline today">
+            {steps.map(s => <div key={s.l} role="listitem" className={'step' + (s.goal ? ' goal' : '')}>
+              <div className="n">{s.n}{s.sub && <small>{s.sub}</small>}</div><div className="l">{s.l}</div></div>)}
+          </div>
+          <div className="funnel-cap">Today, {ist(now, { day: 'numeric', month: 'short' })} · daily cap {cap ?? '—'} PRs, at most {st.config.maxTypoPrsPerDay ?? 2} of them typo fixes</div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* ---------- live log ---------- */
+function Log() {
+  const [f, setF] = useState('bot');
+  const [key, setKey] = useState(false);
+  const [lines] = usePoll(`/api/log?f=${f}&n=400`, 2000);
+  const ref = useRef(null); const stick = useRef(true);
+  useEffect(() => { const el = ref.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [lines, key]);
+  const cls = l => /=== Run/.test(l) ? 'run' : /ERROR|failed|timed out|rate-limited/i.test(l) ? 'err' : /PR opened|Replied|ok=True|tests actually pass/i.test(l) ? 'ok'
+    : /^.{25}(Skip|No PR|Daily PR cap|Open-PR cap|not feasible|stopped early)/.test(l) || /No PR this window|stopped early|not feasible/.test(l) ? 'warn'
+      : /Local coder:|Reviewer|Planner|Claude fallback|Typo:|Proactive:|Vetted|Global issue search|Using prefetched/.test(l) ? 'hl' : '';
+  const shown = (lines || []).map(l => ({ l, c: cls(l) })).filter(x => !key || x.c);
+  return (
+    <section className="panel span-7" aria-labelledby="log-h">
+      <h2 id="log-h">Live log
+        <span className="right">
+          <span className="tabs" role="group" aria-label="Filter">
+            <button aria-pressed={!key} onClick={() => setKey(false)}>All lines</button>
+            <button aria-pressed={key} onClick={() => setKey(true)}>Key events</button>
+          </span>
+          <span className="tabs" role="group" aria-label="Log file">
+            {['bot', 'ollama'].map(k => <button key={k} aria-pressed={f === k} onClick={() => setF(k)}>{k === 'bot' ? 'Bot' : 'Ollama setup'}</button>)}
+          </span>
+        </span>
+      </h2>
+      <div className="log" ref={ref} tabIndex={0} aria-label="Log output"
+        onScroll={e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }}>
+        {shown.map(({ l, c }, i) => {
+          const m = l.match(/^\S+ (\d\d:\d\d:\d\d)(?: IST)?\s+(.*)$/);
+          const Ic = c === 'err' ? TriangleAlert : c === 'ok' ? Check : c === 'run' ? CircleDot : null;
+          return <div key={i} className={'ln ' + c}><span className="ts">{m ? m[1] : ''}</span><span className="ic">{Ic && <Ic size={13} aria-hidden="true" />}</span><span className="tx">{m ? m[2] : l}</span></div>;
+        })}
+        {!lines && <div style={{ padding: '4px 12px' }}><div className="skeleton" style={{ height: 14, width: '60%' }} /></div>}
+      </div>
+    </section>
+  );
+}
+
+/* ---------- PRs, coders ---------- */
+function Prs({ st }) {
+  const prs = [...st.state.prs].reverse();
+  const state = p => p.state === 'MERGED' ? <span className="badge good"><GitMerge size={12} aria-hidden="true" />merged</span>
+    : p.state === 'CLOSED' ? <span className="badge bad"><CircleX size={12} aria-hidden="true" />closed</span>
+      : <span className="badge info"><GitPullRequest size={12} aria-hidden="true" />open</span>;
+  const merged = prs.filter(p => p.state === 'MERGED').length, decided = prs.filter(p => p.state !== 'OPEN').length;
+  return (
+    <section className="panel" aria-labelledby="prs-h">
+      <h2 id="prs-h">Pull requests <span className="meta">{prs.length} total{decided ? ` · ${merged}/${decided} merged` : ''} · open cap {st.config.maxOpenBotPRs}</span></h2>
+      {prs.length ? <table><thead><tr><th>Repository</th><th>Type</th><th>State</th><th className="num">Opened</th></tr></thead><tbody>
+        {prs.slice(0, 10).map(p => <tr key={p.url}>
+          <td><a href={p.url} target="_blank" rel="noreferrer">{p.repo}</a>{p.issue ? <span className="reason"> #{p.issue}</span> : null}</td>
+          <td>{KIND[p.kind || 'issue'] || p.kind}</td><td>{state(p)}</td><td className="num">{dayHm(p.at)}</td></tr>)}
+      </tbody></table>
+        : <div className="empty"><b>No pull requests yet.</b> One opens only after a fix passes its tests and Claude’s review, or a typo fix passes the vetting model. Up to {st.config.maxPrsPerDay} a day.</div>}
+    </section>
+  );
+}
+
+function Coders({ st }) {
+  const c = st.pipeline?.coders || {};
+  const rows = Object.entries(c).sort((a, b) => b[1].tries - a[1].tries);
+  const g = st.gpu, o = st.ollama, gem = st.pipeline?.geminiLimitedAt;
+  const gemLimited = gem && Date.now() - Date.parse(gem) < 10 * 60e3;
+  return (
+    <section className="panel" aria-labelledby="coders-h">
+      <h2 id="coders-h">Coders <span className="meta">all-time attempts</span></h2>
+      {rows.length ? <table><thead><tr><th>Model</th><th className="num">Tries</th><th>Success</th><th className="num">Avg</th></tr></thead><tbody>
+        {rows.map(([m, v]) => { const r = v.ok / Math.max(1, v.tries); return <tr key={m}>
+          <td className="mono">{m.replace(/^agy:/, '')}</td><td className="num">{v.tries}</td>
+          <td><div className="rate"><div className="meter" role="meter" aria-valuenow={Math.round(r * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={`${m} success rate`}><div style={{ width: `${r * 100}%` }} /></div><span className="num">{Math.round(r * 100)}%</span></div></td>
+          <td className="num">{Math.round(v.seconds / Math.max(1, v.tries) / 60)} min</td></tr>; })}
+      </tbody></table> : <div className="empty">No coding attempts recorded yet.</div>}
+      <dl className="kv" style={{ marginTop: 16 }}>
+        {g && <><dt>GPU</dt><dd>{g.name.replace('NVIDIA GeForce ', '')} · {(g.usedMiB / 1024).toFixed(1)} of {(g.totalMiB / 1024).toFixed(0)} GB · {g.util}% · {g.temp}°C
+          <div className="meter" style={{ marginTop: 6 }} role="meter" aria-valuenow={g.usedMiB} aria-valuemax={g.totalMiB} aria-label="GPU memory"><div style={{ width: `${100 * g.usedMiB / g.totalMiB}%` }} /></div></dd></>}
+        <dt>In memory</dt><dd>{o?.loaded?.length ? o.loaded.map(l => `${l.name} (${l.vramGB} GB)`).join(', ') : 'none'}</dd>
+        <dt>Gemini</dt><dd>{gemLimited ? <span className="badge warn">rate-limited at {hm(gem)}, using local model</span> : `${st.config.geminiModel} · triage, planning, typo vetting`}</dd>
+        <dt>Cloud coder</dt><dd>Gemini Helium via agy</dd>
+      </dl>
+    </section>
+  );
+}
+
+/* ---------- spend chart + runs ---------- */
+function Spend({ runs, setTip }) {
+  const data = runs.filter(r => r.claude);
+  const total = data.reduce((a, r) => a + r.claude.cost, 0);
+  if (!data.length) return <section className="panel span-5"><h2>Claude spend</h2><div className="empty">No Claude sessions yet.</div></section>;
+  const W = 520, H = 200, P = { l: 44, r: 6, t: 10, b: 26 };
+  const max = Math.max(0.5, ...data.map(d => d.claude.cost)) * 1.12;
+  const step = (W - P.l - P.r) / data.length, bw = Math.max(4, Math.min(26, step - 3));
+  const x = i => P.l + i * step + (step - bw) / 2, y = v => P.t + (H - P.t - P.b) * (1 - v / max);
+  const ticks = [0, max / 2, max];
+  return (
+    <section className="panel span-5" aria-labelledby="spend-h">
+      <h2 id="spend-h">Claude spend <span className="meta">{money(total)} over {data.length} sessions</span></h2>
+      <div className="chart">
+        <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Claude cost per session, total ${money(total)}`}>
+          {ticks.map(t => <g key={t}><line className="grid-line" x1={P.l} x2={W - P.r} y1={y(t)} y2={y(t)} /><text className="axis" x={P.l - 8} y={y(t) + 4} textAnchor="end">{money(t)}</text></g>)}
+          {data.map((d, i) => { const top = y(d.claude.cost), h = Math.max(2, y(0) - top);
+            return <g key={d.id} onMouseMove={e => setTip({ x: e.clientX, y: e.clientY, body: <><b>{dayHm(d.at)}</b><br />{money(d.claude.cost)} · {d.claude.turns} turns{d.result?.status && <><br /><span className="dim">{d.result.status === 'ready' ? 'approved' : 'declined'}{d.result.repo ? ` · ${d.result.repo}` : ''}</span></>}</> })} onMouseLeave={() => setTip(null)}>
+              <rect x={P.l + i * step} y={P.t} width={step} height={H - P.t - P.b} fill="transparent" />
+              <path d={`M${x(i)} ${y(0)} V${y(0) - h + 3} Q${x(i)} ${y(0) - h} ${x(i) + 3} ${y(0) - h} H${x(i) + bw - 3} Q${x(i) + bw} ${y(0) - h} ${x(i) + bw} ${y(0) - h + 3} V${y(0)} Z`} fill="var(--bar)" />
+            </g>; })}
+          <text className="axis" x={P.l} y={H - 6}>{dayHm(data[0].at)}</text>
+          <text className="axis" x={W - P.r} y={H - 6} textAnchor="end">{dayHm(data[data.length - 1].at)}</text>
+        </svg>
+      </div>
+    </section>
+  );
+}
+
+function Runs({ runs }) {
+  const rows = [...runs].reverse().filter(r => r.claude || r.local || r.result).slice(0, 7);
+  return (
+    <section className="panel span-7" aria-labelledby="runs-h">
+      <h2 id="runs-h">Recent decisions</h2>
+      {rows.length ? <table><thead><tr><th>When</th><th>Coded by</th><th>Verdict</th></tr></thead><tbody>
+        {rows.map(r => <tr key={r.id}>
+          <td style={{ whiteSpace: 'nowrap' }}>{dayHm(r.at)}</td>
+          <td className="mono" style={{ whiteSpace: 'nowrap' }}>{r.local ? r.local.model.replace(/^agy:/, '') : r.claude ? 'Claude' : '—'}</td>
+          <td>{r.result ? <span className={'badge ' + (r.result.status === 'ready' ? 'good' : '')}>{r.result.status === 'ready' ? 'approved' : 'declined'}</span> : <span className="badge">no fix</span>}{' '}
+            <span className="reason clip">{r.result?.reason || r.result?.title || ''}</span></td></tr>)}
+      </tbody></table> : <div className="empty">No runs with a decision yet.</div>}
+    </section>
+  );
+}
+
+function Changes({ progress }) {
+  return (
+    <section className="panel span-12">
+      <details className="changes">
+        <summary><ChevronRight className="chev" size={16} aria-hidden="true" />Change log <span className="meta">{progress.length} entries · latest {progress.length ? hm(progress[progress.length - 1].at) : '—'}</span></summary>
+        <ul className="steps">{[...progress].reverse().map((p, i) => <li key={i} className={p.state}>
+          {p.state === 'done' ? <CircleCheck size={16} aria-label="done" /> : p.state === 'running' ? <CircleDot size={16} aria-label="in progress" /> : <Circle size={16} aria-label="pending" />}
+          <span>{p.step}</span><time>{hm(p.at)}</time></li>)}</ul>
+      </details>
+    </section>
+  );
+}
+
+/* ---------- page ---------- */
+function Standalone({ view }) {
+  useEffect(() => { document.title = view === 'live' ? 'OSS Bot · live coder' : 'OSS Bot · model activity'; }, [view]);
+  return (
+    <div className="standalone">
+      <header className="top slim"><div className="brand"><h1>{view === 'live' ? 'Live coder' : 'Model activity'}</h1><span>OSS Bot</span></div></header>
+      {view === 'live' ? <LiveCoder /> : <Activity />}
+    </div>
+  );
+}
+
+export default function App() {
+  const view = new URLSearchParams(location.search).get('view');
+  if (view === 'live' || view === 'activity') return <Standalone view={view} />;
+  return <Dashboard />;
+}
+
+function Dashboard() {
+  const [st, err] = usePoll('/api/status', 3000);
+  const [wins, setWins] = useState({ live: false, act: false });
+  const toggle = k => setWins(w => ({ ...w, [k]: !w[k] }));
+  const now = useNow();
+  const [tip, setTip] = useState(null);
+  const running = st?.task?.state === 'Running';
+  return (
+    <div className="app">
+      <header className="top">
+        <div className="brand"><h1>OSS Bot</h1><span>autonomous open-source contributor</span></div>
+        <div className="spacer" />
+        <div className="win-btns">
+          <button className="btn" aria-pressed={wins.live} onClick={() => toggle('live')}><Eye size={15} aria-hidden="true" />Live coder</button>
+          <button className="btn" aria-pressed={wins.act} onClick={() => toggle('act')}><ActivityIcon size={15} aria-hidden="true" />Model activity</button>
+        </div>
+        {st && <div className="health">
+          <span className="item"><span className={'dot ' + (err ? 'bad' : 'good')} />{err ? 'Dashboard offline' : 'Live'}</span>
+          <span className="item"><CalendarClock size={15} aria-hidden="true" />Scheduler {st.task ? (running ? 'running' : 'ready') : 'missing'}</span>
+          <span className="item"><Cpu size={15} aria-hidden="true" /><span className={'dot ' + (st.ollama?.up ? 'good' : 'bad')} />Ollama {st.ollama?.up ? st.ollama.version : 'down'}</span>
+          <span className="item"><Clock size={15} aria-hidden="true" /><span className="clock">{ist(now, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })} IST</span></span>
+        </div>}
+      </header>
+      {!st ? (err ? <div className="empty"><b>Can’t reach the dashboard server.</b> It starts at logon (task ClaudeOssBotDashboard). Run <code>node server.js</code> in the dashboard folder to start it now.</div>
+        : <div className="grid"><div className="panel span-12"><div className="skeleton" style={{ height: 80 }} /></div></div>) : (
+        <main className="grid">
+          <Now st={st} now={now} />
+          <Tracks st={st} now={now} setTip={setTip} />
+          <Log />
+          <div className="span-5" style={{ display: 'grid', gap: 20, alignContent: 'start' }}>
+            <Prs st={st} />
+            <Coders st={st} />
+          </div>
+          <Runs runs={st.runs} />
+          <Spend runs={st.runs} setTip={setTip} />
+          <Changes progress={st.progress || []} />
+        </main>
+      )}
+      {wins.live && <FloatWin title="Live coder" sub="steps and file changes as they happen" view="live" onClose={() => toggle('live')}
+        initial={{ x: Math.max(16, window.innerWidth - 1120), y: 80, w: Math.min(1080, window.innerWidth - 32), h: Math.min(680, window.innerHeight - 110) }}><LiveCoder /></FloatWin>}
+      {wins.act && <FloatWin title="Model activity" sub="every call and step, all models" view="activity" onClose={() => toggle('act')}
+        initial={{ x: 24, y: Math.max(80, window.innerHeight - 560), w: Math.min(900, window.innerWidth - 48), h: 500 }}><Activity /></FloatWin>}
+      {tip && <div className="tip" role="tooltip" style={{ left: Math.min(tip.x + 14, window.innerWidth - 380), top: tip.y + 16 }}>{tip.body}</div>}
+    </div>
+  );
+}
