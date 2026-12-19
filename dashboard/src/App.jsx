@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { FloatWin, LiveCoder, Activity, Ide } from './Live.jsx';
 import { SelfWork } from './SelfWork.jsx';
+import { Inspector } from './Inspector.jsx';
 
 /* ---------- data hooks & formatting ---------- */
 function usePoll(url, ms) {
@@ -205,7 +206,7 @@ function Log() {
 }
 
 /* ---------- PRs, coders ---------- */
-function Prs({ st }) {
+function Prs({ st, onInspect }) {
   const prs = [...st.state.prs].reverse();
   const state = p => p.state === 'MERGED' ? <span className="badge good"><GitMerge size={12} aria-hidden="true" />merged</span>
     : p.state === 'CLOSED' ? <span className="badge bad"><CircleX size={12} aria-hidden="true" />closed</span>
@@ -219,12 +220,15 @@ function Prs({ st }) {
     const [cls, label] = FB[p.fb] || ['', p.fb];
     return <span title={p.lastFbBy ? `last from ${p.lastFbBy}, ${dayHm(p.lastFbAt)}` : undefined}>{cls ? <span className={'badge ' + cls}>{label}</span> : <span className="reason">{label}</span>}</span>;
   };
+  const open = p => onInspect({ url: p.url, label: `${p.repo}${p.issue ? ` #${p.issue}` : ''}` });
   return (
     <section className="panel" aria-labelledby="prs-h">
       <h2 id="prs-h">Pull requests <span className="meta">{prs.length} total{decided ? ` · ${merged}/${decided} merged` : ''} · open cap {st.config.maxOpenBotPRs}</span>
         {needYou ? <span className="right"><span className="badge bad">{needYou} need{needYou === 1 ? 's' : ''} you</span></span> : null}</h2>
       {prs.length ? <table><thead><tr><th>Repository</th><th>State</th><th>Maintainer</th><th className="num">Opened</th></tr></thead><tbody>
-        {prs.slice(0, 10).map(p => <tr key={p.url}>
+        {prs.slice(0, 10).map(p => <tr key={p.url} className="clickable" tabIndex={0}
+          onClick={e => { if (!e.target.closest('a')) open(p); }}
+          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(p); } }}>
           <td><a href={p.url} target="_blank" rel="noreferrer">{p.repo}</a>{p.issue ? <span className="reason"> #{p.issue}</span> : null}</td>
           <td>{state(p)}{p.state === 'OPEN' && p.ci === 'failing' ? <span className="badge bad" style={{ marginLeft: 6 }}>CI failing</span> : null}{p.state === 'OPEN' && p.pinged ? <span className="reason"> · pinged</span> : null}</td><td className="fbcell">{fb(p)}</td><td className="num">{dayHm(p.at)}</td></tr>)}
       </tbody></table>
@@ -328,17 +332,24 @@ function Spend({ runs, setTip }) {
   );
 }
 
-function Runs({ runs }) {
-  const rows = [...runs].reverse().filter(r => r.claude || r.local || r.result).slice(0, 7);
+function Runs({ runs, onInspect }) {
+  const rows = [...runs].reverse().filter(r => r.claude || r.local || r.result || r.items?.length).flatMap(r => {
+    const by = r.local ? r.local.model.replace(/^agy:/, '') : r.claude ? 'Claude' : '—';
+    if (r.items?.length) return r.items.map((it, i) => ({ key: `${r.id}-${i}`, at: r.at, by, status: it.status, label: it.repo ? `${it.repo}${it.issue > 0 ? ` #${it.issue}` : ''}` : '', reason: it.reason || it.title || '', inspect: it.url && (it.status === 'declined' || it.status === 'failed') ? { url: it.url, runId: it.runId, label: `${it.repo}${it.issue ? ` #${it.issue}` : ''}` } : null }));
+    return [{ key: r.id, at: r.at, by, status: r.result ? (r.result.status === 'ready' ? 'approved' : 'declined') : 'no fix', label: '', reason: r.result?.reason || r.result?.title || '', inspect: null }];
+  }).slice(0, 10);
+  const badge = s => s === 'approved' ? 'good' : s === 'failed' ? 'bad' : s === 'declined' ? 'warn' : '';
   return (
     <section className="panel span-7" aria-labelledby="runs-h">
       <h2 id="runs-h">Recent decisions</h2>
       {rows.length ? <table><thead><tr><th>When</th><th>Coded by</th><th>Verdict</th></tr></thead><tbody>
-        {rows.map(r => <tr key={r.id}>
+        {rows.map(r => <tr key={r.key} className={r.inspect ? 'clickable' : undefined} tabIndex={r.inspect ? 0 : undefined}
+          onClick={r.inspect ? () => onInspect(r.inspect) : undefined}
+          onKeyDown={r.inspect ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onInspect(r.inspect); } } : undefined}>
           <td style={{ whiteSpace: 'nowrap' }}>{dayHm(r.at)}</td>
-          <td className="mono" style={{ whiteSpace: 'nowrap' }}>{r.local ? r.local.model.replace(/^agy:/, '') : r.claude ? 'Claude' : '—'}</td>
-          <td>{r.result ? <span className={'badge ' + (r.result.status === 'ready' ? 'good' : '')}>{r.result.status === 'ready' ? 'approved' : 'declined'}</span> : <span className="badge">no fix</span>}{' '}
-            <span className="reason clip">{r.result?.reason || r.result?.title || ''}</span></td></tr>)}
+          <td className="mono" style={{ whiteSpace: 'nowrap' }}>{r.by}</td>
+          <td><span className={'badge ' + badge(r.status)}>{r.status}</span>{r.label ? <> <span className="mono small">{r.label}</span></> : null}{' '}
+            <span className="reason clip">{r.reason}</span></td></tr>)}
       </tbody></table> : <div className="empty">No runs with a decision yet.</div>}
     </section>
   );
@@ -378,6 +389,7 @@ export default function App() {
 function Dashboard() {
   const [st, err] = usePoll('/api/status', 3000);
   const [wins, setWins] = useState({ live: false, act: false, ide: false });
+  const [insp, setInsp] = useState(null);
   const toggle = k => setWins(w => ({ ...w, [k]: !w[k] }));
   const now = useNow();
   const [tip, setTip] = useState(null);
@@ -407,11 +419,11 @@ function Dashboard() {
           <Tracks st={st} now={now} setTip={setTip} />
           <Log />
           <div className="span-5 side">
-            <Prs st={st} />
+            <Prs st={st} onInspect={setInsp} />
             <Coders st={st} />
             <Categories st={st} />
           </div>
-          <Runs runs={st.runs} />
+          <Runs runs={st.runs} onInspect={setInsp} />
           <Spend runs={st.runs} setTip={setTip} />
           <SelfWork onIde={() => setWins(w => ({ ...w, ide: true }))} />
           <Changes progress={st.progress || []} />
@@ -423,6 +435,8 @@ function Dashboard() {
         initial={{ x: 24, y: Math.max(80, window.innerHeight - 560), w: Math.min(900, window.innerWidth - 48), h: 500 }}><Activity /></FloatWin>}
       {wins.ide && <FloatWin title="IDE" sub="the working copy the model is editing, live" view="ide" onClose={() => toggle('ide')}
         initial={{ x: 16, y: 64, w: window.innerWidth - 32, h: window.innerHeight - 90 }}><Ide /></FloatWin>}
+      {insp && <FloatWin title="Run inspector" sub={insp.label} onClose={() => setInsp(null)}
+        initial={{ x: Math.max(16, Math.round((window.innerWidth - 880) / 2)), y: 76, w: Math.min(880, window.innerWidth - 32), h: Math.min(680, window.innerHeight - 104) }}><Inspector url={insp.url} runId={insp.runId} /></FloatWin>}
       {tip && <div className="tip" role="tooltip" style={{ left: Math.min(tip.x + 14, window.innerWidth - 380), top: tip.y + 16 }}>{tip.body}</div>}
     </div>
   );
