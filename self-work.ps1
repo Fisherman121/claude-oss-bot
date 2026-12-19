@@ -55,6 +55,21 @@ function Test-Protected([string]$path, [string]$range) {
   return ''
 }
 
+# Task contract in the issue body:  "Allowed files: dashboard/src/*, dashboard/server.js"  and  "Max lines: 250"
+function Test-Contract([string]$path, [string]$body) {
+  $bad = @()
+  $num = @((Invoke-Git $path diff --numstat 'origin/main...HEAD') -split "`n" | Where-Object { $_ -match '^\d+\s+\d+\s+' })
+  $files = @($num | ForEach-Object { ($_ -split "`t")[2] })
+  if ($body -match '(?im)^\s*allowed files:\s*(.+)$') {
+    $globs = @($Matches[1] -split ',' | ForEach-Object { $_.Trim().Trim('`') } | Where-Object { $_ })
+    $out = @($files | Where-Object { $f = $_; -not @($globs | Where-Object { $f -like $_ }).Count })
+    if ($out.Count) { $bad += "changed files outside the allowed list ($($globs -join ', ')): $($out -join ', ')" } }
+  if ($body -match '(?im)^\s*max lines:\s*(\d+)') {
+    $lim = [int]$Matches[1]; $n = 0; foreach ($l in $num) { $p = $l -split "`t"; $n += [int]$p[0] + [int]$p[1] }
+    if ($n -gt $lim) { $bad += "$n changed lines, over the limit of $lim" } }
+  return ($bad -join '; ')
+}
+
 # one bot at a time: wait for a running OSS run to finish (shared Gemini quota and live view)
 $mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
 Set-Phase 'waiting for the current bot run to finish'
@@ -95,7 +110,12 @@ try {
     foreach ($iss in $issues) {
       $t = $status.tasks[$i]; $i++
       $n = [int]$iss.number; $branch = "self/issue-$n"; $wt = Join-Path $SelfDir "issue-$n"; $coder = [string]$t.coder
-      if ($coder -like 'agy:*') { $q = Get-AgyQuota; if ($q -and $q.paused) { Set-Task $t @{ state = 'skipped'; note = "Gemini quota reserve reached: $($q.why)" }; continue } }
+      if ($coder -like 'agy:*' -or [string]$cfg.selfReviewer -like 'agy:*') {
+        $q = Get-AgyQuota -Fresh
+        if ($q -and $q.paused -and [string]$q.why -notmatch 'week' -and $q.until -and [datetime]::Parse([string]$q.until) -lt (Get-Date).AddHours([double]$cfg.selfQuotaWaitHours)) {
+          Set-Phase "waiting for the Gemini 5-hour quota to reset ($(([datetime]::Parse([string]$q.until)).ToString('HH:mm')))"
+          Start-Sleep -Seconds ([int]([datetime]::Parse([string]$q.until) - (Get-Date)).TotalSeconds + 120); $q = Get-AgyQuota -Fresh }
+        if ($q -and $q.paused) { Set-Task $t @{ state = 'skipped'; note = "Gemini quota reserve reached: $($q.why)" }; continue } }
       Set-Phase "#$n $($iss.title): $coder is coding"
       Set-Task $t @{ state = 'coding'; branch = $branch; startedAt = (Get-Date).ToUniversalTime().ToString('o') }
       Remove-Worktree $wt
@@ -121,6 +141,8 @@ try {
         # --- verify (the bot runs the checks itself; the coder's word is not enough) ---
         Set-Task $t @{ state = 'checking' }; Set-Phase "#${n}: running tests/check.ps1"
         $chk = Invoke-Checks $wt
+        $viol = Test-Contract $wt ([string]$iss.body)
+        if ($viol) { $chk = [pscustomobject]@{ ok = $false; text = "TASK CONTRACT VIOLATED: $viol`n`n$($chk.text)" } }
         Set-Task $t @{ checks = $(if ($chk.ok) { 'pass' } else { 'fail' }) }
 
         # --- push + PR ---
