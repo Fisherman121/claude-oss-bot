@@ -178,7 +178,7 @@ function Log() {
       : /Local coder:|Reviewer|Planner|Claude fallback|Typo:|Proactive:|Vetted|Global issue search|Using prefetched/.test(l) ? 'hl' : '';
   const shown = (lines || []).map(l => ({ l, c: cls(l) })).filter(x => !key || x.c);
   return (
-    <section className="panel span-7" aria-labelledby="log-h">
+    <section className="panel span-7 log-panel" aria-labelledby="log-h">
       <h2 id="log-h">Live log
         <span className="right">
           <span className="tabs" role="group" aria-label="Filter">
@@ -210,13 +210,22 @@ function Prs({ st }) {
     : p.state === 'CLOSED' ? <span className="badge bad"><CircleX size={12} aria-hidden="true" />closed</span>
       : <span className="badge info"><GitPullRequest size={12} aria-hidden="true" />open</span>;
   const merged = prs.filter(p => p.state === 'MERGED').length, decided = prs.filter(p => p.state !== 'OPEN').length;
+  const needYou = prs.filter(p => p.state === 'OPEN' && p.fb === 'needs-you').length;
+  const FB = { waiting: ['', 'no reply yet'], 'needs-reply': ['warn', 'maintainer replied, bot answering'], replied: ['', 'bot replied'], approved: ['good', 'approved'], 'needs-you': ['bad', 'needs you'] };
+  const fb = p => {
+    if (p.state === 'CLOSED') return p.closeNote ? <span className="fbnote" title={p.closeNote}>“{p.closeNote}”</span> : <span className="reason">no reason given</span>;
+    if (p.state !== 'OPEN' || !p.fb) return <span className="reason">–</span>;
+    const [cls, label] = FB[p.fb] || ['', p.fb];
+    return <span title={p.lastFbBy ? `last from ${p.lastFbBy}, ${dayHm(p.lastFbAt)}` : undefined}>{cls ? <span className={'badge ' + cls}>{label}</span> : <span className="reason">{label}</span>}</span>;
+  };
   return (
     <section className="panel" aria-labelledby="prs-h">
-      <h2 id="prs-h">Pull requests <span className="meta">{prs.length} total{decided ? ` · ${merged}/${decided} merged` : ''} · open cap {st.config.maxOpenBotPRs}</span></h2>
-      {prs.length ? <table><thead><tr><th>Repository</th><th>Type</th><th>State</th><th className="num">Opened</th></tr></thead><tbody>
+      <h2 id="prs-h">Pull requests <span className="meta">{prs.length} total{decided ? ` · ${merged}/${decided} merged` : ''} · open cap {st.config.maxOpenBotPRs}</span>
+        {needYou ? <span className="right"><span className="badge bad">{needYou} need{needYou === 1 ? 's' : ''} you</span></span> : null}</h2>
+      {prs.length ? <table><thead><tr><th>Repository</th><th>State</th><th>Maintainer</th><th className="num">Opened</th></tr></thead><tbody>
         {prs.slice(0, 10).map(p => <tr key={p.url}>
           <td><a href={p.url} target="_blank" rel="noreferrer">{p.repo}</a>{p.issue ? <span className="reason"> #{p.issue}</span> : null}</td>
-          <td>{KIND[p.kind || 'issue'] || p.kind}</td><td>{state(p)}</td><td className="num">{dayHm(p.at)}</td></tr>)}
+          <td>{state(p)}</td><td className="fbcell">{fb(p)}</td><td className="num">{dayHm(p.at)}</td></tr>)}
       </tbody></table>
         : <div className="empty"><b>No pull requests yet.</b> One opens only after a fix passes its tests and Claude’s review, or a typo fix passes the vetting model. Up to {st.config.maxPrsPerDay} a day.</div>}
     </section>
@@ -266,7 +275,7 @@ function Coders({ st }) {
           <div className="meter" style={{ marginTop: 6 }} role="meter" aria-valuenow={g.usedMiB} aria-valuemax={g.totalMiB} aria-label="GPU memory"><div style={{ width: `${100 * g.usedMiB / g.totalMiB}%` }} /></div></dd></>}
         <dt>In memory</dt><dd>{o?.loaded?.length ? o.loaded.map(l => `${l.name} (${l.vramGB} GB)`).join(', ') : 'none'}</dd>
         <dt>Gemini</dt><dd>{gemLimited ? <span className="badge warn">rate-limited at {hm(gem)}, using local model</span> : `${st.config.geminiModel} · triage, planning, typo vetting`}</dd>
-        <dt>Cloud coder</dt><dd>Gemini Helium via agy</dd>
+        <dt>Gemini quota</dt><dd>{st.pipeline?.agyQuota ? <>{st.pipeline.agyQuota.buckets.map(b => `${b.window === '5h' ? '5-hour' : b.window} ${Math.round(b.remaining * 100)}%`).join(' · ')}{st.pipeline.agyQuota.paused && <span className="badge warn" style={{ marginLeft: 8 }}>paused until {dayHm(st.pipeline.agyQuota.until)}</span>}</> : 'checked at the next run'}</dd>
         <dt>Claude</dt><dd>{st.pipeline?.claudeLimit ? <span className="badge warn">plan limit, reviews resume {hm(st.pipeline.claudeLimit.until)}</span> : <>reviews with {st.config.claudeModel || 'default model'} · {st.pipeline?.reviewsHour ?? 0}/{st.config.maxReviewsPerHour} this hour</>}</dd>
       </dl>
     </section>
@@ -279,9 +288,9 @@ function Categories({ st }) {
   return (
     <section className="panel" aria-labelledby="cat-h">
       <h2 id="cat-h">Where it looks first <span className="meta">success estimate, learns from results</span></h2>
-      {rows.length ? <table><thead><tr><th>Area</th><th className="num">Tried</th><th className="num">Approved</th><th className="num">Merged</th><th>Estimate</th></tr></thead><tbody>
+      {rows.length ? <table><thead><tr><th>Area</th><th className="num">Tried</th><th className="num">Approved</th><th className="num">Merged</th><th className="num">Closed</th><th>Estimate</th></tr></thead><tbody>
         {rows.map(([id, v], i) => <tr key={id}>
-          <td>{v.name}</td><td className="num">{v.tried}</td><td className="num">{v.approved}</td><td className="num">{v.merged}</td>
+          <td>{v.name}</td><td className="num">{v.tried}</td><td className="num">{v.approved}</td><td className="num">{v.merged}</td><td className="num">{v.closed ?? 0}</td>
           <td><div className="rate"><div className="meter" role="meter" aria-valuenow={Math.round(v.weight * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={`${v.name} estimate`}><div style={{ width: `${Math.min(100, v.weight * 200)}%`, background: i === 0 ? 'var(--good)' : undefined }} /></div><span className="num">{Math.round(v.weight * 100)}%</span></div></td></tr>)}
       </tbody></table> : <div className="empty">Category estimates appear after the next discovery run.</div>}
     </section>
@@ -392,7 +401,7 @@ function Dashboard() {
           <Now st={st} now={now} />
           <Tracks st={st} now={now} setTip={setTip} />
           <Log />
-          <div className="span-5" style={{ display: 'grid', gap: 20, alignContent: 'start' }}>
+          <div className="span-5 side">
             <Prs st={st} />
             <Coders st={st} />
             <Categories st={st} />
