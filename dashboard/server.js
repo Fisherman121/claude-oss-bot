@@ -268,6 +268,15 @@ const handler = async (req, res) => {
     res.writeHead(500); res.end(String(e));
   }
 };
+// never die on a stray error: log it and keep serving (the scheduler restarts us if we do exit)
+const crashLog = path.join(BOT, 'logs', 'dashboard.log');
+const note = (kind, e) => { try { fs.appendFileSync(crashLog, `${new Date().toISOString()} ${kind}: ${e?.stack || e}\n`); } catch { } };
+process.on('uncaughtException', e => note('uncaughtException', e));
+process.on('unhandledRejection', e => note('unhandledRejection', e));
+process.on('SIGINT', () => { note('exit', 'SIGINT (console closed or Ctrl+C)'); process.exit(0); });
+process.on('SIGBREAK', () => { note('exit', 'SIGBREAK'); process.exit(0); });
+note('start', `pid ${process.pid}`);
+
 // listen on IPv4 and IPv6 loopback: browsers often resolve "localhost" to ::1
 http.createServer(handler).listen(PORT, '127.0.0.1', () => console.log(`dashboard on http://localhost:${PORT}`));
 http.createServer(handler).listen(PORT, '::1').on('error', () => {});
