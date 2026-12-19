@@ -121,6 +121,7 @@ function pipeline() {
     pending: pool('pending'), ready: pool('ready'), reviewsHour,
     categories: json(path.join(BOT, 'logs', 'categories.json')),
     agyQuota: json(path.join(BOT, 'logs', 'agy-usage.json')),
+    pause: (() => { const p = json(path.join(BOT, 'logs', 'pause.json')); return p && Date.parse(p.until) > Date.now() ? p : null; })(),
     claudeLimit: (() => { const l = json(path.join(BOT, 'logs', 'claude-limit.json')); return l && Date.parse(l.until) > Date.now() ? l : null; })(),
     today, runs, candidates: sum(vetted, 2), reposVetted: sum(vetted, 1),
     coderTries: coder.length, coderOk: coder.filter(m => m[3] === 'True').length,

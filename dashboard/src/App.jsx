@@ -275,6 +275,7 @@ function Coders({ st }) {
           <div className="meter" style={{ marginTop: 6 }} role="meter" aria-valuenow={g.usedMiB} aria-valuemax={g.totalMiB} aria-label="GPU memory"><div style={{ width: `${100 * g.usedMiB / g.totalMiB}%` }} /></div></dd></>}
         <dt>In memory</dt><dd>{o?.loaded?.length ? o.loaded.map(l => `${l.name} (${l.vramGB} GB)`).join(', ') : 'none'}</dd>
         <dt>Gemini</dt><dd>{gemLimited ? <span className="badge warn">rate-limited at {hm(gem)}, using local model</span> : `${st.config.geminiModel} · triage, planning, typo vetting`}</dd>
+        <dt>Local coders</dt><dd>{st.config.localCodersEnabled ? 'on, after Gemini' : 'off (qwen does triage and checks only)'}</dd>
         <dt>Gemini quota</dt><dd>{st.pipeline?.agyQuota ? <>{st.pipeline.agyQuota.buckets.map(b => `${b.window === '5h' ? '5-hour' : b.window} ${Math.round(b.remaining * 100)}%`).join(' · ')}{st.pipeline.agyQuota.paused && <span className="badge warn" style={{ marginLeft: 8 }}>paused until {dayHm(st.pipeline.agyQuota.until)}</span>}</> : 'checked at the next run'}</dd>
         <dt>Claude</dt><dd>{st.pipeline?.claudeLimit ? <span className="badge warn">plan limit, reviews resume {hm(st.pipeline.claudeLimit.until)}</span> : <>reviews with {st.config.claudeModel || 'default model'} · {st.pipeline?.reviewsHour ?? 0}/{st.config.maxReviewsPerHour} this hour</>}</dd>
       </dl>
@@ -390,6 +391,7 @@ function Dashboard() {
         </div>
         {st && <div className="health">
           <span className="item"><span className={'dot ' + (err ? 'bad' : 'good')} />{err ? 'Dashboard offline' : 'Live'}</span>
+          {st.pipeline?.pause && <a className="item paused" href={st.pipeline.pause.url} target="_blank" rel="noreferrer" title={st.pipeline.pause.why}><TriangleAlert size={15} aria-hidden="true" />Paused until {dayHm(st.pipeline.pause.until)}: {st.pipeline.pause.why}</a>}
           <span className="item"><CalendarClock size={15} aria-hidden="true" />Scheduler {st.task ? (running ? 'running' : 'ready') : 'missing'}</span>
           <span className="item"><Cpu size={15} aria-hidden="true" /><span className={'dot ' + (st.ollama?.up ? 'good' : 'bad')} />Ollama {st.ollama?.up ? st.ollama.version : 'down'}</span>
           <span className="item"><Clock size={15} aria-hidden="true" /><span className="clock">{ist(now, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })} IST</span></span>
