@@ -133,7 +133,9 @@ function Now({ st, now }) {
     { n: p.reposVetted ?? 0, l: 'repos vetted' },
     { n: p.candidates ?? 0, l: 'candidate issues' },
     { n: p.coderTries ?? 0, sub: `${p.coderOk ?? 0} ok`, l: 'fix attempts' },
-    { n: p.reviews ?? 0, l: 'Claude reviews' },
+    { n: p.reviews ?? 0, sub: `${p.reviewsHour ?? 0}/${st.config.maxReviewsPerHour ?? 3} this hour`, l: 'Claude reviews' },
+    { n: p.pending?.length ?? 0, l: 'waiting for review', title: (p.pending || []).map(x => `${x.repo}#${x.issue}`).join('\n') },
+    { n: p.ready?.length ?? 0, l: 'approved, queued', title: (p.ready || []).map(x => `${x.repo}#${x.issue}`).join('\n') },
     { n: p.prs ?? 0, sub: cap ? `of ${cap}` : '', l: 'PRs opened', goal: true },
   ];
   return (
@@ -154,10 +156,10 @@ function Now({ st, now }) {
         </div>
         <div>
           <div className="funnel" role="list" aria-label="Pipeline today">
-            {steps.map(s => <div key={s.l} role="listitem" className={'step' + (s.goal ? ' goal' : '')}>
+            {steps.map(s => <div key={s.l} role="listitem" className={'step' + (s.goal ? ' goal' : '')} title={s.title || undefined}>
               <div className="n">{s.n}{s.sub && <small>{s.sub}</small>}</div><div className="l">{s.l}</div></div>)}
           </div>
-          <div className="funnel-cap">Today, {ist(now, { day: 'numeric', month: 'short' })} · daily cap {cap ?? '—'} PRs, at most {st.config.maxTypoPrsPerDay ?? 2} of them typo fixes</div>
+          <div className="funnel-cap">Today, {ist(now, { day: 'numeric', month: 'short' })} · runs back to back while there is work · one PR per window, {cap ?? '—'} a day, at most {st.config.maxTypoPrsPerDay ?? 2} typo fixes</div>
         </div>
       </div>
     </section>
