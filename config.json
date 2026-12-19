@@ -164,6 +164,8 @@
     "reviewBudgetPerExtraFixUsd": 0.75,
     "maxBacklog": 6,
     "readyMaxAgeHours": 24,
+    "agyReserveWeeklyPct":  10,
+    "agyReserveShortPct":  5,
     "primaryCoder": "agy:Gemini Helium (High)",
     "coders": [
         "qwen3.5:9b",

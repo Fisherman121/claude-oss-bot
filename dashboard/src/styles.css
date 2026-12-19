@@ -31,7 +31,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 code, .mono { font-family: var(--mono); font-size: 0.92em; }
 * { scrollbar-width: thin; scrollbar-color: var(--rule-strong) transparent; }
 
-.app { max-width: 1480px; margin: 0 auto; padding: 0 28px 48px; }
+.app { margin: 0 auto; padding: 0 clamp(16px, 2.2vw, 44px) 48px; }
 
 /* header */
 .top { display: flex; align-items: center; gap: 20px; padding: 18px 0 16px; border-bottom: 1px solid var(--rule); margin-bottom: 24px; flex-wrap: wrap; }
@@ -264,3 +264,17 @@ pre.out, .io pre { margin: 6px 0 0; padding: 8px 10px; background: var(--shelf);
 .primary-coder select { font: inherit; font-size: 13px; padding: 6px 30px 6px 10px; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--sheet) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23514d46' stroke-width='2.5'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center; appearance: none; color: var(--ink); cursor: pointer; min-width: 0; }
 .primary-coder select:hover { border-color: var(--ink-3); }
 .primary-coder .hint { grid-column: 2; font-size: 12.5px; color: var(--ink-3); }
+
+/* full-width layout: the log fills its row (no empty space under it); wide screens use the extra width */
+.side { display: grid; gap: 20px; align-content: start; }
+.log-panel { display: flex; flex-direction: column; }
+.log-panel .log { flex: 1 1 0; height: auto; min-height: 440px; }
+@media (max-width: 1100px) { .log-panel .log { flex: none; height: 480px; } }
+@media (min-width: 1700px) {
+  .log-panel { grid-column: span 6; }
+  .side { grid-column: span 6; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .side > :first-child { grid-column: 1 / -1; }
+}
+@media (min-width: 2300px) { .app { max-width: 2400px; } }
+.fbcell { max-width: 260px; }
+.fbnote { display: block; color: var(--ink-2); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
