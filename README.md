@@ -118,3 +118,21 @@ gh search prs --author "@me" --state open   # see open PRs
 - Token cost per Claude session is logged (`Claude finished: ... cost=`). Sessions stop at `claudeMaxBudgetUsd`.
 
 
+
+## Self-work mode (the bot improves itself)
+
+The backlog is the open issues labelled `self-work` in this repo (add one from the dashboard's Self-work panel or with
+`gh issue create --label self-work`). Label `coder:local` to give an issue to the local model, `dummy` for a trial that is never merged.
+
+- **Start:** dashboard → Self-work → *Work on the bot*, or `Start-ScheduledTask ClaudeOssBotSelfWork`
+  (or `.\self-work.ps1 [-Issue N] [-Max N]`). It waits for a running OSS run to finish (same lock).
+- **Per issue:** Helium (`selfCoder`) codes on branch `self/issue-N` in `selfwork\issue-N` (a git worktree, never the live
+  folder) → the bot runs `tests\check.ps1` → PR → a fresh Helium session (`selfReviewer`) reviews it and comments →
+  one fix round if the checks fail or the review asks for changes. Labels: `helium-approved` / `helium-changes`;
+  `needs-claude` when the diff touches protected parts (`selfProtectedPaths`, `selfProtectedRx`).
+- **Merge:** only Claude, at 08:30 (`ClaudeOssBotSelfMerge`, or *Merge pass now*): the bot re-runs the checks on current main
+  and drops conflicting PRs, then one short Claude session (cap `selfMergeBudgetUsd`) sees just the diffs plus Helium's
+  review and answers merge/hold. Merged PRs keep their branches; the live folder is synced and the dashboard rebuilt.
+- **Watch:** dashboard → *IDE* shows the working copy being edited (explorer, editor with changed lines, the model's steps).
+- **Checks:** `tests\check.ps1` = parse all scripts, JSON files, `tests\unit.ps1` (pacing, sampling, Claude limit, coder
+  order, size gate, templates, pools), dashboard server syntax and build. Every change must pass it.

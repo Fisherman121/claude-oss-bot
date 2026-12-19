@@ -1,0 +1,267 @@
+﻿# Self-work mode: the free coders improve this project itself (not other repos).
+# Backlog = open issues labelled "self-work" in the bot's own GitHub repo (oldest first).
+#   (default)   code up to selfMaxTasks issues: Helium (or the local model for issues labelled coder:local) writes
+#               the change in its own git worktree, tests/check.ps1 verifies it, a PR is opened, Helium reviews it
+#               (one fix round if checks fail or the review asks for changes). Nothing is merged.
+#   -Morning    one short Claude pass over the PRs Helium approved: merges the good ones (branches are kept),
+#               comments on the rest, syncs the live folder and rebuilds the dashboard if it changed.
+#   -Issue N    only that issue (ignores selfMaxTasks).
+# Started from the dashboard ("Work on the bot"), by the ClaudeOssBotSelfWork / ClaudeOssBotSelfMerge tasks, or from chat.
+param([switch]$Morning, [int]$Issue = 0, [int]$Max = 0)
+$ErrorActionPreference = 'Stop'
+$Bot = $PSScriptRoot
+$utf8 = New-Object System.Text.UTF8Encoding $false
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+$env:GH_PROMPT_DISABLED = '1'
+$env:GIT_TERMINAL_PROMPT = '0'
+$cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
+$LogDir = Join-Path $Bot 'logs'; $WorkDir = Join-Path $Bot 'work'; $RunsDir = Join-Path $Bot 'runs'; $SelfDir = Join-Path $Bot 'selfwork'
+$StateFile = Join-Path $Bot 'state.json'
+foreach ($d in $LogDir, $WorkDir, $RunsDir, $SelfDir) { if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null } }
+
+# run.ps1's helpers (coders, quota, alerts, ledger); its main body does not run
+$pe = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Bot 'run.ps1'), [ref]$null, [ref]$pe)
+foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
+
+$Repo = [string]$cfg.selfRepo
+$runId = 'self-' + (Get-Ist).ToString('yyyyMMdd-HHmmss')
+$RunDir = Join-Path $RunsDir $runId; New-Item -ItemType Directory $RunDir | Out-Null
+$script:agyCost = @{}
+$script:curRepo = "$Repo (self)"; $script:curSource = 'self-work'
+
+$status = [ordered]@{ mode = $(if ($Morning) { 'morning' } else { 'work' }); active = $true; started = (Get-Date).ToUniversalTime().ToString('o'); phase = 'starting'; tasks = @(); run = $runId }
+function Save-Status { $status.updated = (Get-Date).ToUniversalTime().ToString('o'); try { [IO.File]::WriteAllText((Join-Path $LogDir 'self-work.json'), ($status | ConvertTo-Json -Depth 6), $utf8) } catch {} }
+function Set-Phase([string]$t) { $status.phase = $t; Save-Status; Write-Log "Self-work: $t" }
+function Set-Task($t, [hashtable]$kv) { foreach ($k in $kv.Keys) { $t[$k] = $kv[$k] }; Save-Status }
+function Invoke-Git([string]$path) { $ErrorActionPreference = 'Continue'; $o = & git -C $path @args 2>&1; return (@($o) -join "`n") }
+function Invoke-Checks([string]$path) {
+  $ErrorActionPreference = 'Continue'
+  $o = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $path 'tests\check.ps1') 2>&1
+  [pscustomobject]@{ ok = ($LASTEXITCODE -eq 0); text = ((@($o) | ForEach-Object { "$_" }) -join "`n") }
+}
+function Get-Tail([string]$t, [int]$n) { $ls = @($t -split "`n"); ($ls | Select-Object -Last $n) -join "`n" }
+function Remove-Worktree([string]$path) {
+  if (-not (Test-Path $path)) { return }
+  $null = Invoke-Git $Bot worktree remove --force $path
+  if (Test-Path $path) { Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue }
+}
+function Test-Protected([string]$path, [string]$range) {
+  $files = @((Invoke-Git $path diff --name-only $range) -split "`n" | Where-Object { $_ })
+  $hit = @($files | Where-Object { $_ -match [string]$cfg.selfProtectedPaths })
+  $lines = @((Invoke-Git $path diff -U0 $range) -split "`n" | Where-Object { $_ -match '^[+-][^+-]' -and $_ -match [string]$cfg.selfProtectedRx })
+  if ($hit.Count -or $lines.Count) { return "touches protected parts: $(@($hit + @($lines | ForEach-Object { [regex]::Match($_, [string]$cfg.selfProtectedRx).Value } | Select-Object -Unique)) -join ', ')" }
+  return ''
+}
+
+# one bot at a time: wait for a running OSS run to finish (shared Gemini quota and live view)
+$mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
+Set-Phase 'waiting for the current bot run to finish'
+$got = $false; try { $got = $mutex.WaitOne(45 * 60000) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+if (-not $got) { $status.active = $false; Set-Phase 'gave up: another bot run held the lock for 45 minutes'; exit 0 }
+
+try {
+  $ghUser = Invoke-Gh api user --jq .login
+  if (-not $ghUser) { throw 'gh is not authenticated' }
+  foreach ($l in @(@('self-work', '0e8a16', 'Backlog for the self-work mode'), @('dummy', 'cccccc', 'Trial task; never merged automatically'),
+      @('coder:local', 'c5def5', 'Self-work: code with the local model'), @('coder:helium', 'c5def5', 'Self-work: code with Gemini Helium'),
+      @('helium-approved', '0e8a16', 'Helium review: approve'), @('helium-changes', 'd93f0b', 'Helium review: changes requested'),
+      @('needs-claude', 'fbca04', 'Touches protected parts: Claude must look closely'), @('claude-held', 'b60205', 'Claude did not merge it'))) {
+    $null = Invoke-Gh label create $l[0] --color $l[1] --description $l[2] --force -R $Repo }
+  $null = Invoke-Git $Bot fetch -q origin
+  $null = Invoke-Git $Bot worktree prune
+
+  if (-not $Morning) {
+    # ---------------- coding ----------------
+    Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }   # last run's worktrees
+    $j = Invoke-GhJson issue list -R $Repo --label self-work --state open --limit 50 --json 'number,title,body,labels'
+    $issues = @($j) | Where-Object { $_ } | Sort-Object number
+    if ($Issue) { $issues = @($issues | Where-Object { $_.number -eq $Issue }) }
+    $openJ = Invoke-GhJson pr list -R $Repo --state open --limit 100 --json 'headRefName'
+    $openHeads = @(@($openJ) | ForEach-Object { [string]$_.headRefName })
+    $issues = @($issues | Where-Object { $openHeads -notcontains "self/issue-$($_.number)" })
+    $limit = if ($Issue) { 1 } elseif ($Max) { $Max } else { [int]$cfg.selfMaxTasks }
+    $issues = @($issues | Select-Object -First $limit)
+    foreach ($iss in $issues) {
+      $labels = @($iss.labels | ForEach-Object { [string]$_.name })
+      $coder = if ($labels -contains 'coder:local') { [string]$cfg.selfLocalCoder } else { [string]$cfg.selfCoder }
+      $status.tasks += [ordered]@{ issue = $iss.number; title = [string]$iss.title; coder = $coder; dummy = ($labels -contains 'dummy'); state = 'queued' }
+    }
+    Save-Status
+    if (-not $issues.Count) { Set-Phase 'nothing to do: no open self-work issues without a PR' }
+
+    $i = 0
+    foreach ($iss in $issues) {
+      $t = $status.tasks[$i]; $i++
+      $n = [int]$iss.number; $branch = "self/issue-$n"; $wt = Join-Path $SelfDir "issue-$n"; $coder = [string]$t.coder
+      if ($coder -like 'agy:*') { $q = Get-AgyQuota; if ($q -and $q.paused) { Set-Task $t @{ state = 'skipped'; note = "Gemini quota reserve reached: $($q.why)" }; continue } }
+      Set-Phase "#$n $($iss.title): $coder is coding"
+      Set-Task $t @{ state = 'coding'; branch = $branch; startedAt = (Get-Date).ToUniversalTime().ToString('o') }
+      Remove-Worktree $wt
+      $null = Invoke-Git $Bot worktree add -q -B $branch $wt origin/main
+      if (-not (Test-Path (Join-Path $wt 'run.ps1'))) { Set-Task $t @{ state = 'failed'; note = 'could not create a worktree' }; continue }
+
+      $feedback = ''; $pr = $null; $review = $null; $chk = $null; $round = 0; $summary = ''
+      while ($true) {
+        # --- code ---
+        $script:liveRole = 'self-coder'
+        $pf = Join-Path $RunDir "coder-$n-$round.md"
+        [IO.File]::WriteAllText($pf, (Expand-Template 'SELF_CODER.md' @{ ISSUE = $n; TITLE = $iss.title; BODY = $iss.body; BRANCH = $branch; FEEDBACK = $feedback }), $utf8)
+        $head0 = (Invoke-Git $wt rev-parse HEAD).Trim()
+        $null = Invoke-LocalCoder $coder $pf $wt (Join-Path $RunDir "coder-$n-$round.json")
+        $res = $null; $rf = Join-Path $wt 'BOT_RESULT.json'
+        if (Test-Path $rf) { try { $res = Get-Content $rf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}; Remove-Item $rf -Force }
+        if ($res.summary) { $summary = [string]$res.summary }
+        if ((Invoke-Git $wt status --porcelain).Trim()) {   # small models often forget to commit
+          $null = Invoke-Git $wt add -A; $null = Invoke-Git $wt commit -q -m "$(if ($round) { 'fix: address review' } else { "feat: $($iss.title)" }) (#$n)" }
+        $newC = [int](Invoke-Git $wt rev-list --count "$head0..HEAD").Trim()
+        if ($newC -eq 0) { Set-Task $t @{ state = $(if ($pr) { 'reviewed' } else { 'failed' }); note = 'the coder made no changes' }; break }
+
+        # --- verify (the bot runs the checks itself; the coder's word is not enough) ---
+        Set-Task $t @{ state = 'checking' }; Set-Phase "#${n}: running tests/check.ps1"
+        $chk = Invoke-Checks $wt
+        Set-Task $t @{ checks = $(if ($chk.ok) { 'pass' } else { 'fail' }) }
+
+        # --- push + PR ---
+        $null = Invoke-Git $wt push -q -f -u origin $branch
+        $title = (Invoke-Git $wt log --reverse --format=%s origin/main..HEAD) -split "`n" | Select-Object -First 1
+        $prot = Test-Protected $wt 'origin/main...HEAD'
+        if (-not $pr) {
+          $bf = Join-Path $RunDir "pr-$n.md"
+          $body = "Closes #$n`n`n$(if ($summary) { $summary } else { [string]$iss.title })`n`n- **Coder:** $coder`n- **Checks** (``tests/check.ps1``, run by the bot): $(if ($chk.ok) { 'pass' } else { '**fail**' })$(if ($prot) { "`n- **Protected:** $prot" })`n`n<details><summary>Check output</summary>`n`n``````n$(Get-Tail $chk.text 40)`n```````n</details>`n`n---`n<sub>Opened by the bot's self-work mode. Helium reviews it below; Claude decides about merging in the morning.</sub>"
+          [IO.File]::WriteAllText($bf, $body, $utf8)
+          $lbl = @('self-work') + @($(if ($t.dummy) { 'dummy' })) + @($(if ($prot) { 'needs-claude' })) | Where-Object { $_ }
+          $url = Invoke-Gh pr create -R $Repo --base main --head $branch --title $title --body-file $bf --label ($lbl -join ',')
+          if (-not $url) { Set-Task $t @{ state = 'failed'; note = 'gh pr create failed' }; break }
+          $pr = ($url -split "`n")[-1].Trim()
+          Set-Task $t @{ pr = $pr; title = $title }
+          Write-Log "Self-work: opened $pr"
+        } elseif ($prot) { $null = Invoke-Gh pr edit $pr --add-label needs-claude }
+
+        # --- review (Helium, fresh session, read-only) ---
+        Set-Task $t @{ state = 'reviewing' }; Set-Phase "#${n}: $($cfg.selfReviewer) is reviewing $pr"
+        $script:liveRole = 'self-reviewer'
+        $diff = Invoke-Git $wt diff origin/main...HEAD
+        if ($diff.Length -gt 40000) { $diff = $diff.Substring(0, 40000) + "`n... (diff cut at 40k characters; read the files for the rest)" }
+        $rpf = Join-Path $RunDir "review-$n-$round.md"
+        [IO.File]::WriteAllText($rpf, (Expand-Template 'SELF_REVIEW.md' @{ PR = ($pr -split '/')[-1]; ISSUE = $n; TITLE = $iss.title; BODY = $iss.body; CHECKS = (Get-Tail $chk.text 40); DIFF = $diff }), $utf8)
+        $headR = (Invoke-Git $wt rev-parse HEAD).Trim()
+        $null = Invoke-LocalCoder ([string]$cfg.selfReviewer) $rpf $wt (Join-Path $RunDir "review-$n-$round.json")
+        $review = $null; $vf = Join-Path $wt 'REVIEW.json'
+        if (Test-Path $vf) { try { $review = Get-Content $vf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}; Remove-Item $vf -Force }
+        $null = Invoke-Git $wt reset -q --hard $headR; $null = Invoke-Git $wt clean -fdq   # reviewers must not change the branch
+        $verdict = if ($review -and [string]$review.verdict -eq 'approve' -and $chk.ok) { 'approve' } elseif ($review) { 'changes' } else { 'none' }
+        $issuesTxt = @($review.issues | Where-Object { $_ } | ForEach-Object { "- $_" }) -join "`n"
+        $cf = Join-Path $RunDir "review-comment-$n-$round.md"
+        [IO.File]::WriteAllText($cf, "**Helium review$(if ($round) { " (round $($round + 1))" }): $(if ($verdict -eq 'approve') { 'approve' } elseif ($verdict -eq 'changes') { 'changes requested' } else { 'no verdict' })**$(if ($review.risk) { " · risk $($review.risk)" }) · checks $(if ($chk.ok) { 'pass' } else { 'fail' })`n`n$([string]$review.summary)`n`n$issuesTxt$(if ($prot) { "`n`n:warning: $prot" })", $utf8)
+        $null = Invoke-Gh pr comment $pr --body-file $cf
+        Add-Ledger @{ ev = 'self_task'; issue = $n; pr = $pr; coder = $coder; reviewer = [string]$cfg.selfReviewer; round = $round; checks = [bool]$chk.ok; verdict = $verdict; risk = [string]$review.risk; q5h = $script:agyCost['5h']; qWeek = $script:agyCost['weekly'] }
+        Set-Task $t @{ verdict = $verdict; risk = [string]$review.risk; review = [string]$review.summary; round = $round; protected = $prot }
+
+        if ($verdict -eq 'approve' -or $round -ge [int]$cfg.selfFixRounds) { break }
+        $round++
+        $feedback = "## Feedback on your previous attempt (fix this, keep what was right)`n$(if (-not $chk.ok) { "The checks FAILED:`n``````n$(Get-Tail $chk.text 30)`n``````n" })$(if ($review) { "Reviewer: $($review.summary)`n$issuesTxt" })"
+        Set-Task $t @{ state = 'fixing' }; Set-Phase "#${n}: $coder is addressing the review"
+      }
+      $lab = if ($status.tasks[$i - 1].verdict -eq 'approve') { 'helium-approved' } else { 'helium-changes' }
+      if ($pr) { $null = Invoke-Gh pr edit $pr --add-label $lab --remove-label $(if ($lab -eq 'helium-approved') { 'helium-changes' } else { 'helium-approved' }) }
+      if ($t.state -notin @('failed', 'skipped')) { Set-Task $t @{ state = 'done' } }
+    }
+    $done = @($status.tasks | Where-Object { $_.pr })
+    $ok = @($done | Where-Object { $_.verdict -eq 'approve' })
+    Set-Phase "finished: $($done.Count) PR(s), $($ok.Count) approved by Helium"
+    if ($done.Count) { Send-Alert 'Self-work finished' "$($done.Count) PR(s) on the bot itself, $($ok.Count) approved by Helium. Claude looks at them in the morning." "https://github.com/$Repo/pulls" 'low' 'hammer_and_wrench' }
+  } else {
+    # ---------------- morning: Claude decides what to merge ----------------
+    Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }
+    if (-not (Test-ClaudeAvailable)) { $status.active = $false; Set-Phase 'Claude plan limit reached; merge pass postponed'; exit 0 }
+    $j = Invoke-GhJson pr list -R $Repo --state open --label self-work --limit 30 --json 'number,title,body,labels,headRefName,url'
+    $cands = @(@($j) | Where-Object { $_ -and (@($_.labels.name) -contains 'helium-approved') -and (@($_.labels.name) -notcontains 'dummy') -and (@($_.labels.name) -notcontains 'claude-held') } | Sort-Object number)
+    $cands = @($cands | Select-Object -First ([int]$cfg.selfMergeMax))
+    if (-not $cands.Count) { $status.active = $false; Set-Phase 'morning: no Helium-approved self-work PRs to look at'; exit 0 }
+    $sections = @(); $byNum = @{}
+    foreach ($p in $cands) {
+      $num = [int]$p.number; $wt = Join-Path $SelfDir "merge-$num"
+      $status.tasks += [ordered]@{ issue = $num; title = [string]$p.title; pr = [string]$p.url; state = 'checking' }; $t = $status.tasks[-1]
+      Set-Phase "morning: re-running checks on PR #$num"
+      $null = Invoke-Git $Bot worktree add -q --detach $wt "origin/$($p.headRefName)"
+      $chk = Invoke-Checks $wt
+      $diff = Invoke-Git $wt diff origin/main...HEAD
+      if ($diff.Length -gt 20000) { $diff = $diff.Substring(0, 20000) + "`n... (cut)" }
+      $merge = Invoke-Git $wt merge-tree --write-tree origin/main HEAD
+      $conflict = $LASTEXITCODE -ne 0 -or $merge -match 'CONFLICT'
+      Remove-Worktree $wt
+      if (-not $chk.ok -or $conflict) {
+        Set-Task $t @{ state = 'held'; note = $(if ($conflict) { 'merge conflict with main' } else { 'checks fail on the latest main' }) }
+        $f = Join-Path $RunDir "held-$num.md"; [IO.File]::WriteAllText($f, "Not merged: $($t.note).`n`n``````n$(Get-Tail $chk.text 25)`n``````", $utf8)
+        $null = Invoke-Gh pr comment $p.url --body-file $f; $null = Invoke-Gh pr edit $p.url --add-label claude-held; continue }
+      $cm = Invoke-GhJson pr view $p.url --json comments
+      $rev = @(@($cm.comments) | Where-Object { [string]$_.body -like '**Helium review*' } | Select-Object -Last 1)
+      $byNum[$num] = $t
+      $sections += "### PR #${num}: $($p.title)$(if (@($p.labels.name) -contains 'needs-claude') { '  [TOUCHES PROTECTED PARTS: look closely]' })`nIssue/description:`n$(([string]$p.body -split '<details>')[0])`n`nHelium's review:`n$(if ($rev.Count) { $rev[0].body } else { '(none)' })`n`nChecks: pass on current main.`n``````diff`n$diff`n``````"
+    }
+    if ($sections.Count) {
+      Set-Phase "morning: Claude is reviewing $($sections.Count) PR(s)"
+      $mp = Join-Path $RunDir 'merge.md'
+      [IO.File]::WriteAllText($mp, @"
+You decide which of these pull requests to the user's own bot (claude-oss-bot: PowerShell 5.1 bot + React/Node dashboard) get merged.
+Free models wrote them overnight; Gemini Helium reviewed and approved each; all automated checks pass on the current main.
+Everything you need is below: do not open files or run commands unless a hunk is truly unclear (this pass must stay cheap).
+Merge only changes that are correct, do what their issue asks, and cannot break the bot or weaken its safety (pacing,
+AI-policy checks, kill switch, quota reserve, secrets, merge step, tests). When unsure, hold.
+
+$($sections -join "`n`n")
+
+Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "merge" or "hold", "reason": "<one sentence>"}]
+"@, $utf8)
+      $script:liveRole = 'self-merge'
+      $okS = Invoke-ClaudeSession $mp $RunDir ([double]$cfg.selfMergeBudgetUsd) ([string]$cfg.claudeModel)
+      $txt = ''; try { $txt = [string](Get-Content (Join-Path $RunDir 'claude.json') -Raw | ConvertFrom-Json).result } catch {}
+      $dec = @(); $m = [regex]::Match($txt, '\[[\s\S]*\]'); if ($m.Success) { try { $dec = @($m.Value | ConvertFrom-Json) } catch {} }
+      if (-not $okS -or -not $dec.Count) { Set-Phase 'morning: no usable answer from Claude; nothing merged' }
+      $merged = @()
+      foreach ($d in $dec) {
+        $num = [int]$d.pr; if (-not $byNum.ContainsKey($num)) { continue }; $t = $byNum[$num]; $u = "https://github.com/$Repo/pull/$num"
+        if ([string]$d.decision -eq 'merge') {
+          if (Invoke-Gh pr merge $num -R $Repo --merge) { $merged += $num; Set-Task $t @{ state = 'merged'; note = [string]$d.reason }; Write-Log "Self-work: merged $u ($($d.reason))" }
+          else { Set-Task $t @{ state = 'held'; note = 'gh pr merge failed' } }
+        } else {
+          Set-Task $t @{ state = 'held'; note = [string]$d.reason }
+          $f = Join-Path $RunDir "held-$num.md"; [IO.File]::WriteAllText($f, "**Claude: not merged.** $($d.reason)", $utf8)
+          $null = Invoke-Gh pr comment $u --body-file $f; $null = Invoke-Gh pr edit $u --add-label claude-held
+        }
+      }
+      if ($merged.Count) {
+        # bring the live folder up to date (the lock is held, so no run is using it)
+        $before = (Invoke-Git $Bot rev-parse HEAD).Trim()
+        $null = Invoke-Git $Bot fetch -q origin
+        $co = Invoke-Git $Bot checkout -q -B main origin/main
+        if ($LASTEXITCODE -ne 0) { Write-Log "Self-work: could not update the live folder: $co"; Send-Alert 'Self-work: live folder not updated' "Merged $($merged.Count) PR(s) but git checkout failed: $co" '' 'high' 'warning' }
+        else {
+          $null = Invoke-Git $Bot branch -q -u origin/main
+          $changed = @((Invoke-Git $Bot diff --name-only "$before..HEAD") -split "`n" | Where-Object { $_ })
+          if (@($changed | Where-Object { $_ -like 'dashboard/*' }).Count) {
+            Set-Phase 'morning: rebuilding the dashboard'
+            Push-Location (Join-Path $Bot 'dashboard'); $ErrorActionPreference = 'Continue'
+            if (@($changed | Where-Object { $_ -match '^dashboard/package(-lock)?\.json$' }).Count) { & npm ci --no-audit --no-fund --prefer-offline 2>&1 | Out-Null }
+            & npx vite build 2>&1 | Out-Null; Pop-Location; $ErrorActionPreference = 'Stop'
+            Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'server\.js' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+            Start-ScheduledTask ClaudeOssBotDashboard
+          }
+        }
+      }
+      $held = @($status.tasks | Where-Object { $_.state -eq 'held' })
+      Set-Phase "morning: merged $($merged.Count), held $($held.Count)"
+      Send-Alert 'Self-work: morning merge' "Merged $($merged.Count) PR(s) to the bot, held $($held.Count)." "https://github.com/$Repo/pulls" 'low' 'white_check_mark'
+    }
+  }
+} catch {
+  Write-Log "Self-work ERROR: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+  $status.error = $_.Exception.Message
+  Send-Alert 'Self-work error' $_.Exception.Message '' 'default' 'warning'
+} finally {
+  $script:liveRole = $null
+  $status.active = $false; Save-Status
+  $mutex.ReleaseMutex()
+}
