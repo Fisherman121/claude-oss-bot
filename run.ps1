@@ -72,10 +72,21 @@ function Read-State {
 }
 function Save-State($s) { [IO.File]::WriteAllText($StateFile, ($s | ConvertTo-Json -Depth 8), $utf8) }
 
+# Phone alerts via ntfy (https://ntfy.sh): the random topic in ntfy.topic is the only secret; no file = no alerts.
+# Alerts carry repo names and PR links only. Failures are ignored: alerts must never stop a run.
+function Send-Alert([string]$title, [string]$message, [string]$url = '', [string]$priority = 'default', [string]$tags = '') {
+  if ($DryRun) { return }
+  $tf = Join-Path $Bot 'ntfy.topic'; if (-not (Test-Path $tf)) { return }
+  $topic = (Get-Content $tf -Raw).Trim(); if (-not $topic) { return }
+  $h = @{ Title = ($title -replace '[^\x20-\x7E]', '?'); Priority = $priority }
+  if ($url) { $h.Click = $url }; if ($tags) { $h.Tags = $tags }
+  try { Invoke-RestMethod -Uri "https://ntfy.sh/$topic" -Method Post -Headers $h -Body ([Text.Encoding]::UTF8.GetBytes($message)) -ContentType 'text/plain; charset=utf-8' -TimeoutSec 15 | Out-Null } catch {}
+}
+
 function Set-WindowOutcome($s, $win, [string]$outcome, [string]$detail) {
   $prev = @($s.windows | Where-Object { $_.id -eq $win.Id })
   $errors = 0; $attempts = 0; if ($prev.Count -gt 0) { $errors = [int]$prev[0].errors; $attempts = [int]$prev[0].attempts }
-  if ($outcome -eq 'error') { $errors++ }
+  if ($outcome -eq 'error') { $errors++; Send-Alert 'OSS bot: run failed' "Error: $detail (window $($win.Id), $errors error(s) so far)." '' 'high' 'warning' }
   if ($outcome -in @('none', 'error')) { $attempts++ }
   $s.windows = @($s.windows | Where-Object { $_.id -ne $win.Id }) + [pscustomobject]@{
     id = $win.Id; outcome = $outcome; detail = $detail; errors = $errors; attempts = $attempts; at = (Get-Ist).ToString('s')
@@ -172,6 +183,8 @@ function Get-AgyQuota([switch]$Fresh) {
         $paused = $true; $why = "$($b.window) limit at $([int]($rem * 100))% (reserve $([int]($reserve * 100))%)"
         $r = [datetime]::Parse([string]$b.reset_time).ToUniversalTime(); if (-not $until -or $r -gt $until) { $until = $r } } } }
   if (-not $buckets.Count) { return $null }
+  $wasPaused = $false; if (Test-Path $f) { try { $wasPaused = [bool](Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json).paused } catch {} }
+  if ($paused -and -not $wasPaused) { Send-Alert 'OSS bot: Gemini quota low' "$why. Gemini coders paused until $($until.ToLocalTime().ToString('ddd HH:mm')); the local model codes meanwhile." '' 'default' 'hourglass' }
   $o = [pscustomobject]@{ at = (Get-Date).ToString('o'); buckets = $buckets; paused = $paused; until = $(if ($until) { $until.ToString('o') } else { $null }); why = $why }
   try { [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Depth 4), $utf8) } catch {}
   return $o
@@ -369,6 +382,7 @@ function Set-ClaudeLimit([string]$text) {
   if ($text -match '(?i)weekly') { if ($until -lt (Get-Date).AddHours(6)) { $until = (Get-Date).AddHours(6) } }   # re-check a weekly limit every 6 h at most
   [IO.File]::WriteAllText((Join-Path $LogDir 'claude-limit.json'), (@{ until = $until.ToString('o'); reason = $text.Substring(0, [Math]::Min(300, $text.Length)) } | ConvertTo-Json -Compress), $utf8)
   Write-Log "Claude plan limit reached; Claude reviews paused until $($until.ToString('HH:mm')) (coding continues, fixes queue up)."
+  Send-Alert 'OSS bot: Claude limit reached' "Claude reviews paused until $($until.ToString('ddd HH:mm')). Coding continues; fixes queue for review." '' 'default' 'hourglass'
 }
 # Fix pools between runs: pending.json = tested fixes waiting for a Claude review; ready.json = approved, waiting for a PR slot.
 function Read-Pool([string]$name) {
@@ -567,6 +581,7 @@ try {
       if ($info.state -eq 'MERGED') {
         Add-Ledger @{ ev = 'pr_merged'; repo = [string]$p.repo; url = [string]$p.url; cat = [string]$p.cat; kind = [string]$p.kind }
         Write-Log "PR merged: $($p.url)"
+        Send-Alert "PR merged: $($p.repo)" "Your PR to $($p.repo)$(if ($p.issue) { " (issue #$($p.issue))" }) was merged." $p.url 'high' 'tada'
       } elseif ($info.state -eq 'CLOSED' -and -not $info.mergedAt) {
         # keep the maintainer's last word: shown on the dashboard and in the ledger
         $last = @($info.comments | Where-Object { [string]$_.author.login -ne $ghUser -and [string]$_.author.login -notmatch $botRx }) | Select-Object -Last 1
@@ -575,6 +590,7 @@ try {
         Add-Ledger @{ ev = 'pr_closed'; repo = [string]$p.repo; url = [string]$p.url; cat = [string]$p.cat; kind = [string]$p.kind; note = $note }
         if ($state.blockedRepos -notcontains $p.repo) { $state.blockedRepos = @($state.blockedRepos) + $p.repo }
         Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again.$(if ($note) { " Maintainer: $note" })"
+        Send-Alert "PR closed: $($p.repo)" "Closed without merging; the bot won't contribute to this repo again.$(if ($note) { " Maintainer: $note" })" $p.url 'default' 'x'
       }
     }
     if ($p.state -eq 'OPEN') { $openPrs += $p }
@@ -599,7 +615,8 @@ try {
     $lastFb = @($fb | Sort-Object { [datetime]::Parse($_.at.ToString()) }) | Select-Object -Last 1
     $outOfRounds = [int]$p.followups -ge [int]$cfg.maxFollowupsPerPr
     $status = if ($new.Count -and $outOfRounds) { 'needs-you' } elseif ($new.Count) { 'needs-reply' } elseif ([string]$v.reviewDecision -eq 'APPROVED') { 'approved' } elseif ($fb.Count) { 'replied' } else { 'waiting' }
-    if ($status -eq 'needs-you' -and [string]$p.fb -ne 'needs-you') { Write-Log "PR $($p.url) has new maintainer feedback but the bot already replied $($p.followups) times; it needs you." }
+    if ($status -eq 'needs-you' -and [string]$p.fb -ne 'needs-you') { Write-Log "PR $($p.url) has new maintainer feedback but the bot already replied $($p.followups) times; it needs you."
+      Send-Alert "Needs you: $($p.repo)" "A maintainer wrote again after the bot's $($p.followups) replies. Last from $($lastFb.who)." $p.url 'high' 'raising_hand' }
     $p | Add-Member -Force fb $status; $p | Add-Member -Force fbCount $fb.Count; $p | Add-Member -Force reviewDecision ([string]$v.reviewDecision)
     if ($lastFb) { $p | Add-Member -Force lastFbAt ([string]$lastFb.at); $p | Add-Member -Force lastFbBy ([string]$lastFb.who) }
     if (-not $needs -and $new.Count -and -not $outOfRounds) { $needs = $p }
@@ -620,9 +637,11 @@ try {
       Invoke-Gh pr close $needs.url | Out-Null
       $state.blockedRepos = @($state.blockedRepos) + $needs.repo
       Write-Log "Withdrew $($needs.url): $($fr.reply)"
+      Send-Alert "OSS bot: PR withdrawn ($($needs.repo))" ([string]$fr.reply) $needs.url 'default' 'wastebasket'
     } elseif ($fr.status -eq 'replied' -and $fr.reply) {
       Invoke-Gh pr comment $needs.url --body-file $bf | Out-Null
       Write-Log "Replied on $($needs.url) (pushed: $($fr.pushed))."
+      Send-Alert "OSS bot replied on $($needs.repo)" "Maintainer feedback answered$(if ($fr.pushed) { ' and a fix pushed' }). Reply: $($fr.reply)" $needs.url 'default' 'speech_balloon'
     } else { Write-Log "Follow-up: nothing to do ($($fr.reason))." }
     foreach ($p in $state.prs) { if ($p.url -eq $needs.url) {
         $p | Add-Member -Force followups (1 + [int]$p.followups); $p | Add-Member -Force lastFollowup ([DateTime]::UtcNow.ToString('o')) } }
@@ -680,6 +699,7 @@ try {
     Set-WindowOutcome $st $win 'pr' $url
     $script:state = Read-State
     Write-Log "PR opened: $url"
+    Send-Alert "PR opened: $($res.repo)" "$([string]$res.title)" $url 'default' 'rocket'
     return $url
   }
   $script:prThisWindow = $prThisWindow
