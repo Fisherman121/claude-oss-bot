@@ -7,7 +7,7 @@
 #                                                      editing the test, under the bot's own limits (Invoke-LocalCoder: same turns,
 #                                                      timeouts, tool permissions). Results: bench\replay-results.json.
 # Nothing here touches the bot's config, state or live view.
-param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 120, [double]$NoEditMinutes = 0, [switch]$SkipDone, [int]$Limit = 0, [double]$TimeoutMinutes = 0, [int]$MaxTurns = 0)
+param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 60, [double]$NoEditMinutes = 0, [switch]$SkipDone, [int]$Limit = 0, [double]$TimeoutMinutes = 0, [int]$MaxTurns = 0)
 $ErrorActionPreference = 'Continue'
 $Bot = Split-Path $PSScriptRoot -Parent
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -57,7 +57,7 @@ if ($Collect) {
   $rc = Get-Content (Join-Path $Bot 'repo-cache.json') -Raw | ConvertFrom-Json
   $repos = @($rc.PSObject.Properties | Where-Object { $_.Value.ok -and @('Python', 'TypeScript', 'JavaScript') -contains [string]$_.Value.language } | ForEach-Object { [pscustomobject]@{ repo = $_.Name; lang = [string]$_.Value.language } })
   $pool = @()
-  foreach ($r in ($repos | Sort-Object { Get-Random } | Select-Object -First 60)) {
+  foreach ($r in ($repos | Sort-Object { Get-Random } | Select-Object -First $Scan)) {
     $j = Invoke-GhJson pr list -R $r.repo --state merged --limit 25 --json 'url,title'
     $pool += @($j | Where-Object { $_ -and $_.title -match '(?i)\bfix' } | ForEach-Object { [pscustomobject]@{ url = $_.url; title = $_.title; lang = $r.lang; repository = [pscustomobject]@{ nameWithOwner = $r.repo } } })
   }
@@ -66,6 +66,7 @@ if ($Collect) {
   foreach ($p in ($pool | Sort-Object { Get-Random })) {
     if (@($have).Count -ge $Cases) { break }
     $repo = [string]$p.repository.nameWithOwner; if ($seen -contains $p.url -or $repoSeen[$repo]) { continue }
+    if ((Test-Path $RejFile) -and (Get-Content $RejFile) -contains $p.url) { continue }   # rejected earlier: skip without using up the repo
     $v = Invoke-GhJson pr view $p.url --json 'files,additions,deletions,mergeCommit,closingIssuesReferences,number'
     if (-not $v -or -not $v.mergeCommit -or -not @($v.closingIssuesReferences).Count) { continue }
     if ([int]$v.additions + [int]$v.deletions -gt 120) { continue }
@@ -81,7 +82,6 @@ if ($Collect) {
     $issue = Invoke-GhJson issue view ([string]$iss.number) -R $repo --json 'number,title,body'
     if (-not $issue) { continue }
     $id = ($repo -replace '[^\w]+', '_') + "_$($v.number)"; $dir = Join-Path $Root "case-$id"
-    if ((Test-Path $RejFile) -and (Get-Content $RejFile) -contains $p.url) { continue }
     Say "Screening $($p.url) ($($p.lang); $($src.Count) src + $($tests.Count) test file(s))"
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     $null = & git clone -q --no-checkout "https://github.com/$repo.git" $dir 2>&1
