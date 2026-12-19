@@ -11,6 +11,7 @@ ledger.jsonl
 logs/
 runs/
 work/
+selfwork/
 backups/
 bench/run-*/
 

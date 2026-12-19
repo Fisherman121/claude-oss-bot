@@ -183,3 +183,88 @@ export function Activity() {
     </div>
   );
 }
+
+/* ---------- IDE: explorer, editor with changed lines, agent steps; follows the model live ---------- */
+function buildTree(files) {
+  const root = { dirs: {}, files: [] };
+  for (const f of files) { const parts = f.split('/'); let n = root; for (const p of parts.slice(0, -1)) n = n.dirs[p] ||= { dirs: {}, files: [] }; n.files.push(f); }
+  return root;
+}
+function TreeNode({ node, name, depth, cur, open, changed }) {
+  const dirs = Object.keys(node.dirs).sort();
+  const body = <>
+    {dirs.map(d => <TreeNode key={d} node={node.dirs[d]} name={d} depth={depth + 1} cur={cur} open={open} changed={changed} />)}
+    {node.files.sort().map(f => <button key={f} className={'ide-file' + (cur === f ? ' cur' : '') + (changed[f] ? ' chg' : '')} style={{ paddingLeft: 10 + (depth + 1) * 12 }} onClick={() => open(f)} title={f}>
+      <FileCode2 size={13} aria-hidden="true" /><span>{f.split('/').pop()}</span>{changed[f] && <i className="dot-chg" aria-label="changed" />}</button>)}
+  </>;
+  if (depth < 0) return body;
+  const hasChg = Object.keys(changed).some(f => f.startsWith(name + '/') || f.includes('/' + name + '/'));
+  return <details open={hasChg || depth < 0}><summary style={{ paddingLeft: 10 + depth * 12 }}>{name}</summary>{body}</details>;
+}
+export function Ide() {
+  const d = usePoll('/api/live', 2000);
+  const tree = usePoll('/api/live/tree', 5000);
+  const [tabs, setTabs] = useState([]), [cur, setCur] = useState(null), [follow, setFollow] = useState(true), [file, setFile] = useState(null);
+  const changed = useMemo(() => Object.fromEntries((d?.work?.files || []).map(f => [f.file, f])), [d?.work?.files]);
+  const open = f => { setTabs(t => t.includes(f) ? t : [...t.slice(-7), f]); setCur(f); };
+  const closeTab = f => { setTabs(t => t.filter(x => x !== f)); if (cur === f) setCur(tabs.filter(x => x !== f).at(-1) || null); };
+  // follow mode: open the file the model touched last
+  const steps = d?.steps || [];
+  const lastFile = useMemo(() => {
+    const all = tree?.files || [];
+    for (let i = steps.length - 1; i >= 0; i--) { const s = steps[i]; if (s.kind !== 'tool') continue;
+      const det = String(s.detail || '').replace(/\\/g, '/');
+      const hit = all.filter(f => det.endsWith(f) || det.includes('/' + f) || det === f).sort((a, b) => b.length - a.length)[0];
+      if (hit) return hit; }
+    return null;
+  }, [steps.length, tree?.files?.length]);
+  useEffect(() => { if (follow && lastFile && lastFile !== cur) open(lastFile); }, [follow, lastFile]);
+  useEffect(() => {
+    if (!cur) { setFile(null); return; }
+    let alive = true; const tick = () => fetch('/api/live/file?f=' + encodeURIComponent(cur)).then(r => r.json()).then(x => alive && setFile(x)).catch(() => { });
+    tick(); const id = setInterval(tick, 2500); return () => { alive = false; clearInterval(id); };
+  }, [cur]);
+  const edRef = useRef(null);
+  const firstAdded = file?.added?.[0];
+  useEffect(() => { if (follow && firstAdded && edRef.current) { const el = edRef.current.querySelector(`[data-ln="${firstAdded}"]`); el?.scrollIntoView({ block: 'center' }); } }, [cur, firstAdded, follow]);
+  const [ref, onScroll] = useStick(steps.length + (steps.at(-1)?.text?.length || 0));
+  const s = d?.session;
+  if (!d) return <div className="live-empty"><div className="skeleton" style={{ height: 18, width: 240 }} /></div>;
+  if (!s) return <div className="live-empty empty"><b>No session yet.</b> When a coder or reviewer starts, its working copy opens here.</div>;
+  const addSet = new Set(file?.added || []);
+  const lines = file?.text != null ? file.text.split(/\r?\n/) : [];
+  return (
+    <div className="ide">
+      <div className="ide-bar">
+        <span className={'dot ' + (s.active ? 'good live' : '')} /><b>{short(s.model)}</b>
+        <span className="mute">{s.role || 'coder'} · {s.active ? 'working' : 'finished'}{s.repo ? <> on <span className="mono">{s.repo}</span></> : null}</span>
+        <span className="mute">· {(d.work?.files || []).length} changed file(s){d.work?.commits?.length ? `, ${d.work.commits.length} commit(s)` : ''}</span>
+        <span className="spacer" />
+        <label className="chk"><input type="checkbox" checked={follow} onChange={e => setFollow(e.target.checked)} /> Follow the model</label>
+      </div>
+      <div className="ide-cols">
+        <nav className="ide-explorer" aria-label="Files">
+          <div className="ide-h">Changed</div>
+          {(d.work?.files || []).length ? d.work.files.map(f => <button key={f.file} className={'ide-file' + (cur === f.file ? ' cur' : '')} onClick={() => { setFollow(false); open(f.file); }} title={f.file}>
+            {f.untracked ? <FilePlus2 size={13} aria-hidden="true" /> : <Pencil size={13} aria-hidden="true" />}<span>{f.file}</span><span className="add">+{f.add}</span><span className="del">−{f.del}</span></button>)
+            : <div className="mute ide-none">nothing yet</div>}
+          <div className="ide-h">{tree?.root || 'Files'}</div>
+          {tree?.files?.length ? <TreeNode node={buildTree(tree.files)} name="" depth={-1} cur={cur} open={f => { setFollow(false); open(f); }} changed={changed} /> : <div className="mute ide-none">no working copy</div>}
+        </nav>
+        <section className="ide-editor" aria-label="Editor">
+          <div className="ide-tabs" role="tablist">{tabs.map(t => <div key={t} role="tab" aria-selected={t === cur} className={'ide-tab' + (t === cur ? ' cur' : '') + (changed[t] ? ' chg' : '')}>
+            <button onClick={() => { setFollow(false); setCur(t); }}>{t.split('/').pop()}</button><button className="x" aria-label={'Close ' + t} onClick={() => closeTab(t)}><X size={12} /></button></div>)}</div>
+          {!cur ? <div className="empty ide-none">Pick a file on the left. With “Follow the model” on, the file it is working on opens by itself.</div>
+            : file?.error ? <div className="empty ide-none">{cur}: {file.error}</div>
+              : <div className="ide-code mono" ref={edRef} tabIndex={0}>{lines.map((l, i) => <div key={i} data-ln={i + 1} className={'cl' + (addSet.has(i + 1) ? ' add' : '') + (file.removedAt?.[i + 1] ? ' remb' : '')}
+                title={file.removedAt?.[i + 1] ? `${file.removedAt[i + 1]} line(s) removed above` : undefined}><span className="ln">{i + 1}</span><span className="tx">{l || ' '}</span></div>)}</div>}
+          <div className="ide-status mono">{cur ? <>{cur} · {lines.length} lines{file?.added?.length ? ` · ${file.added.length} changed` : ''}{file?.mtime ? ` · saved ${hms(file.mtime)}` : ''}</> : ' '}</div>
+        </section>
+        <aside className="ide-agent" ref={ref} onScroll={onScroll} aria-label="Model steps">
+          {steps.length ? steps.map((x, i) => <Step key={i} s={x} />) : <div className="empty">Waiting for the first step…</div>}
+          {d.result && <div className={'lstep final ' + (d.result.ok ? 'ok' : 'bad')}>{d.result.ok ? <CircleCheck size={14} /> : <CircleX size={14} />}<div><div className="who">{d.result.ok ? 'Finished' : 'Stopped'}</div>{d.result.text && <p>{d.result.text}</p>}</div></div>}
+        </aside>
+      </div>
+    </div>
+  );
+}

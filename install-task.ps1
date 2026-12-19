@@ -41,3 +41,15 @@ $dSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -Executio
 Register-ScheduledTask -TaskName 'ClaudeOssBotDashboard' -Action $dAction -Trigger $dTriggers -Settings $dSettings -Principal $principal `
   -Description 'OSS bot dashboard on http://localhost:7777' -Force | Out-Null
 "Registered 'ClaudeOssBotDashboard' (http://localhost:7777)."
+
+# Self-work mode (the coders improve this project): on demand (dashboard button / chat), and Claude's merge pass every morning.
+$sAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" `
+  -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$bot\self-work.ps1`"" -WorkingDirectory $bot
+$sSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 6) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'ClaudeOssBotSelfWork' -Action $sAction -Settings $sSettings -Principal $principal `
+  -Description 'OSS bot self-work: free coders improve the bot itself (on demand)' -Force | Out-Null
+$mAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" `
+  -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$bot\self-work.ps1`" -Morning" -WorkingDirectory $bot
+Register-ScheduledTask -TaskName 'ClaudeOssBotSelfMerge' -Action $mAction -Trigger (New-ScheduledTaskTrigger -Daily -At '08:30') -Settings $sSettings -Principal $principal `
+  -Description 'OSS bot self-work: Claude merges the Helium-approved PRs each morning' -Force | Out-Null
+"Registered 'ClaudeOssBotSelfWork' (on demand) and 'ClaudeOssBotSelfMerge' (daily 08:30)."

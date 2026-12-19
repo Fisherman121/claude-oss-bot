@@ -252,5 +252,15 @@
         "agy:Gemini Helium (Medium)"
     ],
     "pingText": "Hi! Just a gentle bump on this one. Happy to adjust anything, or feel free to close it if it isn't needed.",
-    "staleCloseText": "Closing this to keep your PR queue tidy, since it hasn't had any activity for a while. Feel free to reopen it if it's still useful. Thanks!"
+    "staleCloseText": "Closing this to keep your PR queue tidy, since it hasn't had any activity for a while. Feel free to reopen it if it's still useful. Thanks!",
+    "selfRepo": "Fisherman121/claude-oss-bot",
+    "selfCoder": "agy:Gemini Helium (High)",
+    "selfLocalCoder": "qwen3.5:9b",
+    "selfReviewer": "agy:Gemini Helium (High)",
+    "selfMaxTasks": 3,
+    "selfFixRounds": 1,
+    "selfMergeMax": 5,
+    "selfMergeBudgetUsd": 0.6,
+    "selfProtectedPaths": "^(\\.gitignore|self-work\\.ps1|install-task\\.ps1|uninstall\\.ps1|local-coder-settings\\.json|tests/|SELF_REVIEW\\.md|SELF_CODER\\.md)",
+    "selfProtectedRx": "Get-PacingBlock|Get-BotPause|Set-BotPause|spamRx|claSignedOwners|agyReserve|maxPrsPerDay|maxOpen|gh pr (create|merge)|git push|gemini\\.key|ntfy\\.topic|Test-FixGate|Test-ClaudeAvailable"
 }
