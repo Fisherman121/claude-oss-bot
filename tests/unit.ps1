@@ -19,13 +19,12 @@ $cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
 function Get-OwnerType([string]$o) { if ($o -eq 'org') { 'Organization' } else { 'User' } }
 function Get-AgyQuota { [pscustomobject]@{ paused = $false } }
 function Invoke-SmallLlm { '{"match": true}' }
+$script:ghMode = 'ok'
 function Invoke-GhJson {
   if ($args -contains 'pr') {
-    return @(
-      [pscustomobject]@{ title = 'fix: one' }, [pscustomobject]@{ title = 'feat: two' },
-      [pscustomobject]@{ title = 'chore: three' }, [pscustomobject]@{ title = 'docs: four' },
-      [pscustomobject]@{ title = 'fix(api): five' }, [pscustomobject]@{ title = 'fix: six' }
-    )
+    if ($script:ghMode -eq 'empty') { return @() }
+    if ($script:ghMode -eq 'null') { return $null }
+    return @([pscustomobject]@{ title = 'fix: one' }, [pscustomobject]@{ title = 'feat: two' }, [pscustomobject]@{ title = 'chore: three' }, [pscustomobject]@{ title = 'docs: four' }, [pscustomobject]@{ title = 'fix(api): five' }, [pscustomobject]@{ title = 'fix: six' })
   }
   return $null
 }
@@ -116,7 +115,10 @@ try {
   $ErrorActionPreference = 'Stop'
   $card = Get-RepoConventions $cr 'org/demo'
   $cardLines = @($card -split "`n")
-  Assert 'conventions returns at most 10 lines' ($cardLines.Count -le 10) "count=$($cardLines.Count)"
+  Assert 'conventions truncates to 10 lines and drops 6th PR' ($cardLines.Count -eq 10 -and $card -notmatch 'fix: six') "count=$($cardLines.Count)"
+  $script:ghMode = 'empty'; Assert 'conventions handles empty gh PR list' ((Get-RepoConventions $cr 'org/demo') -notmatch 'Merged PR:')
+  $script:ghMode = 'null'; Assert 'conventions handles null gh PR list' ((Get-RepoConventions $cr 'org/demo') -notmatch 'Merged PR:')
+  $script:ghMode = 'ok'
   Assert 'conventions detects default branch without false target warning' ($card -match 'Default branch: main' -and $card -notmatch 'non-default branch') $card
   Assert 'conventions counts conventional commits' ($card -match 'Conventional Commits: 2/3 \(67%\)') $card
   Assert 'conventions counts DCO Signed-off-by' ($card -match 'DCO \(Signed-off-by\): 1/3') $card
@@ -124,20 +126,32 @@ try {
   Assert 'conventions detects test file naming' ($card -match '\*\.test\.\* \(2\), \*\.spec\.\* \(1\)') $card
   Assert 'conventions includes merged PR titles' ($card -match 'Merged PR: fix: one' -and $card -match 'Merged PR: fix\(api\): five') $card
   Set-Content (Join-Path $cr 'CONTRIBUTING.md') "Please open pull requests against the ``develop`` branch."
-  $card2 = Get-RepoConventions $cr ''
-  Assert 'conventions detects non-default target branch develop' ($card2 -match 'CONTRIBUTING targets non-default branch: develop') $card2
+  Assert 'conventions detects non-default target branch develop' ((Get-RepoConventions $cr '') -match 'CONTRIBUTING targets non-default branch: develop')
+  Set-Content (Join-Path $cr 'CONTRIBUTING.md') "Do not open pull requests against the ``develop`` branch. Use main instead."
+  Assert 'conventions ignores negated branch mention' ((Get-RepoConventions $cr '') -notmatch 'non-default branch')
+  Set-Content (Join-Path $cr 'CONTRIBUTING.md') "Please base your PR on the ``next`` branch."
+  Assert 'conventions detects backticked base-your-PR-on next' ((Get-RepoConventions $cr '') -match 'non-default branch: next')
+  Set-Content (Join-Path $cr 'CONTRIBUTING.md') "Target the develop branch for bugfixes. Open PRs against next for v2."
+  Assert 'conventions checks beyond first branch match' ((Get-RepoConventions $cr '' 'develop') -match 'non-default branch: next')
+  $zr = Join-Path $Bot 'zero-repo'; New-Item -ItemType Directory $zr | Out-Null
+  $ErrorActionPreference = 'Continue'; & git -C $zr init -q 2>$null; $ErrorActionPreference = 'Stop'
+  $cardZ = Get-RepoConventions $zr ''
+  Assert 'conventions handles zero-commit repo' ($cardZ -match 'Conventional Commits: unknown' -and $cardZ -match 'DCO \(Signed-off-by\): unknown') $cardZ
   $py = Join-Path $Bot 'py-conv'; New-Item -ItemType Directory $py | Out-Null
   $ErrorActionPreference = 'Continue'
   & git -C $py init -q 2>$null; & git -C $py config user.email t@t; & git -C $py config user.name t
   Set-Content (Join-Path $py 'test_app.py') 'def test_x(): pass'; New-Item -ItemType Directory (Join-Path $py 'newsfragments') | Out-Null
   & git -C $py add -A; & git -C $py commit -qm 'init' 2>$null
+  & git -C $py remote add origin https://example.com/o/r.git 2>$null; & git -C $py checkout -qb bot/issue-9 2>$null
   $ErrorActionPreference = 'Stop'
-  $card3 = Get-RepoConventions $py ''
-  Assert 'conventions detects test_*.py and newsfragments/' ($card3 -match 'test_\*\.py \(1\)' -and $card3 -match 'towncrier') $card3
+  $card3 = Get-RepoConventions $py '' 'main'
+  Assert 'conventions detects test_*.py, newsfragments/ and avoids bot branch fallback' ($card3 -match 'Default branch: main' -and $card3 -match 'test_\*\.py \(1\)' -and $card3 -match 'towncrier') $card3
   Assert 'Format-PrTitle prefixes plain title when conventional' ((Format-PrTitle 'Handle null input' $true) -eq 'fix: handle null input')
   Assert 'Format-PrTitle strips duplicate Fix prefix' ((Format-PrTitle 'Fix crash on empty list' $true) -eq 'fix: crash on empty list')
   Assert 'Format-PrTitle keeps already conventional title' ((Format-PrTitle 'feat(ui): add toggle' $true) -eq 'feat(ui): add toggle')
   Assert 'Format-PrTitle uses docs prefix for doc/typo titles' ((Format-PrTitle 'Correct typo in README' $true 'typo') -eq 'docs: correct typo in README')
+  Assert 'Format-PrTitle keeps fix prefix for comment/doc bugs' ((Format-PrTitle 'Fix crash when deleting a comment' $true) -eq 'fix: crash when deleting a comment' -and (Format-PrTitle 'Fix doc link validation returning 500' $true) -eq 'fix: doc link validation returning 500' -and (Format-PrTitle 'Strip HTML comments before rendering' $true) -eq 'fix: strip HTML comments before rendering')
+  Assert 'Format-PrTitle prefixes non-conventional capitalized labels' ((Format-PrTitle 'Bug: crash on nil' $true) -eq 'fix: bug: crash on nil' -and (Format-PrTitle 'Note: fix crash' $true) -eq 'fix: note: fix crash')
   Assert 'Format-PrTitle leaves title unchanged when not conventional' ((Format-PrTitle 'Handle null input' $false) -eq 'Handle null input')
 } catch { Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $script:fails++ }
 finally { Set-Location $env:TEMP; Remove-Item -Recurse -Force $Bot -ErrorAction SilentlyContinue }

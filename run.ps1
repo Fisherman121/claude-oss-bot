@@ -134,12 +134,16 @@ function Get-RepoVelocity([string]$repo) {
 }
 # Short style card for a cloned repo (at most 10 lines): branch/CONTRIBUTING target, Conventional Commits,
 # DCO trailers, changelog tooling, test file naming, and the last 5 merged PR titles.
-function Get-RepoConventions([string]$path, [string]$repo = '') {
+function Get-RepoConventions([string]$path, [string]$repo = '', [string]$defaultBranch = '') {
   $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try {
     $defBranch = (@(& git -C $path symbolic-ref --short refs/remotes/origin/HEAD 2>$null) -join '').Trim()
     if ($defBranch -like 'origin/*') { $defBranch = $defBranch.Substring(7) }
+    if (-not $defBranch -and $defaultBranch) { $defBranch = $defaultBranch.Trim() }
     if (-not $defBranch) {
+      foreach ($rb in 'main', 'master', 'develop') { & git -C $path show-ref --verify --quiet "refs/remotes/origin/$rb" 2>$null; if ($LASTEXITCODE -eq 0) { $defBranch = $rb; break } }
+    }
+    if (-not $defBranch -and (@(& git -C $path remote 2>$null) -notcontains 'origin')) {
       $hb = (@(& git -C $path rev-parse --abbrev-ref HEAD 2>$null) -join '').Trim()
       if ($hb -and $hb -ne 'HEAD') { $defBranch = $hb }
     }
@@ -153,14 +157,18 @@ function Get-RepoConventions([string]$path, [string]$repo = '') {
   } finally { $ErrorActionPreference = $prevEap }
 
   $altBranch = ''
+  $brRx = '(?:\b(?:against|into|target(?:ing)?|base(?:d)?(?:\s+[\w-]+){0,3}\s+on|branch\s*[:=]|pull\s+requests?\s+to|prs?\s+to)\s+(?:the\s+)?[`''"]?(develop|next|canary)[`''"]?(?=$|[\s.,;:)`''"])|(?<![\w/-])[`''"]?(develop|next|canary)[`''"]?\s+branch\b)'
   foreach ($cf in 'CONTRIBUTING.md', 'CONTRIBUTING.rst', 'CONTRIBUTING', '.github/CONTRIBUTING.md', 'docs/CONTRIBUTING.md') {
-    $full = Join-Path $path $cf
-    if (-not (Test-Path $full -PathType Leaf)) { continue }
-    $ct = try { Get-Content $full -Raw -Encoding UTF8 } catch { '' }
-    if ($ct -match '(?i)(?:(?:against|into|target(?:ing)?|base(?:d)?\s+on|branch\s*[:=]|pull\s+requests?\s+to|prs?\s+to)\s+(?:the\s+)?[`''"]?(develop|next|canary)[`''"]?(?=$|[\s.,;:)`''"])|\b(develop|next|canary)\s+branch\b|to\s+[`''"]?(develop|next|canary)[`''"]?\s+branch\b)') {
-      $found = if ($Matches[1]) { $Matches[1] } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
-      if ($found -and $found.ToLower() -ne $defBranch.ToLower()) { $altBranch = $found.ToLower(); break }
+    $full = Join-Path $path $cf; if (-not (Test-Path $full -PathType Leaf)) { continue }
+    $ct = try { Get-Content $full -Raw -Encoding UTF8 } catch { '' }; if (-not $ct) { continue }
+    foreach ($m in [regex]::Matches($ct, $brRx, 'IgnoreCase')) {
+      $found = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+      if (-not $found -or $found.ToLower() -eq $defBranch.ToLower()) { continue }
+      $pre = $ct.Substring([math]::Max(0, $m.Index - 45), [math]::Min(45, $m.Index))
+      if ((($pre -split '[.!?;:\r\n]')[-1]) -match '(?i)\b(do\s+not|don''t|never|avoid|no\s+longer|should\s+not|shouldn''t|must\s+not|mustn''t|instead\s+of|rather\s+than)\b|\bnot\s+(?:to|against|into|the)\s*$|\bnot\s*$') { continue }
+      $altBranch = $found.ToLower(); break
     }
+    if ($altBranch) { break }
   }
 
   $cl = @()
@@ -209,8 +217,9 @@ function Get-RepoConventions([string]$path, [string]$repo = '') {
 
 function Format-PrTitle([string]$title, [bool]$conventional, [string]$kind = '') {
   $t = $title.Replace('"', "'").Trim()
-  if (-not $conventional -or -not $t -or $t -match '^\w+(\(.+\))?!?: ') { return $t }
-  $pfx = if ($kind -eq 'typo' -or $t -match '(?i)\b(typo|spelling|docs?|readme|comment)s?\b') { 'docs' } else { 'fix' }
+  if (-not $conventional -or -not $t -or $t -cmatch '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: ') { return $t }
+  $isDocs = ($kind -eq 'typo') -or ($t -match '(?i)^(?:(?:fix|correct|update|improve|clarify)\s+(?:a\s+|the\s+)?)?(?:typos?|spelling|readme|documentation)\b')
+  $pfx = if ($isDocs) { 'docs' } else { 'fix' }
   if ($pfx -eq 'fix' -and $t -match '(?i)^fix\s*[:\-]?\s+(.+)$') { $t = $Matches[1] }
   if ($t -cmatch '^[A-Z][a-z]') { $t = $t.Substring(0, 1).ToLower() + $t.Substring(1) }
   return "${pfx}: $t"
@@ -1345,13 +1354,14 @@ try {
   $resultFile = Join-Path $RunDir 'result.json'
 
   # ---------- Stage 1: local model codes the fix (free); Claude only reviews ----------
-  $localOk = $null; $tried = 0; $produced = 0
+  $localOk = $null; $tried = 0; $produced = 0; $altBranchRepos = @{}
   $pending = @(Read-Pool 'pending'); $queuedKeys = @(($pending + @(Read-Pool 'ready')) | ForEach-Object { "$($_.repo)#$($_.issue)" })
   $room = [int]$cfg.maxBacklog - @(Read-Pool 'pending').Count - @(Read-Pool 'ready').Count
   if ($room -le 0) { Write-Log "Backlog full ($($cfg.maxBacklog) queued fixes); not coding new ones this run." }
   foreach ($cand in $top) {
     if ($room -le 0 -or $pending.Count -ge [int]$cfg.reviewBatchSize) { break }
     if ($queuedKeys -contains "$($cand.repo)#$($cand.issue)") { continue }
+    if ($altBranchRepos.ContainsKey($cand.repo)) { Write-Log "Skip $($cand.repo)#$($cand.issue): CONTRIBUTING targets non-default branch '$($altBranchRepos[$cand.repo])'."; $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state; continue }
     if ($tried -ge [int]$cfg.localCoderMaxCandidates) { break }
     $pb = Get-PacingBlock $cand.repo @(@($pending) + @(Read-Pool 'ready') | ForEach-Object { [string]$_.repo })
     if ($pb) { Write-Log "Skip $($cand.repo)#$($cand.issue) for now: $pb."; continue }
@@ -1373,9 +1383,11 @@ try {
     & git -C $path checkout --quiet -b $branch 2>$null
     Set-GitIdentity $path
     $ErrorActionPreference = 'Stop'
-    $conv = Get-RepoConventions $path $cand.repo
+    $conv = Get-RepoConventions $path $cand.repo $cand.defaultBranch
     if ($conv -match 'CONTRIBUTING targets non-default branch:\s*(\S+?)\)') {
+      $altBranchRepos[$cand.repo] = $Matches[1]
       Write-Log "Skip $($cand.repo)#$($cand.issue): CONTRIBUTING targets non-default branch '$($Matches[1])'."
+      $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
       $tried--; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue
     }
     $isConv = [bool]($conv -match 'Conventional Commits:\s*(\d+)/(\d+)' -and [int]$Matches[2] -gt 0 -and ([int]$Matches[1] * 2 -gt [int]$Matches[2]))
@@ -1438,7 +1450,9 @@ try {
       $items = @(); $convs = @(); $n = 0
       foreach ($b in $batch) {
         $n++; $b | Add-Member -Force result (Join-Path $RunDir "review-$n.json")
-        $bc = if ($b.conventions) { [string]$b.conventions } elseif (Test-Path $b.path) { Get-RepoConventions $b.path $b.repo } else { '' }
+        $bc = if ($b.conventions) { [string]$b.conventions } elseif (Test-Path $b.path) { Get-RepoConventions $b.path $b.repo $b.base } else { '' }
+        $bcConv = if ($b.conventions -and $b.PSObject.Properties['conventional']) { [bool]$b.conventional } else { [bool]($bc -match 'Conventional Commits:\s*(\d+)/(\d+)' -and [int]$Matches[2] -gt 0 -and ([int]$Matches[1] * 2 -gt [int]$Matches[2])) }
+        $b | Add-Member -Force conventions $bc; $b | Add-Member -Force conventional $bcConv
         $convs += "### Fix $n ($($b.repo)#$($b.issue))`n$(if ($bc) { $bc } else { '- (not available)' })"
         $items += "### Fix $n of $($batch.Count): $($b.repo)#$($b.issue) - $($b.title)`n- REPO: ``$($b.repo)``  ISSUE: $($b.issue)  REPO_NAME: ``$($b.repoName)```n- PATH: ``$($b.path)```n- BRANCH: ``$($b.branch)``  BASE: ``$($b.base)```n- Local coder's report: $($b.summary)`n- RESULT file: ``$($b.result)``"
       }
@@ -1507,12 +1521,13 @@ try {
       $ErrorActionPreference = 'Stop'
       $lr = Join-Path $RunDir 'local-result-proactive.json'
       $body = "A static analyser ($tool) reported these possible defects on the default branch. For each one, decide whether it is a REAL bug (it would fail or misbehave at runtime). Fix only the real ones, minimally; leave false positives (e.g. names defined dynamically, intentional patterns, environment/config problems) untouched and mention them in your summary. If none are real, set ok=false.`n`n$list"
-      $pconv = Get-RepoConventions $path $r
+      $defBranch = $repoInfo[$r].defaultBranch
+      $pconv = Get-RepoConventions $path $r $defBranch
+      if ($pconv -match 'CONTRIBUTING targets non-default branch:\s*(\S+?)\)') { Write-Log "Proactive: skip ${r}: CONTRIBUTING targets non-default branch '$($Matches[1])'."; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue }
       $pconvText = if ($pconv) { "REPO CONVENTIONS (follow these):`n$pconv" } else { '' }
       $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $plang); CONVENTIONS = $pconvText; PLAN = ''; PATH = $path; BRANCH = $branch; ISSUE = '0'; REPO = $r; TITLE = 'Fix defects reported by static analysis'; BODY = $body; RESULT = $lr }
       $lp = $lp.Replace('ISSUE #0 in', 'TASK in').Replace(' (#0)', '')
       $lpf = Join-Path $RunDir 'local-prompt-proactive.md'; [IO.File]::WriteAllText($lpf, $lp, $utf8)
-      $defBranch = $repoInfo[$r].defaultBranch
       foreach ($m in @($cfg.coders) | Where-Object { $_ }) {
         if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { break }
         Write-Log "Proactive: $m fixing $r..."
