@@ -12,7 +12,7 @@ Steps:
 1. Skim CONTRIBUTING / README only for how to test and the code style. Do not read the whole repo; start from the planner's files if given.
 2. Set up the project: {{SETUP}}
 3. Find the relevant code. Make the smallest correct change that fixes the issue, in the project's style.
-   Hard size limit: at most ~80 changed lines (~150 if the issue truly needs it). If the fix needs more, or needs a
+   Size limit: at most ~150 changed lines outside tests (~300 if the issue truly needs it). If the fix needs more, or needs a
    design decision, stop: write BOT_RESULT.json with ok=false and explain why.
    Change only what the fix needs: no reformatting of untouched code, no lockfile or dependency changes, no refactors.
 4. If the project has tests, add a regression test that FAILS on the original code and PASSES with your fix:
