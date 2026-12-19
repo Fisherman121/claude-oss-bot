@@ -43,15 +43,39 @@ const ollama = () => cached('ollama', 5000, async () => {
   };
 }).then(v => v || { up: false });
 
+function runItems(dir, id, r, lc, cands) {
+  let fl = []; try { fl = fs.readdirSync(dir); } catch { }
+  const revs = fl.filter(f => /^review-\d+\.json$/.test(f)).sort().map(f => json(path.join(dir, f))).filter(Boolean);
+  const issueUrl = (repo, issue) => repo && +issue > 0 ? `https://github.com/${repo}/issues/${issue}` : null;
+  const toItem = (x, fallbackStatus) => {
+    const sk = x.skipped?.[0] || {};
+    const repo = x.repo || sk.repo || null;
+    const issue = x.issue ?? sk.issue ?? null;
+    const status = x.status === 'ready' ? 'approved' : (fallbackStatus || 'declined');
+    return { repo, issue, status, reason: x.reason || sk.why || null, title: x.title || null, url: issueUrl(repo, issue), runId: id };
+  };
+  if (revs.length) return revs.map(x => toItem(x));
+  if (r) return [toItem(r)];
+  if (lc && !lc.ok && Array.isArray(cands)) {
+    const ids = new Set(fl.map(f => (f.match(/^local-(?:result-)?(\d+)(?:\.json|-)/) || [])[1]).filter(Boolean));
+    return cands.filter(c => ids.has(String(c.issue))).map(c => {
+      const lr = json(path.join(dir, `local-result-${c.issue}.json`));
+      return { repo: c.repo, issue: c.issue, status: 'failed', reason: lr?.summary || 'coder failed', title: c.title || null, url: c.url || issueUrl(c.repo, c.issue), runId: id };
+    });
+  }
+  return [];
+}
+
 function runs() {
   const root = path.join(BOT, 'runs');
   let dirs = [];
   try { dirs = fs.readdirSync(root).sort(); } catch { }
   return dirs.slice(-60).map(d => {
-    const c = json(path.join(root, d, 'claude.json'));
-    const r = json(path.join(root, d, 'result.json'));
-    const lc = json(path.join(root, d, 'local-coder.json'));
-    const cands = json(path.join(root, d, 'candidates.json'), []);
+    const dir = path.join(root, d);
+    const c = json(path.join(dir, 'claude.json'));
+    const r = json(path.join(dir, 'result.json'));
+    const lc = json(path.join(dir, 'local-coder.json'));
+    const cands = json(path.join(dir, 'candidates.json'), []);
     return {
       id: d,
       at: d.replace(/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/, '$1-$2-$3T$4:$5:$6+05:30'),
@@ -59,6 +83,7 @@ function runs() {
       claude: c ? { cost: c.total_cost_usd || 0, turns: c.num_turns, tokensIn: (c.usage?.input_tokens || 0) + (c.usage?.cache_read_input_tokens || 0) + (c.usage?.cache_creation_input_tokens || 0), tokensOut: c.usage?.output_tokens || 0 } : null,
       local: lc ? { model: lc.model, turns: lc.num_turns, seconds: lc.seconds, ok: lc.ok } : null,
       result: r ? { status: r.status, reason: r.reason, repo: r.repo, issue: r.issue, title: r.title } : null,
+      items: runItems(dir, d, r, lc, cands),
     };
   });
 }
@@ -289,10 +314,147 @@ function activity(n = 300) {
   return ev.filter(e => e.at).sort((a, b) => a.at.localeCompare(b.at)).slice(-n);
 }
 
+// ---------- read-only run inspector ----------
+const GH_URL = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(pull|issues)\/(\d+)\/?$/i;
+const safeBotPath = (p, sub) => {
+  if (!p || typeof p !== 'string') return null;
+  const full = path.resolve(p), root = path.resolve(sub ? path.join(BOT, sub) : BOT) + path.sep;
+  return full.toLowerCase().startsWith(root.toLowerCase()) && !SECRET.test(full) ? full : null;
+};
+const safeRead = (p, fb = null) => { const f = safeBotPath(p); return f ? read(f, fb) : fb; };
+const safeJson = (p, fb = null) => { try { const t = safeRead(p); return t ? JSON.parse(t) : fb; } catch { return fb; } };
+const safeRunId = id => (typeof id === 'string' && /^[A-Za-z0-9._-]+$/.test(id)) ? id : null;
+const readLedger = () => read(path.join(BOT, 'ledger.jsonl'), '').split(/\r?\n/).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+
+async function cachedPrDiff(url) {
+  const key = 'prdiff:' + url, c = cache[key];
+  if (c && Date.now() - c.t < (c.v ? 1800e3 : 60e3)) return c.v;
+  const v = await run('gh', ['pr', 'diff', url], 20000);
+  const res = v && v.trim() ? clip(v, 120000) : null;
+  cache[key] = { t: Date.now(), v: res };
+  return res;
+}
+async function workPathDiff(localPath, base) {
+  const full = safeBotPath(localPath, 'work');
+  if (!full || !fs.existsSync(path.join(full, '.git'))) return null;
+  const br = base && /^[\w./-]+$/.test(base) ? base : 'main';
+  const d = await git(full, ['diff', '--no-color', '-U3', `origin/${br}...HEAD`]);
+  return d && d.trim() ? clip(d, 120000) : null;
+}
+function extractStreamDiff(streamFile, repo, issue) {
+  const txt = safeRead(streamFile, ''); if (!txt) return null;
+  const slug = `${String(repo).split('/').pop()}-${issue}`.toLowerCase();
+  const cmds = {};
+  for (const line of txt.split(/\r?\n/)) {
+    if (!line) continue;
+    let e; try { e = JSON.parse(line); } catch { continue; }
+    if (e.type === 'assistant') for (const c of e.message?.content || []) if (c.type === 'tool_use' && c.input?.command) cmds[c.id] = c.input.command;
+    if (e.type === 'user') for (const c of e.message?.content || []) if (c.type === 'tool_result') {
+      const cmd = String(cmds[c.tool_use_id] || '');
+      if (!/diff/i.test(cmd) || !cmd.toLowerCase().includes(slug)) continue;
+      const body = Array.isArray(c.content) ? c.content.map(x => x.text || '').join('\n') : String(c.content || '');
+      if (!body.includes('diff --git ')) continue;
+      const parts = body.split(/\n={4,}\n/);
+      const targets = cmd.toLowerCase().split(/\bgit\s+-C\s+/).slice(1).map(s => s.split(/\s/)[0]);
+      const ti = targets.findIndex(t => t.includes(slug));
+      const pick = parts.length > 1 && ti >= 0 && parts[ti]?.includes('diff --git ') ? parts[ti] : parts.find(p => p.includes('diff --git ')) || body;
+      return clip(pick.slice(pick.indexOf('diff --git ')), 120000);
+    }
+  }
+  return null;
+}
+function reviewEntries(dir) {
+  let fl = []; try { fl = fs.readdirSync(dir); } catch { return []; }
+  return fl.filter(f => f === 'result.json' || /^review-\d+\.json$/.test(f)).sort().map(f => safeJson(path.join(dir, f))).filter(Boolean);
+}
+function matchReview(entries, repo, issue) {
+  for (const e of entries) {
+    if (e.repo === repo && (issue == null || +e.issue === +issue)) return { entry: e, skip: null };
+    const sk = (e.skipped || []).find(s => s.repo === repo && (issue == null || +s.issue === +issue));
+    if (sk) return { entry: e, skip: sk };
+  }
+  return null;
+}
+function promptMeta(dir, repo, issue) {
+  const txt = safeRead(path.join(dir, 'review-prompt.md'), '');
+  const m = txt.match(new RegExp(`### Fix \\d+ of \\d+: ${repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}#${issue}[\\s\\S]*?- PATH: \`([^\`]+)\`[\\s\\S]*?BASE: \`([^\`]+)\``));
+  return m ? { localPath: m[1], base: m[2] } : {};
+}
+async function inspect(rawUrl, runHint) {
+  const m = String(rawUrl || '').trim().match(GH_URL);
+  if (!m) return { error: 'invalid GitHub PR or issue URL', code: 400 };
+  const repo = m[1], kind = m[2].toLowerCase(), num = +m[3];
+  const ledger = readLedger(), prs = json(path.join(BOT, 'state.json'), {}).prs || [];
+  let prUrl = kind === 'pull' ? `https://github.com/${repo}/pull/${num}` : null;
+  let prState = prUrl ? prs.find(p => p.url?.toLowerCase() === prUrl.toLowerCase()) : prs.find(p => p.repo === repo && +p.issue === num);
+  let issue = kind === 'issues' ? num : (prState?.issue != null ? +prState.issue : null);
+  if (!prUrl && prState?.url) prUrl = prState.url;
+  const prEv = prUrl ? ledger.find(e => e.ev === 'pr' && e.url?.toLowerCase() === prUrl.toLowerCase()) : null;
+  const runsRoot = path.join(BOT, 'runs');
+  let dirs = []; try { dirs = fs.readdirSync(runsRoot).sort().reverse(); } catch { }
+  const hint = safeRunId(runHint);
+  const order = hint ? [hint, ...dirs.filter(d => d !== hint)] : dirs;
+  let runId = null, rev = null, skip = null, localRes = null, cand = null;
+  for (const d of order) {
+    if (!safeRunId(d)) continue;
+    const dir = path.join(runsRoot, d);
+    const hit = matchReview(reviewEntries(dir), repo, issue);
+    if (hit) { runId = d; rev = hit.entry; skip = hit.skip; if (issue == null && hit.entry.issue != null) issue = +hit.entry.issue; break; }
+  }
+  if (!runId && prEv?.run && safeRunId(prEv.run)) runId = prEv.run;
+  if (!runId && issue != null) {
+    for (const d of order) {
+      if (!safeRunId(d)) continue;
+      const dir = path.join(runsRoot, d), cs = safeJson(path.join(dir, 'candidates.json'), []);
+      const c = Array.isArray(cs) ? cs.find(x => x.repo === repo && +x.issue === issue) : null;
+      if (c && (safeBotPath(path.join(dir, `local-result-${issue}.json`)) && fs.existsSync(path.join(dir, `local-result-${issue}.json`)) || ledger.some(e => e.ev === 'coder' && e.run === d && e.repo === repo && String(e.tag) === String(issue)))) {
+        runId = d; cand = c; break;
+      }
+    }
+  }
+  const runDir = runId ? path.join(runsRoot, runId) : null;
+  if (runDir) {
+    if (issue != null) {
+      localRes = safeJson(path.join(runDir, `local-result-${issue}.json`));
+      const cs = safeJson(path.join(runDir, 'candidates.json'), []);
+      cand ||= Array.isArray(cs) ? cs.find(x => x.repo === repo && +x.issue === issue) : null;
+    }
+    rev ||= (prEv && issue === 0 ? matchReview(reviewEntries(runDir), repo, 0)?.entry : null);
+  }
+  const lRev = [...ledger].reverse().find(e => e.ev === 'review' && e.repo === repo && (issue == null || +e.issue === issue) && (!runId || e.run === runId))
+    || [...ledger].reverse().find(e => e.ev === 'review' && e.repo === repo && (issue == null || +e.issue === issue));
+  const lCoder = [...ledger].reverse().find(e => e.ev === 'coder' && e.repo === repo && (issue == null || String(e.tag) === String(issue)) && (!runId || e.run === runId));
+  const claude = runDir ? safeJson(path.join(runDir, 'claude.json')) : null;
+  const pm = runDir && issue != null ? promptMeta(runDir, repo, issue) : {};
+  let diff = null, diffSource = null;
+  if (prUrl) { diff = await cachedPrDiff(prUrl); if (diff) diffSource = 'gh pr diff'; }
+  const fallbackWork = issue > 0 ? path.join(BOT, 'work', `${repo.split('/').pop()}-${issue}`) : null;
+  if (!diff && (rev?.localPath || pm.localPath || fallbackWork)) { diff = await workPathDiff(rev?.localPath || pm.localPath || fallbackWork, rev?.baseBranch || pm.base || cand?.defaultBranch); if (diff) diffSource = 'local worktree'; }
+  if (!diff && runDir && issue != null) { diff = extractStreamDiff(path.join(runDir, 'claude.stream.jsonl'), repo, issue); if (diff) diffSource = `runs/${runId}/claude.stream.jsonl`; }
+  return {
+    repo, issue, title: rev?.title || cand?.title || null,
+    status: prUrl ? (prState?.state?.toLowerCase() || 'opened') : rev ? (rev.status === 'ready' ? 'approved' : 'declined') : lCoder ? (lCoder.ok ? 'coded' : 'failed') : 'unknown',
+    runId, prUrl, issueUrl: issue > 0 ? `https://github.com/${repo}/issues/${issue}` : null,
+    model: prState?.model || lCoder?.model || null,
+    diff, diffSource,
+    testsRun: rev?.testsRun || localRes?.testsRun || null,
+    testsPassed: rev?.testsPassed ?? localRes?.testsPassed ?? localRes?.ok ?? lCoder?.ok ?? null,
+    reviewReason: rev?.reason || skip?.why || lRev?.reason || null,
+    reviewSummary: claude?.result ? clip(claude.result, 6000) : null,
+    summary: localRes?.summary || null,
+    at: prState?.at || lRev?.at || lCoder?.at || null,
+  };
+}
+
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.woff': 'font/woff', '.svg': 'image/svg+xml', '.json': 'application/json' };
 const handler = async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
+    if (url.pathname === '/api/inspect' && req.method === 'GET') {
+      const out = await inspect(url.searchParams.get('url'), url.searchParams.get('run'));
+      res.writeHead(out.code || 200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(out));
+    }
     if (url.pathname === '/api/status') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(await status()));

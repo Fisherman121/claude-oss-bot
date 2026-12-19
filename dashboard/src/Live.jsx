@@ -46,7 +46,7 @@ export function FloatWin({ title, sub, view, onClose, initial, children }) {
         <span className="fwin-title">{title}</span>{sub && <span className="fwin-sub">{sub}</span>}
         <span className="spacer" />
         <button className="icon-btn" onClick={() => setMin(m => !m)} aria-label={min ? 'Restore' : 'Minimise'} title={min ? 'Restore' : 'Minimise'}>{min ? <Maximize2 size={15} /> : <Minus size={15} />}</button>
-        <button className="icon-btn" onClick={popOut} aria-label="Open in its own window" title="Open in its own window"><ExternalLink size={15} /></button>
+        {view && <button className="icon-btn" onClick={popOut} aria-label="Open in its own window" title="Open in its own window"><ExternalLink size={15} /></button>}
         <button className="icon-btn" onClick={onClose} aria-label="Close" title="Close"><X size={15} /></button>
       </div>
       {!min && <div className="fwin-body">{children}</div>}
