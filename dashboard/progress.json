@@ -1,0 +1,22 @@
+[
+  {"at":"2026-12-19T16:20:00+05:30","step":"Installed RTK, ripgrep; built bot (run.ps1, prompts, scheduler)","state":"done"},
+  {"at":"2026-12-19T16:39:00+05:30","step":"Live runs 1 & 2: correctly declined unsuitable issues; added claim filter","state":"done"},
+  {"at":"2026-12-19T17:40:00+05:30","step":"Ollama 0.40.24 installed (parallel download, signature verified)","state":"done"},
+  {"at":"2026-12-19T17:52:00+05:30","step":"Pulled gemma4:12b + qwen3.5:9b (both support tools)","state":"done"},
+  {"at":"2026-12-19T18:05:00+05:30","step":"Benchmark: qwen3.5:9b 7/7 in 45s; gemma4:12b 7/7 in 157s","state":"done"},
+  {"at":"2026-12-19T18:10:00+05:30","step":"Dashboard built (React + Vite + Node), autostarts at logon","state":"done"},
+  {"at":"2026-12-19T18:20:00+05:30","step":"Local coder + Claude reviewer wired in; Claude context trimmed 31%","state":"done"},
+  {"at":"2026-12-19T18:25:00+05:30","step":"Proactive mode (ruff-verified bug fixes), min stars 100, Claude fallback on, 2 attempts/window","state":"done"},
+  {"at":"2026-12-19T18:40:00+05:30","step":"Security: local-model session installed rtk-proxy; bot hardened, RTK fully removed","state":"done"},
+  {"at":"2026-12-19T18:50:00+05:30","step":"Google tier: Gemini 3.8 Flash triage + agy (Gemini Helium) as 2nd coder","state":"done"},
+  {"at":"2026-12-19T18:55:00+05:30","step":"Dashboard IPv6 fix; full setup health check passed","state":"done"},
+  {"at":"2026-12-19T18:58:00+05:30","step":"2-hour windows (12/day), hourly task, wake-from-sleep, fork only after a tested fix","state":"done"},
+  {"at":"2026-12-19T18:58:00+05:30","step":"Repo cache, prefetch queue (:35 hourly), JS/TS repos, retry-with-test-output","state":"done"},
+  {"at":"2026-12-19T19:00:00+05:30","step":"10 language stacks: Go, Rust, Java, Kotlin, C#, Ruby, PHP added; all toolchains installed (Go 1.27, Rust 1.100+MSVC, JDK 21, Maven 3.9.16, .NET 9/11, Ruby 3.4, PHP 8.4, Composer)","state":"done"},
+  {"at":"2026-12-19T19:00:00+05:30","step":"First run with all upgrades: Gemini Helium produced a fix; Claude review rejected it (issue claimed, design disputed)","state":"done"},
+  {"at":"2026-12-19T19:40:00+05:30","step":"PR-yield pack: easiness ranking, CONTRIBUTING optional, typo mode (codespell), size-based coder order, capped Sonnet fallback, git identity fix","state":"done"},
+  {"at":"2026-12-19T20:00:00+05:30","step":"First run with PR-yield pack: crashed (my test run deleted its work folder; fixed)","state":"done"},
+  {"at":"2026-12-19T21:00:00+05:30","step":"External-review pack: global issue search, Gemini planner + auto setup, no-edit watchdog, go vet/tsc, typo caps, ledger + stats.ps1, daily cap 4","state":"done"},
+  {"at":"2026-12-19T20:35:00+05:30","step":"Dashboard redesign: light paper theme, IBM Plex, lucide icons, live 'now' line, today's funnel, 24h window tracks, coder success rates","state":"done"},
+  {"at":"2026-12-19T20:45:00+05:30","step":"Live coder + model activity windows (drag, minimise, pop out); coders now stream steps; every Gemini/Ollama call logged to logs/models.jsonl","state":"done"}
+]
