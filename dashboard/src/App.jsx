@@ -243,7 +243,23 @@ function Coders({ st }) {
         <dt>In memory</dt><dd>{o?.loaded?.length ? o.loaded.map(l => `${l.name} (${l.vramGB} GB)`).join(', ') : 'none'}</dd>
         <dt>Gemini</dt><dd>{gemLimited ? <span className="badge warn">rate-limited at {hm(gem)}, using local model</span> : `${st.config.geminiModel} · triage, planning, typo vetting`}</dd>
         <dt>Cloud coder</dt><dd>Gemini Helium via agy</dd>
+        <dt>Claude</dt><dd>{st.pipeline?.claudeLimit ? <span className="badge warn">plan limit, reviews resume {hm(st.pipeline.claudeLimit.until)}</span> : <>reviews with {st.config.claudeModel || 'default model'} · {st.pipeline?.reviewsHour ?? 0}/{st.config.maxReviewsPerHour} this hour</>}</dd>
       </dl>
+    </section>
+  );
+}
+
+function Categories({ st }) {
+  const c = st.pipeline?.categories;
+  const rows = c ? Object.entries(c).sort((a, b) => b[1].weight - a[1].weight) : [];
+  return (
+    <section className="panel" aria-labelledby="cat-h">
+      <h2 id="cat-h">Where it looks first <span className="meta">success estimate, learns from results</span></h2>
+      {rows.length ? <table><thead><tr><th>Area</th><th className="num">Tried</th><th className="num">Approved</th><th className="num">Merged</th><th>Estimate</th></tr></thead><tbody>
+        {rows.map(([id, v], i) => <tr key={id}>
+          <td>{v.name}</td><td className="num">{v.tried}</td><td className="num">{v.approved}</td><td className="num">{v.merged}</td>
+          <td><div className="rate"><div className="meter" role="meter" aria-valuenow={Math.round(v.weight * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={`${v.name} estimate`}><div style={{ width: `${Math.min(100, v.weight * 200)}%`, background: i === 0 ? 'var(--good)' : undefined }} /></div><span className="num">{Math.round(v.weight * 100)}%</span></div></td></tr>)}
+      </tbody></table> : <div className="empty">Category estimates appear after the next discovery run.</div>}
     </section>
   );
 }
@@ -252,7 +268,7 @@ function Coders({ st }) {
 function Spend({ runs, setTip }) {
   const data = runs.filter(r => r.claude);
   const total = data.reduce((a, r) => a + r.claude.cost, 0);
-  if (!data.length) return <section className="panel span-5"><h2>Claude spend</h2><div className="empty">No Claude sessions yet.</div></section>;
+  if (!data.length) return <section className="panel span-5"><h2>Claude usage</h2><div className="empty">No Claude sessions yet.</div></section>;
   const W = 520, H = 200, P = { l: 44, r: 6, t: 10, b: 26 };
   const max = Math.max(0.5, ...data.map(d => d.claude.cost)) * 1.12;
   const step = (W - P.l - P.r) / data.length, bw = Math.max(4, Math.min(26, step - 3));
@@ -260,7 +276,7 @@ function Spend({ runs, setTip }) {
   const ticks = [0, max / 2, max];
   return (
     <section className="panel span-5" aria-labelledby="spend-h">
-      <h2 id="spend-h">Claude spend <span className="meta">{money(total)} over {data.length} sessions</span></h2>
+      <h2 id="spend-h">Claude usage <span className="meta">{data.length} sessions · {money(total)} at API prices, covered by your plan</span></h2>
       <div className="chart">
         <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Claude cost per session, total ${money(total)}`}>
           {ticks.map(t => <g key={t}><line className="grid-line" x1={P.l} x2={W - P.r} y1={y(t)} y2={y(t)} /><text className="axis" x={P.l - 8} y={y(t) + 4} textAnchor="end">{money(t)}</text></g>)}
@@ -355,6 +371,7 @@ function Dashboard() {
           <div className="span-5" style={{ display: 'grid', gap: 20, alignContent: 'start' }}>
             <Prs st={st} />
             <Coders st={st} />
+            <Categories st={st} />
           </div>
           <Runs runs={st.runs} />
           <Spend runs={st.runs} setTip={setTip} />
