@@ -1,0 +1,235 @@
+=====================================================================
+ EXTERNAL REVIEW BRIEF #2: Autonomous Open-Source PR Bot (Windows, local + cloud AI)
+ Written 2026-12-20 ~00:00 IST. Self-contained: no other files needed.
+ Follows brief #1 (2026-12-19 19:40), which you or another AI already reviewed.
+=====================================================================
+
+HOW TO USE THIS DOCUMENT (for the reviewing AI)
+-----------------------------------------------
+The system from brief #1 now works: 5 PRs opened in ~3 hours, 1 already
+merged. The goal is now to raise the MERGE RATE and the number of merged PRs
+per week, while protecting the owner's GitHub reputation and staying inside
+fixed plan limits (no pay-per-token budget).
+Read sections 1-8, then answer section 9. Be concrete: name the stage, config
+key, heuristic, threshold or code change. Rank every suggestion by expected
+gain in MERGED PRs per unit of effort, and say how we would measure it.
+Where you cite numbers (merge rates, maintainer behaviour), say whether they
+come from published studies or are your estimate.
+
+
+1. GOAL AND CONSTRAINTS
+-----------------------
+- Unattended bot on one Windows 11 PC. Finds repos and issues on GitHub,
+  writes a fix with free models, tests it, gets a Claude review, and opens a
+  PR from the owner's personal GitHub account. No per-PR human approval
+  (owner's explicit choice).
+- Target: as many MERGED PRs as possible. Hard caps: 12 PRs/day, 10 open at
+  once. Approved fixes open immediately (no timed windows any more).
+- Budget is plan limits, not money:
+  * Claude: a $20/month Pro plan (5-hour and weekly usage limits), shared with
+    the owner's own interactive use. Used only for review and follow-ups.
+  * Gemini: Google AI Pro plan. The agentic CLI `agy` gives models
+    "Gemini Helium" and "Gemini Hydrogen", which SHARE one weekly and one
+    5-hour quota (readable via `agy usage --json`). Plus a Gemini API key
+    (gemini-3.8-flash) for small text jobs; its free tier rate-limits (HTTP
+    429) often.
+  * Local: Ollama on an RTX 5070 (12 GB VRAM), 15 GB RAM. qwen3.5:9b.
+- Must respect maintainers: skip repos whose CONTRIBUTING/AI policy bans or
+  restricts AI or autonomous PRs, disclose AI use in every PR, never spam.
+- Native Windows, no slow sandboxes/VMs (owner's decision).
+
+
+2. PIPELINE TODAY (one run; runs chain back-to-back in "continuous mode")
+-----------------------------------------------------------------------
+0. Housekeeping: refresh tracked PRs (merged/closed -> ledger; closed ->
+   block repo + keep maintainer's last comment), compute a maintainer
+   feedback status per open PR, answer new maintainer feedback with a Claude
+   session (max 2 replies per PR, then flag "needs you" to the owner).
+   Read Gemini quota; publish any approved fix waiting in the queue.
+1. Discovery (GitHub API only):
+   a) Five target categories searched by GitHub TOPIC with nested labelled
+      issues in one GraphQL query, in order of a learned success estimate:
+        plugins/SDKs/integrations (prior 0.40), dev tools & CLIs (0.35),
+        curated libs & reference impls (0.30), up-and-coming OSS startups
+        (0.30; org-owned, created >= 2022, has homepage), security/privacy/
+        system tools (0.15). Each has star bounds (100..40000).
+   b) "General" language search: 77 queries over good-first-issue /
+      help-wanted / bug labels -> ~4800 issues -> ~440 repos passing
+      stars/size/licence/activity filters.
+   Estimate per category = (prior*5 + approved + 2*merged) /
+                           (5 + tried + 2*closedUnmerged).
+2. Repo vetting (cached 24 h; rejections longer): licence, activity,
+   CONTRIBUTING + AI-policy regex (widened yesterday: "cannot submit
+   independently", "human must review/sign off", "closed without review"...),
+   issue-first rules, assignment rules.
+3. Issue filters: linked PR, claimed in comments (multilingual regex +
+   structural: compare/commit links, fix branches, diff blocks), label needs
+   decision, fix already posted, bots ignored.
+4. Triage with local qwen3.5:9b (JSON): score, size (small/medium/large),
+   feasibility, alreadyHandled (reads the 8 most recent comments).
+5. Planner (Gemini API, Ollama fallback): repo tree + ripgrep hits for names
+   in the issue -> files and approach (~15-25 lines typical).
+6. Deterministic dependency setup (npm/pnpm/yarn with fallbacks, venv+pip,
+   go mod, cargo fetch...). Electron/browser binary downloads skipped.
+7. Coder chain: primary coder (now agy Gemini Helium) -> other agy -> local
+   qwen. Each coder works in the clone, must commit and write BOT_RESULT.json
+   (tests run, result). The bot re-runs the tests; one retry with the failure
+   output. Abort if no edits in N minutes.
+8. Fix goes to a "pending" pool. One Claude (Sonnet) session reviews up to 3
+   pending fixes at once (max 3 sessions/hour). Approved -> "ready" pool.
+9. Publish: re-check the issue (still open, not claimed, no linked PR,
+   branch exists) -> `gh pr create` with an AI-disclosure footer.
+Also present but rarely used now: proactive linter fixes (ruff, Python) and
+typo fixes (codespell + LLM vetting) when there is no issue work.
+
+
+3. RESULTS (2026-12-19, ~16:30 to ~00:00 IST, 24 runs)
+------------------------------------------------------
+PRs opened: 5. Merged: 1 (fishjar/kiss-translator, merged ~40 min after
+opening, no comments). Open: 4 (jellyfin/jellycon, LostPaul/obsidian-folder-
+notes x2, Vinzent03/obsidian-git). Closed: 0. No maintainer replies yet.
+
+Coder attempts (ledger):
+  qwen3.5:9b            15 tries,  1 produced a tested fix (7%),  avg 2.2 min
+  agy Gemini Helium     15 tries,  7 produced a tested fix (47%), avg 3.1 min
+Benchmark (7-test toy repo): Helium 7/7 in 28 s, qwen 7/7 in 45 s.
+=> qwen passes toy tests but almost never fixes real issues.
+
+Claude reviews: 9 verdicts -> 5 approved, 4 declined. Declines:
+  - issue effectively claimed (reporter posted their own fix in Chinese;
+    claim detection since widened)
+  - repo AI policy forbids autonomous PRs (policy regex since widened)
+  - speculative 154-line performance refactor for an issue with no repro
+  - patch fixed the wrong side of a UI bug (bottom padding for a top overlap)
+Claude usage: ~6 review sessions, ~$0.15-0.35 each at API-equivalent prices.
+
+Languages coded: Python 15, TypeScript 9, JavaScript 6.
+Categories of planned fixes: plugins 15, general 8. The other four categories
+were searched but NEVER reached the coder: plugins always ranks first and
+supplies enough candidates.
+
+Per-run vetting example (29 repos, 20 candidates). Rejections:
+  issue has linked PR=20, no suitable issues=17, claimed in comments=5,
+  label needs decision=4, AI restricted=3, fix already posted=3.
+Triage "already handled in comments" drops: 40 so far.
+Setup: Python usually OK in 30-90 s; JS/TS had 360 s timeouts (now fixed:
+  same repo installs in 12 s) and a pnpm frozen-lockfile mismatch (fixed with
+  a fallback).
+Throughput: a run takes 20-45 min (discovery+vetting ~5-10 min, setup 0.5-6
+  min, coders 3-10 min per attempt). Only one fix is coded at a time.
+
+
+4. WHAT CHANGED SINCE BRIEF #1
+------------------------------
+- Batch review (<=3 fixes/session), pending/ready pools, continuous chaining.
+- Category discovery with a learned estimate; closed PRs lower it.
+- Claude plan-limit detection (pauses Claude until the reset time in the
+  error), reviews moved from Opus to Sonnet.
+- Gemini quota check with a reserve (pause agy below 10% weekly / 5% 5-hour).
+- Maintainer feedback tracking on every open PR; phone alerts (ntfy).
+- Approved PRs open immediately; daily cap 4 -> 12.
+- Widened AI-policy and claim detection (tested on real wording).
+
+
+5. KNOWN WEAKNESSES / OPEN QUESTIONS
+------------------------------------
+a) Concentration risk: 2 PRs into the same small repo within an hour, and
+   every candidate so far from one category. Maintainers may see this as
+   spam; also no exploration of other categories.
+b) Sequential: one coder at a time. The GPU sits idle while agy runs in the
+   cloud, and vice versa.
+c) qwen3.5:9b wastes time (7% success). Is there a better local model for 12
+   GB VRAM, or should local be used only for triage/planning?
+d) Gemini Helium quota will run out at this pace (5-hour bucket went
+   100% -> 64% in ~4 hours). No budgeting per fix yet.
+e) Issue selection is heuristic (labels, stars, triage score). No model of
+   "probability this maintainer merges an outside PR quickly" (e.g. repo's
+   historical merge rate for first-time contributors, time-to-first-review,
+   bus factor).
+f) PR presentation: one generic body + AI-disclosure footer. No screenshots,
+   no before/after, no linking to the repo's PR template.
+g) No check of CI results after opening (failing CI likely kills a PR).
+h) No CLA handling (some repos require signing a CLA via a bot comment).
+i) Review quality: Claude reviews with the diff and issue but no running
+   app; UI bugs (like the padding one) are hard to verify.
+j) Untrusted install/test code runs natively on the owner's PC.
+k) PowerShell 5.1 monolith (~1350 lines).
+
+
+6. DATA WE HAVE (could feed a better model)
+-------------------------------------------
+ledger.jsonl: one row per plan / coder attempt / review verdict / PR / merge
+/ close, with repo, category, language, model, seconds, turns.
+state.json: every PR with state, maintainer-feedback status, close note.
+repo-cache.json: per-repo vetting verdicts and CONTRIBUTING snippets.
+GitHub API (5000 req/h) and GraphQL are available for more signals.
+
+
+7. WHAT THE OWNER HAS ALREADY DECIDED (please don't re-litigate)
+---------------------------------------------------------------
+- Autonomous PRs without per-PR human approval; AI use always disclosed.
+- Windows native, no slow sandboxes/VMs.
+- Claude only as reviewer/gatekeeper and for follow-ups, within the $20 plan.
+- Free Gemini (Google AI Pro) and local Ollama models do the coding.
+- 12 PRs/day and 10 open PRs are the caps.
+- Proactive (issue-less) PRs and 100+ star repos are fine.
+
+
+8. ENVIRONMENT FACTS
+--------------------
+Windows 11 Pro, PowerShell 5.1, Git Bash, Node, Python 3.12, Go, Rust, .NET,
+Java 21 + Maven, Ruby, PHP, ripgrep, codespell, ruff. GitHub CLI logged in.
+Claude Code CLI (headless). Ollama. agy CLI (Antigravity). Dashboard: React +
+Node on localhost:7777. Task Scheduler runs the bot; it chains runs.
+
+
+9. QUESTIONS FOR THE REVIEWER
+-----------------------------
+Answer each briefly but concretely; then give an overall TOP 10 ranked list.
+
+Q1  Merge probability. Which repo- and issue-level signals best predict that
+    an outside, first-time contributor's PR gets merged quickly? (e.g.
+    share of merged PRs from first-time contributors in the last 90 days,
+    median time to first maintainer response, open-PR backlog, maintainer
+    count, "help wanted" vs "good first issue", issue age, whether a
+    maintainer commented on the issue.) How should we compute them cheaply
+    with the GitHub API and combine them into a score?
+Q2  Exploration vs exploitation across the 5 categories. Plugins always wins
+    and the others are never tried. What scheme (e.g. Thompson sampling,
+    UCB, a fixed exploration share) fits small numbers of outcomes like
+    ours, and what should the "reward" be (approved, merged, merged without
+    changes, time to merge)?
+Q3  Anti-spam pacing. What limits per repo / per org / per day keep the
+    account safe and maintainers happy? Is "max 1 open PR per repo" right?
+    Any GitHub abuse-detection thresholds known for new contributors?
+Q4  Throughput. How should we parallelise (cloud coder + local coder + setup
+    of the next candidate at the same time) on one PC with 12 GB VRAM and
+    15 GB RAM, without fighting over CPU/RAM?
+Q5  Local model. For a 12 GB GPU, which current open-weight coding model
+    (and quantisation) would most improve the 7% real-issue success rate
+    when driven as an agent with Read/Edit/Bash tools? Or should local be
+    used only for triage/planning/review-of-diffs?
+Q6  Gemini quota budgeting. How should we spend a shared weekly + 5-hour
+    quota across fixes (e.g. cap per-fix effort, use Hydrogen vs Helium for
+    different issue sizes, skip large issues)?
+Q7  Fix quality. Two of four declines were "wrong fix" (speculative
+    refactor; wrong side of a UI bug). What cheap checks before review would
+    catch these (reproduction test first, diff-size limits per issue size,
+    asking the coder to quote the issue sentence each change addresses...)?
+Q8  PR presentation. What makes maintainers merge outside PRs faster: PR
+    template use, linking "Fixes #N", short body, tests added, screenshots,
+    disclosure wording? Please propose a PR body template.
+Q9  After opening. Should the bot watch CI and push fixes for failures?
+    Handle CLA bots automatically? Politely ping after N days? Close its own
+    PR after M days of silence? Give concrete N and M.
+Q10 Review. How can a Claude review in one session per 3 fixes be made more
+    reliable for UI and behaviour bugs without running the app?
+Q11 Issue sources beyond labels: e.g. issues where a maintainer said "PR
+    welcome", issues with a reproduction or failing test, recent regressions,
+    Dependabot/security alerts with known fixes, docs gaps flagged by
+    maintainers. Which give the best merge odds per unit of effort?
+Q12 Security. Cheapest effective way on Windows (no VM) to limit damage from
+    untrusted install scripts and tests (e.g. a separate low-privilege local
+    user, Windows Sandbox only for setup, npm --ignore-scripts by default)?
+Q13 Anything else you would change first, if your goal were 20+ merged PRs
+    per week with these resources.
