@@ -15,7 +15,7 @@ Windows (IST): 19:00â€“00:00, 00:00â€“05:00, 05:00â€“10:00, 10:00
    file; any AI-restricting wording in CONTRIBUTING / AI_POLICY / CODE_OF_CONDUCT excludes it. Issues must be
    unassigned, 3â€“365 days old, â‰¤6 comments, not attempted before, and have no open/merged linked PR (GraphQL timeline).
 6. **Local triage (Ollama, no Anthropic tokens)** â€” local model rates clarity/size/needs-decision; top 5 (max 2 per repo) go to Claude.
-7. **Local coder (free)** â€” the script forks, clones and branches; then `qwen3.5:9b` (fallback `gemma4:12b`) runs inside
+7. **Local coder (free)** â€” the script forks, clones and branches; then `mimo-v2.6:9b` (fallback `gemma4:12b`) runs inside
    the Claude Code harness pointed at Ollama (`--bare`, `ANTHROPIC_BASE_URL=http://localhost:11434`), sets up a venv,
    fixes the issue, runs tests and commits. Up to 2 candidates. It cannot push or use `gh`.
 8. **Claude reviewer** â€” only if the local model produced a tested commit: re-checks claims/linked PRs/AI policy,
@@ -92,7 +92,7 @@ http://localhost:7777 â€” started at logon by the `ClaudeOssBotDashboard` t
 `dashboard\src`, rebuild with `npx vite build`). Pop-up window: `msedge --app=http://localhost:7777/`.
 
 ## Local models (Ollama)
-`qwen3.5:9b` (coder + triage) and `gemma4:12b` (fallback coder). Ollama env: `OLLAMA_CONTEXT_LENGTH=32768`,
+`mimo-v2.6:9b` (coder + triage; won the real-issue replay, see `bench/replay.ps1`) and `gemma4:12b` (fallback coder). Ollama env: `OLLAMA_CONTEXT_LENGTH=32768`,
 `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`. Benchmark: `bench\bench.ps1` (results in `bench\results.json`).
 
 ## Commands
