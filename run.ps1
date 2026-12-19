@@ -3,7 +3,7 @@
 #   -DryRun     : discovery + local triage only, no Claude, no PR
 #   -Force      : ignore the "already done this window" check (still never 2 PRs in one window)
 #   -Prefetch   : discovery + triage only, saved to queue.json for the next real run (run hourly at :35)
-param([switch]$DryRun, [switch]$Force, [switch]$Prefetch)
+param([switch]$DryRun, [switch]$Force, [switch]$Prefetch, [int]$Chain = 0)   # -Chain: follow-up attempt started by a run whose fix was declined
 if ($Prefetch) { $DryRun = [switch]$true }
 
 $ErrorActionPreference = 'Stop'
@@ -434,7 +434,8 @@ function Expand-Template([string]$name, [hashtable]$vars) {
 
 # ---------- single-instance lock ----------
 $mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
-if (-not $mutex.WaitOne(0)) { Write-Log 'Another run is in progress; exiting.'; exit 0 }
+# a chained attempt waits for the run that started it to release the lock
+if (-not $mutex.WaitOne($(if ($Chain -gt 0) { 300000 } else { 0 }))) { Write-Log 'Another run is in progress; exiting.'; exit 0 }
 
 try {
   $now = Get-Ist
@@ -1039,7 +1040,15 @@ try {
   if ($res.status -ne 'ready') {
     Write-Log "No PR this window: $($res.reason)"
     foreach ($sk in @($res.skipped)) { if ($sk.repo) { $state.attemptedIssues = @($state.attemptedIssues) + "$($sk.repo)#$($sk.issue)" } }
-    Set-WindowOutcome $state $win 'none' ([string]$res.reason); exit 0
+    if ($localOk -and $localOk.cand.issue) { $state.attemptedIssues = @($state.attemptedIssues) + "$($localOk.cand.repo)#$($localOk.cand.issue)" }
+    Set-WindowOutcome $state $win 'none' ([string]$res.reason)
+    # a declined fix costs only the review: if the window has time left, try the next candidate now instead of idling until the next hour
+    $left = ($win.End - (Get-Ist)).TotalMinutes
+    if (-not $DryRun -and ($Chain + 1) -lt [int]$cfg.maxRunsPerWindow -and $left -ge [int]$cfg.chainMinMinutesLeft) {
+      Write-Log "Starting the next attempt now (attempt $($Chain + 2) of $($cfg.maxRunsPerWindow) this window, $([int]$left) min left)."
+      Start-Process powershell.exe -WindowStyle Hidden -WorkingDirectory $Bot -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $Bot 'run.ps1')`"", '-Force', '-Chain', ($Chain + 1)) | Out-Null
+    }
+    exit 0
   }
 
   # ---------- deterministic validation before any outward action ----------
