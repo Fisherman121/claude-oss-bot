@@ -7,7 +7,7 @@ if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
   'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
-  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy'
+  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -106,6 +106,43 @@ try {
     'Let me take a look', 'This reproduces on 2.3 as well.', 'Feel free to pick this up!'
   foreach ($c in $claims) { Assert "claim: '$c'" (Test-ClaimText $c) }
   foreach ($c in $notClaims) { Assert "not a claim: '$c'" (-not (Test-ClaimText $c)) }
+
+  # --- issue-picker risk (cases from fixes declined or refused on 2026-12-20) ---
+  $r = Get-IssueRisk 'compare: stacked lines cannot be compared' 'This stays open until apexcharts/apexcharts.js#5482 is released.' '' $null
+  Assert 'risk: blocked until an upstream release' ($r.delta -le -8) $r.why
+  $r = Get-IssueRisk '[Feature request]: add some image examples' 'Some actions may not be described in words.' '' $null
+  Assert 'risk: feature-request title' ($r.why -match 'feature') $r.why
+  $r2 = Get-IssueRisk '[Feature request]: add some image examples' 'x' '' $null $true
+  Assert 'risk: maintainer-wanted feature is penalised less' ($r2.delta -gt $r.delta) "$($r2.delta) vs $($r.delta)"
+  $r = Get-IssueRisk 'Quake Terminal will not launch on Fedora Silverblue GNOME 49' 'It times out on startup.' '' $null
+  Assert 'risk: environment-only bug with no trace' ($r.why -match 'environment') $r.why
+  $r = Get-IssueRisk 'Crash on macOS when saving' "Traceback (most recent call last):`n  File x.py`nValueError: bad" '' $null
+  Assert 'risk: environment bug with a trace is not penalised' ($r.why -notmatch 'environment') $r.why
+  $r = Get-IssueRisk 'Some rules should be set to warn' 'Perhaps not all rules should be set to error.' '' $null
+  Assert 'risk: tentative ask' ($r.why -match 'tentative') $r.why
+  $r = Get-IssueRisk 'parse() drops the last field' 'Steps to reproduce: call parse("a,b"). Expected output: 2 fields.' '' $null
+  Assert 'risk: plain reproducible bug is clean' ($r.delta -eq 0 -and -not $r.drop) $r.why
+  $r = Get-IssueRisk 'How do I configure X?' '' '' ([pscustomobject]@{ kind = 'question' })
+  Assert 'risk: triage question is dropped' ([bool]$r.drop)
+  $r = Get-IssueRisk 'Bug' '' '' ([pscustomobject]@{ kind = 'bug'; reproducible = 'false'; blockedExternally = $false; testableOffline = $false })
+  Assert 'risk: triage no-repro + untestable (string false accepted)' ($r.delta -eq -9) "$($r.delta) $($r.why)"
+  $r = Get-IssueRisk 'Bug' '' '' ([pscustomobject]@{ kind = 'bug'; reproducible = $true; testableOffline = $true })
+  Assert 'risk: triage testable bug gets a bonus' ($r.delta -eq 2) "$($r.delta)"
+  $lf = Join-Path $Bot 'ledger-risk.jsonl'; $at = (Get-Ist).ToString('s'); $old = (Get-Ist).AddDays(-30).ToString('s')
+  [IO.File]::WriteAllText($lf, (@(
+    "{`"ev`":`"review`",`"kind`":`"issue`",`"status`":`"none`",`"repo`":`"a/x`",`"at`":`"$at`"}",
+    "{`"ev`":`"review`",`"kind`":`"issue`",`"status`":`"none`",`"repo`":`"a/x`",`"at`":`"$at`"}",
+    "{`"ev`":`"review`",`"kind`":`"issue`",`"status`":`"none`",`"repo`":`"a/x`",`"at`":`"$at`"}",
+    "{`"ev`":`"coder_refused`",`"repo`":`"b/y`",`"at`":`"$at`"}",
+    "{`"ev`":`"review`",`"kind`":`"issue`",`"status`":`"ready`",`"repo`":`"c/z`",`"at`":`"$at`"}",
+    "{`"ev`":`"review`",`"kind`":`"issue`",`"status`":`"gate`",`"repo`":`"c/z`",`"at`":`"$at`"}",
+    "{`"ev`":`"review`",`"kind`":`"issue`",`"status`":`"none`",`"repo`":`"d/w`",`"at`":`"$old`"}",
+    'not json') -join "`n"), $utf8)
+  $rp = Get-RepoFailPenalty $lf
+  Assert 'repo penalty: capped at 8' ($rp['a/x'] -eq 8) "$($rp['a/x'])"
+  Assert 'repo penalty: coder refusal counts' ($rp['b/y'] -eq 3) "$($rp['b/y'])"
+  Assert 'repo penalty: approvals and gate failures do not count' (-not $rp.ContainsKey('c/z'))
+  Assert 'repo penalty: old declines expire' (-not $rp.ContainsKey('d/w'))
   Assert 'invite: PRs welcome' (Test-InviteText 'Good catch - PRs welcome!')
   Assert 'invite: plain comment is not one' (-not (Test-InviteText 'I see this too.'))
   # atomic writes keep a backup of the previous file
