@@ -350,12 +350,12 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
     $looping = [bool]$cfg.selfLoopUntilEmpty -and -not $Issue -and -not $Audit
     if ($looping) {
       $quotaStop = @($status.tasks | Where-Object { $_.coder -and $_.state -eq 'skipped' }).Count -gt 0
-      if ($quotaStop) { Write-Log 'Self-work: loop stopped: Gemini quota reserve reached.' }
+      if ($quotaStop) { Write-Log 'Self-work: loop stopped: Gemini quota reserve reached.'; $script:startOss = $true }
       elseif ($remaining -gt $issues.Count) {
         $psx = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
         Start-Process -FilePath "$env:WINDIR\System32\conhost.exe" -ArgumentList "--headless `"$psx`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Bot 'self-work.ps1')`" -WaitMinutes 120" -WorkingDirectory $Bot
         Write-Log "Self-work: $($remaining - $issues.Count) backlog issue(s) left; the next run starts when this one ends." }
-      else { Write-Log 'Self-work: loop done: no backlog issue without a PR is left.' }
+      else { Write-Log 'Self-work: loop done: no backlog issue without a PR is left.'; $script:startOss = $true }
     }
     # backlog empty: hunt for bugs next (a new process that waits for this one to release the lock)
     $qa = if (-not $Issue -and $cfg.selfAuditWhenIdle) { Get-AgyQuota } else { $null }
@@ -381,4 +381,6 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
   $script:liveRole = $null
   $status.active = $false; Save-Status
   $mutex.ReleaseMutex()
+  # the loop is over: start an OSS run now instead of waiting up to an hour for its next scheduled start
+  if ($script:startOss) { try { Start-ScheduledTask -TaskName ClaudeOssBot; Write-Log 'Self-work: OSS run started.' } catch { Write-Log "Self-work: could not start the OSS run: $($_.Exception.Message)" } }
 }
