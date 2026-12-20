@@ -169,7 +169,7 @@
     "maxBacklog": 6,
     "readyMaxAgeHours": 24,
     "pendingMaxAgeHours": 96,
-    "agyReserveWeeklyPct": 5,
+    "agyReserveWeeklyPct": 30,
     "agyReserveShortPct": 1,
     "agyDailyMaxPct": 20,
     "primaryCoder": "mimo-v2.6:9b",
