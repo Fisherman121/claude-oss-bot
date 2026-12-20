@@ -172,7 +172,7 @@
     "pendingMaxAgeHours": 96,
     "agyReserveWeeklyPct": 30,
     "agyReserveShortPct": 1,
-    "agyDailyMaxPct": 20,
+    "agyDailyMaxPct": 0,
     "primaryCoder": "agy:Gemini Helium (High)",
     "coders": [
         "mimo-v2.6:9b",
