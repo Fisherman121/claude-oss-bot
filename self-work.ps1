@@ -240,7 +240,7 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
         Set-Task $t @{ state = 'checking' }; Set-Phase "#${n}: running tests/check.ps1 (revisit)"
         $preChk = Invoke-Checks $wt
         $feedback = "## Feedback on your previous attempt (revisit fix round - fix this, keep what was right)`n$(if ($RevBody) { "Previous Helium review:`n$RevBody`n`n" })Fresh tests/check.ps1 ($(if ($preChk.ok) { 'pass' } else { 'FAIL' })):`n``````n$(Get-Tail $preChk.text 30)`n``````"
-        Set-Task $t @{ state = 'coding' }; Set-Phase "#$n $($iss.title): $coder is revisiting"
+        Set-Task $t @{ state = 'coding'; checks = $(if ($preChk.ok) { 'pass' } else { 'fail' }) }; Set-Phase "#$n $($iss.title): $coder is revisiting"
       }
       while ($true) {
         # --- code ---
@@ -307,7 +307,7 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
         $cf = Join-Path $RunDir "review-comment-$n-$round.md"
         [IO.File]::WriteAllText($cf, "**Helium review$(if ($Revisit) { ' (revisit)' } elseif ($round) { " (round $($round + 1))" }): $(if ($verdict -eq 'approve') { 'approve' } elseif ($verdict -eq 'changes') { 'changes requested' } else { 'no verdict' })**$(if ($review.risk) { " · risk $($review.risk)" }) · checks $(if ($chk.ok) { 'pass' } else { 'fail' })`n`n$([string]$review.summary)`n`n$issuesTxt$(if ($prot) { "`n`n:warning: $prot" })", $utf8)
         $null = Invoke-Gh pr comment $pr --body-file $cf
-        Add-Ledger @{ ev = 'self_task'; issue = $n; pr = $pr; coder = $coder; reviewer = [string]$cfg.selfReviewer; round = $round; checks = [bool]$chk.ok; verdict = $verdict; risk = [string]$review.risk; q5h = $script:agyCost['5h']; qWeek = $script:agyCost['weekly'] }
+        if (-not $Revisit) { Add-Ledger @{ ev = 'self_task'; issue = $n; pr = $pr; coder = $coder; reviewer = [string]$cfg.selfReviewer; round = $round; checks = [bool]$chk.ok; verdict = $verdict; risk = [string]$review.risk; q5h = $script:agyCost['5h']; qWeek = $script:agyCost['weekly'] } }
         Set-Task $t @{ verdict = $verdict; risk = [string]$review.risk; review = [string]$review.summary; round = $round; protected = $prot }
 
         if ($verdict -eq 'approve' -or $round -ge $maxRounds) { break }
@@ -321,7 +321,7 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
         $null = Invoke-Gh pr edit $pr --add-label $(if ($Revisit) { "$lab,revisited" } else { $lab }) --remove-label $rm
         if ($Revisit) { Add-Ledger @{ ev = 'self_revisit'; issue = $n; pr = $pr; coder = $coder; reviewer = [string]$cfg.selfReviewer; checks = ($t.checks -eq 'pass'); verdict = [string]$t.verdict; risk = [string]$t.risk; q5h = $script:agyCost['5h']; qWeek = $script:agyCost['weekly'] } }
       }
-      if ($t.state -notin @('failed', 'skipped')) { Set-Task $t @{ state = 'done' } }
+      if ($t.state -notin @('failed', 'skipped') -and -not ($Revisit -and $t.state -eq 'reviewed')) { Set-Task $t @{ state = 'done' } }
       if ($pr -and $lab -eq 'helium-approved' -and $cfg.selfMergeImmediately -and -not $t.dummy) { Set-Phase "#${n}: Claude is reviewing the approved PR now"; . $mergePass }
   }
   if (-not $Morning) {
@@ -331,7 +331,7 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
     $revisitMax = if ($null -ne $cfg.selfRevisitMax) { [int]$cfg.selfRevisitMax } else { 3 }
     $revisits = @()
     if (-not $Audit -and -not $Issue -and $revisitMax -gt 0) {
-      $rj = Invoke-GhJson pr list -R $Repo --state open --label self-work --label helium-changes --limit 50 --json 'number,title,labels,headRefName,url,author,isCrossRepository'
+      $rj = Invoke-GhJson pr list -R $Repo --state open --label self-work --label helium-changes --search 'sort:created-asc -label:revisited -label:dummy' --limit 50 --json 'number,title,labels,headRefName,url,author,isCrossRepository'
       # public repo: only owner-authored, non-cross-repo self/issue-N PRs without dummy or revisited
       $revisits = @(@($rj) | Where-Object {
         if (-not $_) { return $false }
@@ -345,11 +345,12 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
       $riss = Invoke-GhJson issue view $rn -R $Repo --json 'number,title,body,labels,author'
       if (-not $riss -or [string]$riss.author.login -ne $ghUser) { Write-Log "Self-work: skip revisit PR #$($p.number): issue #$rn missing or not authored by $ghUser"; continue }
       $cm = Invoke-GhJson pr view $p.url --json comments
+      if ($null -eq $cm) { Write-Log "Self-work: skip revisit PR #$($p.number): could not read PR comments"; continue }
       $rev = @(@($cm.comments) | Where-Object { $_ -and $_.author -and [string]$_.author.login -eq $ghUser -and ([string]$_.body).StartsWith('**Helium review') } | Select-Object -Last 1)
       $revBody = if ($rev.Count) { ([string]$rev[0].body).Trim() } else { '' }
       $rlabels = @($riss.labels | ForEach-Object { [string]$_.name })
       $rcoder = if ($rlabels -contains 'coder:local') { [string]$cfg.selfLocalCoder } else { [string]$cfg.selfCoder }
-      $rt = [ordered]@{ issue = $rn; title = [string]$p.title; pr = [string]$p.url; coder = $rcoder; dummy = $false; revisit = $true; state = 'queued' }
+      $rt = [ordered]@{ issue = $rn; title = [string]$p.title; pr = [string]$p.url; coder = $rcoder; dummy = ($rlabels -contains 'dummy'); revisit = $true; state = 'queued' }
       $status.tasks += $rt; Save-Status
       Invoke-SelfCycle $riss $rt "origin/$([string]$p.headRefName)" ([string]$p.url) $revBody -Revisit
     }
