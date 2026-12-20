@@ -6,7 +6,8 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
-const BOT = path.resolve(DIR, '..');
+const BOT_OVERRIDE = process.env.BOT_DIR ? path.resolve(process.env.BOT_DIR) : null;
+const BOT = BOT_OVERRIDE || path.resolve(DIR, '..');
 const PORT = Number(process.env.PORT || 7777);
 const read = (p, fb = null) => { try { return fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''); } catch { return fb; } };
 const json = (p, fb = null) => { try { return JSON.parse(read(p)); } catch { return fb; } };
@@ -307,10 +308,665 @@ function activity(n = 300) {
   return ev.filter(e => e.at).sort((a, b) => a.at.localeCompare(b.at)).slice(-n);
 }
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.woff': 'font/woff', '.svg': 'image/svg+xml', '.json': 'application/json' };
+/* ---------- Precinct / office view ---------- */
+const extractUrl = s => (String(s || '').match(/https:\/\/github\.com\/\S+?(?=[),.;\]"']*(?:\s|$))/) || [])[0] || null;
+const extractRepo = s => {
+  const str = String(s || '');
+  // Prefer explicit owner/repo#issue mentions first
+  const withIssue = str.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/);
+  if (withIssue) return { repo: withIssue[1], issue: +withIssue[2] };
+  const m = str.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?=\s|:|,|\)|;|\.|$)/);
+  if (!m) return { repo: null, issue: null };
+  const [owner, name] = m[1].split('/');
+  // Reject abbreviations (CLA/DCO, CI/CD, PR/MR, etc.) and common code/dir prefixes
+  if (/^[A-Z]{2,6}\/[A-Z]{2,6}$/.test(m[1])) return { repo: null, issue: null };
+  if (/^(http|https|logs|runs|work|Python|Go|TypeScript|Rust|JavaScript|Node|React|a|b|src|lib|pkg|cmd|app|doc|docs|test|tests|model|models|internal|tree|net|org|com|java|main|api|ui|cli|core|util|utils|config|bin|dist|build)$/i.test(owner)) return { repo: null, issue: null };
+  if (/^(java|ts|tsx|js|jsx|py|go|rs|md|json|yaml|yml|toml|txt|xml|css|html)$/i.test(name)) return { repo: null, issue: null };
+  return { repo: m[1], issue: null };
+};
+const extractRepoFromUrl = u => {
+  const m = String(u || '').match(/github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\/(\d+)/);
+  return m ? { repo: m[1], issue: +m[2] } : { repo: null, issue: null };
+};
+
+function parseBotEvent(line) {
+  const m = line.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) IST  (.*)$/);
+  if (!m) return null;
+  const at = m[1].replace(' ', 'T') + '+05:30';
+  const text = m[2].trim();
+  const url = extractUrl(text);
+  const urlRef = url ? extractRepoFromUrl(url) : { repo: null, issue: null };
+  const ref = urlRef.repo ? urlRef : extractRepo(text);
+  const mk = (type, station, extra = {}) => ({
+    at, type, station, text,
+    ...(ref.repo ? { repo: ref.repo } : {}),
+    ...(ref.issue != null ? { issue: ref.issue } : {}),
+    ...(url ? { url } : {}),
+    ...extra,
+  });
+  const mkNoRepo = (type, station, extra = {}) => ({
+    at, type, station, text,
+    ...(url ? { url } : {}),
+    ...extra,
+  });
+
+  if (/^=== Run /.test(text)) return mk('run_start', 'front-desk');
+  if (/^(Run done:|No fix this run:|No PR this window|Dry run finished|Three errors already|Bot paused until)/.test(text)) return mk('run_end', 'front-desk');
+  if (/^Another run is in progress/.test(text)) return mkNoRepo('log', 'front-desk');
+  if (/Starting the next run now/.test(text)) return mk('run_start', 'front-desk');
+  if (/^PR merged:/.test(text)) return mk('pr_merged', 'case-board');
+  if (/was closed but the maintainer applied/.test(text)) return mk('pr_applied', 'case-board');
+  if (/was closed unmerged|was closed by the bot itself|Closed stale PR/.test(text)) return mk('pr_closed', 'case-board');
+  if (/^PR opened:/.test(text)) return mk('pr_opened', 'mailroom');
+  if (/^Replied on /.test(text)) return mk('followup_reply', 'case-board');
+  if (/^Withdrew /.test(text)) return mk('withdraw', 'case-board');
+  if (/asks for a CLA\/DCO signature|needs you|may need you/i.test(text)) return mk('needs_you', 'case-board');
+  if (/^CI fix pushed|^CI fix:.*looking at/.test(text)) return mk('ci_fix', 'case-board');
+  if (/^CI fail/i.test(text)) return mk('ci_fail', 'case-board');
+  if (/^Claude plan limit reached|Review interrupted by the Claude plan limit/.test(text)) return mk('claude_paused', 'review');
+  if (/agy coders paused|below reserve, agy coders paused/.test(text)) return mk('agy_paused', 'server-closet');
+  if (/Gemini rate-limited|Gemini key \d+ rate-limited/.test(text)) return mk('gemini_rate_limited', 'briefing');
+  if (/^Expired:/.test(text)) return mk('expired', 'evidence');
+  if (/^ERROR:|timed out|gh pr create failed|push to fork failed|could not clone|Clone failed/.test(text)) return mk('error', /gh pr create/.test(text) ? 'mailroom' : /Clone failed|could not clone/.test(text) ? 'supply' : 'front-desk');
+  if (/^Review: approved |^Approved /.test(text)) return mk('approve', 'review');
+  if (/^Review: declined |^Declined:/.test(text)) return mk('decline', 'review');
+  if (/^Reviewer: Claude reviewing|^Claude fallback:/.test(text)) return mk('review_start', 'review');
+  if (/^Pre-review check rejected |^Validation failed, PR not opened:/.test(text)) return mk('gate_reject', 'sergeant');
+  if (/^Coder: .+ finished in /.test(text)) {
+    const ok = /ok=True/.test(text);
+    const st = /agy:|Helium/i.test(text) ? 'desk-helium' : 'desk-mimo';
+    return mk('coder_done', st, { ok });
+  }
+  if (/^Coder: tests (actually )?pass/.test(text)) return mk('test_pass', 'forensics');
+  if (/^Coder: tests fail/.test(text)) return mk('test_fail', 'forensics');
+  if (/retry done|retrying once|retrying .+ with/.test(text)) return mk('retry', /mimo|qwen|local/i.test(text) && !/agy|Helium/i.test(text) ? 'desk-mimo' : /agy|Helium/i.test(text) ? 'desk-helium' : 'forensics');
+  if (/working on |^Proactive: .+ fixing /.test(text)) {
+    const st = /agy:|Helium/i.test(text) ? 'desk-helium' : 'desk-mimo';
+    return mk('coding', st);
+  }
+  if (/^Local coder: preparing /.test(text)) {
+    const tm = text.match(/preparing\s+\S+\s+\((.+)\)\s*$/);
+    return mk('coding', 'supply', tm ? { title: tm[1].slice(0, 120) } : {});
+  }
+  if (/^Setup \(/.test(text)) {
+    const fail = /(\d+) failed/.exec(text);
+    const ok = /(\d+) ok/.exec(text);
+    return mk(fail && +fail[1] > 0 && (!ok || +ok[1] === 0) ? 'setup_fail' : 'setup_ok', 'supply');
+  }
+  if (/^Planner: not feasible/.test(text)) return mkNoRepo('plan_infeasible', 'briefing');
+  if (/^Planner: /.test(text)) return mkNoRepo('plan', 'briefing');
+  if (/^(Located code context:|Coder order )/.test(text)) return mkNoRepo('log', 'briefing');
+  if (/^Local triage:|^Triage:/.test(text)) return mk('triage', 'triage');
+  if (/^Vetted \d+ repos/.test(text)) return mkNoRepo('vet_reject', 'records');
+  if (/^Skip |^Repo pool:|^Queued fix .* dropped/.test(text)) return mk('vet_reject', 'records');
+  if (/^Global issue search:|^Repo-first fallback|^Issue sources:|^Category |^Repo pool by category|^Proactive: scanning|^Typo scan:|^Typo:|^Using prefetched queue|^Prefetch saved:|^No candidates/.test(text)) return mk('discovery', 'dispatch');
+  if (/^Queued for review:/.test(text)) return mk('queued', 'evidence');
+  if (/^Queues:|^Backlog full|^Daily PR cap|^Open-PR cap/.test(text)) return mk('log', /Daily PR cap|Open-PR cap/.test(text) ? 'mailroom' : 'evidence');
+  if (/^Gemini quota/.test(text)) return mk('log', 'server-closet');
+  if (/^Open bot PRs:|^Pinged /.test(text)) return mk('log', 'case-board');
+  return mk('log', 'front-desk');
+}
+
+function parseVettingCounts(line) {
+  const m = line && line.match(/Rejected:\s*(.+)$/);
+  if (!m) return null;
+  const counts = {};
+  for (const part of m[1].split(',')) {
+    const kv = part.trim().match(/^(.+?)=(\d+)$/);
+    if (kv) counts[kv[1].trim()] = +kv[2];
+  }
+  return Object.keys(counts).length ? counts : null;
+}
+
+function parseTriageTop(line) {
+  const m = line && line.match(/Top:\s*(.+)$/);
+  if (!m) return [];
+  return [...m[1].matchAll(/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\[(\d+(?:\.\d+)?)\]/g)]
+    .map(x => ({ repo: x[1], issue: +x[2], score: +x[3] }));
+}
+
+function parsePlannerFiles(line) {
+  const m = line && line.match(/^Planner:\s*(.+?)(?:\s*\(~(\d*)\s*lines\))?\.?$/);
+  if (!m || /not feasible/i.test(m[1])) return null;
+  const files = m[1].split(',').map(s => s.trim()).filter(Boolean).slice(0, 6);
+  return { files, estLines: m[2] ? +m[2] : null };
+}
+
+function parseDeclinedFixes(ledgerLines) {
+  const declined = [];
+  for (const l of ledgerLines) {
+    try {
+      const e = JSON.parse(l);
+      if ((e.ev === 'review' && e.status && e.status !== 'ready') || e.ev === 'gate') {
+        declined.push({
+          at: e.at,
+          repo: e.repo,
+          issue: e.issue || 0,
+          reason: e.reason || e.why || 'declined',
+          kind: e.ev,
+          model: e.model || null,
+        });
+      }
+    } catch { }
+  }
+  return declined.slice(-8).reverse();
+}
+
+function ledgerToEvents(ledgerLines) {
+  const out = [];
+  for (const l of ledgerLines) {
+    try {
+      const e = JSON.parse(l);
+      if (!e.at || e.source === 'replay') continue;
+      const at = /[Z+]\d*:?\d*$/.test(e.at) ? e.at : e.at + '+05:30';
+      const ref = e.repo ? { repo: e.repo, ...(e.issue ? { issue: +e.issue } : {}) } : {};
+      if (e.ev === 'pr_merged') out.push({ at, type: 'pr_merged', station: 'case-board', text: `PR merged: ${e.repo || ''}`, url: e.url, ...ref, _src: 'ledger' });
+      else if (e.ev === 'pr_closed') out.push({ at, type: 'pr_closed', station: 'case-board', text: `PR closed: ${e.repo || ''}`, url: e.url, ...ref, _src: 'ledger' });
+      else if (e.ev === 'pr_applied') out.push({ at, type: 'pr_applied', station: 'case-board', text: `Maintainer applied fix: ${e.repo || ''}`, url: e.url, ...ref, _src: 'ledger' });
+    } catch { }
+  }
+  return out;
+}
+
+const isRecent = (iso, ms = 15 * 60e3) => {
+  const t = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(t) && Date.now() - t < ms;
+};
+const safePool = name => {
+  const v = json(path.join(BOT, name + '.json'), []);
+  return (Array.isArray(v) ? v : [v]).filter(Boolean).map(x => ({
+    repo: x.repo || '',
+    issue: x.issue || 0,
+    title: x.title || '',
+    model: x.model || null,
+    at: x.at || null,
+    kind: x.kind || 'issue',
+  }));
+};
+
+async function office() {
+  const cfg = json(path.join(BOT, 'config.json'), {});
+  const state = json(path.join(BOT, 'state.json'), {});
+  const agy = json(path.join(BOT, 'logs', 'agy-usage.json'));
+  const claudeLim = json(path.join(BOT, 'logs', 'claude-limit.json'));
+  const pauseFile = json(path.join(BOT, 'logs', 'pause.json'));
+  const pauseActive = pauseFile && Number.isFinite(Date.parse(pauseFile.until)) && Date.parse(pauseFile.until) > Date.now() ? pauseFile : null;
+  const claudePausedUntil = claudeLim && Number.isFinite(Date.parse(claudeLim.until)) && Date.parse(claudeLim.until) > Date.now() ? claudeLim.until : null;
+
+  const [t, g, o, lv] = await Promise.all([task(), gpu(), ollama(), live()]);
+  const logLines = tail(path.join(BOT, 'logs', 'bot.log'), 400);
+  const ledgerLines = tail(path.join(BOT, 'ledger.jsonl'), 150);
+
+  // parse real (non-dry) log lines into events
+  const parsedLog = [];
+  let inDry = false;
+  for (const l of logLines) {
+    if (/=== Run /.test(l)) inDry = /\[dry run\]/.test(l);
+    if (inDry) continue;
+    const ev = parseBotEvent(l);
+    if (ev) parsedLog.push(ev);
+  }
+  const events = parsedLog.slice(-80);
+  const lastOf = (...types) => {
+    const set = new Set(types);
+    for (let i = parsedLog.length - 1; i >= 0; i--) if (set.has(parsedLog[i].type)) return parsedLog[i];
+    return null;
+  };
+  const lastForStation = st => {
+    for (let i = parsedLog.length - 1; i >= 0; i--) if (parsedLog[i].station === st) return parsedLog[i];
+    return null;
+  };
+
+  // Run state
+  const lastRunStart = lastOf('run_start');
+  const lastRunEnd = lastOf('run_end');
+  const chainLine = [...logLines].reverse().find(l => /Starting the next run now/.test(l));
+  const running = t?.state === 'Running' || (lastRunStart && (!lastRunEnd || lastRunStart.at > lastRunEnd.at) && isRecent(lastRunStart.at, 45 * 60e3));
+
+  // Gemini rate limit cooldown (10 min from log)
+  const gemLimEv = lastOf('gemini_rate_limited');
+  const geminiCoolMs = gemLimEv ? Date.parse(gemLimEv.at) + 10 * 60e3 : 0;
+  const geminiCoolUntil = geminiCoolMs > Date.now() ? new Date(geminiCoolMs).toISOString() : null;
+
+  // Queues & PRs
+  const pending = safePool('pending');
+  const ready = safePool('ready');
+  const declinedFixes = parseDeclinedFixes(ledgerLines);
+  const allPrs = (state.prs || []).map(p => ({
+    url: p.url,
+    repo: p.repo,
+    issue: p.issue || 0,
+    state: p.state || 'OPEN',
+    at: p.at,
+    ci: p.ci || null,
+    fb: p.fb || null,
+    pinged: p.pinged || null,
+    selfClosed: !!p.selfClosed,
+    closeNote: p.closeNote || null,
+    lastFbBy: p.lastFbBy || null,
+    lastFbAt: p.lastFbAt || null,
+  }));
+  const openPrs = allPrs.filter(p => p.state === 'OPEN').sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  const decidedPrs = allPrs.filter(p => p.state !== 'OPEN').sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 20);
+  const prs = [...openPrs, ...decidedPrs];
+  const needsYouPrs = openPrs.filter(p => p.fb === 'needs-you');
+  const ciFailPrs = openPrs.filter(p => p.ci === 'failing');
+  const todayIst = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
+  const prsToday = allPrs.filter(p => {
+    if (!p.at) return false;
+    const ms = Date.parse(p.at);
+    return Number.isFinite(ms) && new Date(ms + 5.5 * 3600e3).toISOString().slice(0, 10) === todayIst;
+  }).length;
+
+  // Reviews this hour
+  let reviewsHour = 0;
+  const hourAgo = new Date(Date.now() + 5.5 * 3600e3 - 3600e3).toISOString().slice(0, 19);
+  for (const l of ledgerLines) {
+    try { const e = JSON.parse(l); if (e.ev === 'review_session' && String(e.at) > hourAgo) reviewsHour++; } catch { }
+  }
+
+  // Live coding session
+  const s = lv?.session || null;
+  const rawSteps = lv?.steps || [];
+  const liveFiles = (lv?.work?.files || []).map(f => ({ path: f.file, add: f.add, del: f.del, untracked: !!f.untracked }));
+  const liveOut = {
+    model: s?.model || null,
+    role: s?.role || null,
+    repo: s?.repo || null,
+    active: !!s?.active,
+    started: s?.started || null,
+    updated: s?.updated || null,
+    steps: rawSteps.slice(-40).map(st => ({
+      at: st.at || null,
+      kind: st.kind,
+      name: st.name || null,
+      text: st.text || st.detail || '',
+      output: st.output ? clip(st.output, 600) : null,
+      error: !!st.error,
+    })),
+    files: liveFiles,
+    diff: lv?.work?.diff ? clip(lv.work.diff, 20000) : '',
+  };
+
+  // Meters
+  const buckets = agy?.buckets || [];
+  const weeklyB = buckets.find(b => b.window === 'weekly');
+  const h5B = buckets.find(b => b.window === '5h');
+  const agyPausedUntil = agy?.paused && agy?.until && Number.isFinite(Date.parse(agy.until)) && Date.parse(agy.until) > Date.now() ? agy.until : null;
+  const meters = {
+    heliumWeekly: Number.isFinite(weeklyB?.remaining) ? Math.round(weeklyB.remaining * 1000) / 10 : null,
+    helium5h: Number.isFinite(h5B?.remaining) ? Math.round(h5B.remaining * 1000) / 10 : null,
+    heliumPaused: !!agyPausedUntil,
+    heliumWhy: agy?.why || '',
+    heliumUntil: agyPausedUntil,
+    claudePausedUntil,
+    claudeReason: claudePausedUntil ? (claudeLim?.reason || 'plan limit') : '',
+    geminiCoolUntil,
+    gpu: g ? { name: g.name, util: g.util, temp: g.temp, usedMiB: g.usedMiB, totalMiB: g.totalMiB } : null,
+    ollama: { up: !!o?.up, version: o?.version || null, loaded: o?.loaded || [] },
+    prsToday,
+    maxPrsPerDay: cfg.maxPrsPerDay ?? 4,
+    openPrs: openPrs.length,
+    maxOpenBotPRs: cfg.maxOpenBotPRs ?? 10,
+    reviewsHour,
+    maxReviewsPerHour: cfg.maxReviewsPerHour ?? 3,
+    paused: pauseActive,
+  };
+
+  // Extract structured snippets for station cards
+  const lastVetLine = [...logLines].reverse().find(l => /Vetted \d+ repos.*Rejected:/.test(l));
+  const vetCounts = parseVettingCounts(lastVetLine);
+  const lastTriageLine = [...logLines].reverse().find(l => /Local triage:.*Top:/.test(l));
+  const triageTop = parseTriageTop(lastTriageLine);
+  const lastPlanEv = lastOf('plan', 'plan_infeasible');
+  const planInfo = lastPlanEv ? parsePlannerFiles(lastPlanEv.text) : null;
+  const lastSetupEv = lastOf('setup_ok', 'setup_fail');
+  const lastGateEv = lastOf('gate_reject');
+  const lastTestEv = lastOf('test_pass', 'test_fail');
+  const lastReviewEv = lastOf('review_start', 'approve', 'decline', 'claude_paused');
+  const lastErrEv = lastOf('error');
+
+  // Merge ledger PR decided events if missing from recent log tail
+  const ledgerEvs = ledgerToEvents(ledgerLines).filter(le => !events.some(e => e.type === le.type && e.url && e.url === le.url));
+  const mergedEvents = [...events, ...ledgerEvs.map(({ _src, ...rest }) => rest)]
+    .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+    .slice(-80);
+
+  // Format helper for IST HH:mm display
+  const fmtIstHm = iso => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return '';
+    return d.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }) + ' IST';
+  };
+  if (meters.gpu) meters.gpu.temp = Math.round(meters.gpu.temp);
+
+  // Coder active determination
+  const liveIsHelium = /helium|hydrogen|agy/i.test(liveOut.model || '');
+  const liveIsClaude = /claude/i.test(liveOut.model || '');
+  const liveCoderActive = liveOut.active && liveOut.role !== 'reviewer' && !liveIsClaude;
+  const mimoActive = liveCoderActive && !liveIsHelium;
+  const heliumActive = liveCoderActive && liveIsHelium;
+  const claudeActive = (liveOut.active && (liveOut.role === 'reviewer' || liveIsClaude)) || (running && lastReviewEv?.type === 'review_start' && isRecent(lastReviewEv.at, 10 * 60e3));
+
+  const newestEv = parsedLog.at(-1);
+  const activeStation = running && newestEv && isRecent(newestEv.at, 8 * 60e3) ? newestEv.station : null;
+  const lastErrIdx = lastErrEv ? parsedLog.lastIndexOf(lastErrEv) : -1;
+  const errorCleared = lastErrIdx >= 0 && parsedLog.slice(lastErrIdx + 1).some(e =>
+    ['approve', 'pr_opened', 'pr_merged', 'setup_ok', 'test_pass', 'coder_done', 'queued'].includes(e.type) &&
+    (e.type !== 'coder_done' || e.ok !== false)
+  );
+  const hasActiveError = !!(lastErrEv && isRecent(lastErrEv.at, 12 * 60e3) && !errorCleared);
+  const recentErrors = parsedLog.filter(e => e.type === 'error' || e.type === 'setup_fail' || e.type === 'ci_fail').slice(-6).reverse();
+  const lastCoderDoneEv = lastOf('coder_done');
+  const lastQueuedEv = lastOf('queued');
+  const lastPrOpenedEv = lastOf('pr_opened');
+  const lastPrMergedEv = [...mergedEvents].reverse().find(e => e.type === 'pr_merged') || null;
+  const lastDeclineEv = lastOf('decline', 'gate_reject');
+
+  // Enrich coder/planner task info with repo#issue and title from recent preparing/coding events
+  const lastPrepEv = [...parsedLog].reverse().find(e => e.type === 'coding' && e.station === 'supply' && e.repo);
+  const lastMimoCodingEv = [...parsedLog].reverse().find(e => e.type === 'coding' && e.station === 'desk-mimo' && e.repo);
+  const lastHeliumCodingEv = [...parsedLog].reverse().find(e => e.type === 'coding' && e.station === 'desk-helium' && e.repo);
+  const fmtTask = (repo, issue, title) => {
+    if (!repo) return null;
+    const base = `${repo}${issue != null ? '#' + issue : ''}`;
+    return title ? `${base} · ${title}` : base;
+  };
+  const coderTaskFor = (ev) => {
+    if (liveOut.repo && ev?.repo === liveOut.repo) {
+      const title = lastPrepEv?.repo === ev.repo && lastPrepEv?.issue === ev.issue ? lastPrepEv.title : null;
+      return fmtTask(ev.repo, ev.issue, title);
+    }
+    return liveOut.repo || fmtTask(ev?.repo, ev?.issue, null);
+  };
+  const lastCoderDoneRepo = (() => {
+    if (!lastCoderDoneEv) return null;
+    if (lastCoderDoneEv.repo) return { repo: lastCoderDoneEv.repo, issue: lastCoderDoneEv.issue ?? null };
+    const idx = parsedLog.lastIndexOf(lastCoderDoneEv);
+    for (let i = idx - 1; i >= 0; i--) {
+      const e = parsedLog[i];
+      if (e.type === 'coding' && e.station === lastCoderDoneEv.station && e.repo) {
+        return { repo: e.repo, issue: e.issue ?? null };
+      }
+    }
+    return null;
+  })();
+
+  const stDetail = (ev, fb) => ev ? ev.text.slice(0, 180) : fb;
+  const stations = [
+    {
+      id: 'front-desk', num: 1, name: 'Front Desk', room: 'office-day',
+      state: pauseActive ? 'warn' : running ? 'active' : hasActiveError ? 'error' : 'idle',
+      detail: pauseActive ? `Paused: ${pauseActive.why}` : running ? `Run active · ${stDetail(lastRunStart, 'running')}` : stDetail(lastRunEnd, 'Awaiting next shift'),
+      since: (running ? lastRunStart?.at : lastRunEnd?.at) || null,
+      counts: { runs: parsedLog.filter(e => e.type === 'run_start').length, chain: !!chainLine },
+    },
+    {
+      id: 'dispatch', num: 2, name: 'Dispatch', room: 'office-day',
+      state: activeStation === 'dispatch' ? 'active' : 'idle',
+      detail: stDetail(lastForStation('dispatch'), 'Scanning repositories for open issues'),
+      since: lastForStation('dispatch')?.at || null,
+      counts: { events: parsedLog.filter(e => e.type === 'discovery').length },
+    },
+    {
+      id: 'records', num: 3, name: 'Records', room: 'office-day',
+      state: activeStation === 'records' ? 'active' : vetCounts ? 'waiting' : 'idle',
+      detail: stDetail(lastForStation('records'), 'Policy, CLA & duplicate checks'),
+      since: lastForStation('records')?.at || null,
+      counts: vetCounts || {},
+    },
+    {
+      id: 'triage', num: 4, name: 'Triage Desk', room: 'office-day',
+      state: activeStation === 'triage' ? 'active' : triageTop.length ? 'waiting' : 'idle',
+      detail: triageTop.length ? `Top: ${triageTop.slice(0, 2).map(x => `${x.repo}#${x.issue} [${x.score}]`).join(', ')}` : stDetail(lastForStation('triage'), 'Scoring candidate issues'),
+      since: lastForStation('triage')?.at || null,
+      counts: { ranked: triageTop.length },
+      items: triageTop.slice(0, 5),
+    },
+    {
+      id: 'briefing', num: 5, name: 'Briefing Board', room: 'office-day',
+      state: geminiCoolUntil ? 'warn' : activeStation === 'briefing' ? 'active' : lastPlanEv?.type === 'plan_infeasible' ? 'warn' : 'idle',
+      detail: geminiCoolUntil ? `Rate-limited · local fallback until ${fmtIstHm(geminiCoolUntil)}` : planInfo ? `Targets: ${planInfo.files.slice(0, 3).join(', ')}` : stDetail(lastPlanEv, 'Gemini planner ready'),
+      since: (geminiCoolUntil ? gemLimEv?.at : lastPlanEv?.at) || null,
+      counts: planInfo ? { files: planInfo.files.length, estLines: planInfo.estLines || 0 } : {},
+      items: planInfo?.files || [],
+    },
+    {
+      id: 'supply', num: 6, name: 'Supply Room', room: 'office-day',
+      state: activeStation === 'supply' ? 'active' : lastSetupEv?.type === 'setup_fail' && isRecent(lastSetupEv.at) ? 'error' : 'idle',
+      detail: stDetail(lastSetupEv || lastForStation('supply'), 'Dependency & toolchain bench'),
+      since: (lastSetupEv || lastForStation('supply'))?.at || null,
+    },
+    {
+      id: 'desk-mimo', num: 7, name: 'Det. Mimo', room: 'office-day',
+      state: mimoActive ? 'active' : lastForStation('desk-mimo')?.type === 'coder_done' && lastForStation('desk-mimo')?.ok === false && isRecent(lastForStation('desk-mimo').at) ? 'warn' : 'idle',
+      detail: mimoActive ? `Working on ${liveOut.repo || 'issue'} (${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'})` : stDetail(lastForStation('desk-mimo'), 'Local Ollama coder standing by'),
+      since: mimoActive ? liveOut.started : lastForStation('desk-mimo')?.at || null,
+      counts: mimoActive ? { files: liveOut.files.length, steps: liveOut.steps.length } : {},
+    },
+    {
+      id: 'desk-helium', num: 8, name: 'Det. Helium', room: 'office-day',
+      state: agyPausedUntil ? 'warn' : heliumActive ? 'active' : lastForStation('desk-helium')?.type === 'coder_done' && lastForStation('desk-helium')?.ok === false && isRecent(lastForStation('desk-helium').at) ? 'warn' : 'idle',
+      detail: agyPausedUntil ? `Quota paused: ${agy?.why || 'reserve reached'}` : heliumActive ? `Working on ${liveOut.repo || 'issue'} (${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'})` : stDetail(lastForStation('desk-helium'), 'Cloud coder standing by'),
+      since: heliumActive ? liveOut.started : lastForStation('desk-helium')?.at || null,
+      counts: heliumActive ? { files: liveOut.files.length, steps: liveOut.steps.length } : {},
+    },
+    {
+      id: 'forensics', num: 9, name: 'Forensics', room: 'office-day',
+      state: activeStation === 'forensics' ? 'active' : lastTestEv?.type === 'test_fail' && isRecent(lastTestEv.at) ? 'warn' : 'idle',
+      detail: stDetail(lastTestEv, 'Test verification lab'),
+      since: lastTestEv?.at || null,
+      counts: { pass: parsedLog.filter(e => e.type === 'test_pass').length, fail: parsedLog.filter(e => e.type === 'test_fail').length },
+    },
+    {
+      id: 'sergeant', num: 10, name: "Sergeant's Desk", room: 'office-day',
+      state: lastGateEv && isRecent(lastGateEv.at, 15 * 60e3) ? 'warn' : activeStation === 'sergeant' ? 'active' : 'idle',
+      detail: stDetail(lastGateEv, 'Size & proof gate checks'),
+      since: lastGateEv?.at || null,
+      counts: { rejected: parsedLog.filter(e => e.type === 'gate_reject').length },
+    },
+    {
+      id: 'review', num: 11, name: 'Review', room: 'meeting-room-day',
+      state: claudePausedUntil ? 'warn' : claudeActive ? 'active' : pending.length ? 'waiting' : lastReviewEv?.type === 'decline' && isRecent(lastReviewEv.at) ? 'warn' : 'idle',
+      detail: claudePausedUntil ? `Paused: ${meters.claudeReason}` : claudeActive ? `Interrogating ${liveOut.repo || 'fix'}` : pending.length ? `${pending.length} fix(es) awaiting review` : stDetail(lastReviewEv, 'Interrogation table clear'),
+      since: (claudePausedUntil ? claudeLim?.at : lastReviewEv?.at) || null,
+      counts: { hour: reviewsHour, cap: meters.maxReviewsPerHour, pending: pending.length },
+    },
+    {
+      id: 'evidence', num: 12, name: 'Evidence Locker', room: 'corridor-day',
+      state: pending.length + ready.length > 0 ? 'waiting' : 'idle',
+      detail: `${pending.length} pending review · ${ready.length} ready · ${declinedFixes.length} held`,
+      since: pending[0]?.at || ready[0]?.at || null,
+      counts: { pending: pending.length, ready: ready.length, held: declinedFixes.length },
+      items: declinedFixes,
+    },
+    {
+      id: 'mailroom', num: 13, name: 'Mailroom', room: 'corridor-day',
+      state: prsToday >= meters.maxPrsPerDay || openPrs.length >= meters.maxOpenBotPRs ? 'warn' : activeStation === 'mailroom' ? 'active' : ready.length ? 'waiting' : 'idle',
+      detail: `Today ${prsToday}/${meters.maxPrsPerDay} · Open ${openPrs.length}/${meters.maxOpenBotPRs}`,
+      since: lastForStation('mailroom')?.at || null,
+      counts: { today: prsToday, dayCap: meters.maxPrsPerDay, open: openPrs.length, openCap: meters.maxOpenBotPRs },
+    },
+    {
+      id: 'case-board', num: 14, name: 'Case Board', room: 'lunch-room-day',
+      state: needsYouPrs.length ? 'error' : ciFailPrs.length ? 'warn' : openPrs.length ? 'active' : 'idle',
+      detail: `${openPrs.length} open · ${needsYouPrs.length} need you · ${ciFailPrs.length} CI failing`,
+      since: openPrs[0]?.at || null,
+      counts: { open: openPrs.length, merged: allPrs.filter(p => p.state === 'MERGED').length, closed: allPrs.filter(p => p.state === 'CLOSED').length, needsYou: needsYouPrs.length, ciFail: ciFailPrs.length },
+    },
+    {
+      id: 'server-closet', num: 15, name: 'Server Closet', room: 'server-room-day',
+      state: !o?.up || agyPausedUntil ? 'warn' : (g?.util > 75 || g?.temp >= 80) ? 'active' : 'idle',
+      detail: g ? `${g.util}% GPU · ${Math.round(g.temp)}°C · ${(g.usedMiB / 1024).toFixed(1)}/${(g.totalMiB / 1024).toFixed(0)} GB` : (o?.up ? `Ollama ${o.version}` : 'Telemetry unavailable'),
+      since: agy?.at || null,
+      counts: { gpuUtil: g?.util ?? null, gpuTemp: g ? Math.round(g.temp) : null, helium5h: meters.helium5h, heliumWeekly: meters.heliumWeekly },
+    },
+  ];
+
+  // Cast actors
+  const moodOf = (st, opts = {}) => {
+    if (opts.sleeping) return 'sleeping';
+    if (opts.alarm) return 'alarm';
+    if (opts.celebrate) return 'celebrate';
+    if (st?.state === 'active') return 'working';
+    if (st?.state === 'error') return 'alarm';
+    return 'idle';
+  };
+  const stById = Object.fromEntries(stations.map(x => [x.id, x]));
+  const recentMerged = lastPrMergedEv && isRecent(lastPrMergedEv.at, 20 * 60e3);
+  const actors = [
+    {
+      id: 'captain', name: 'Captain', role: 'Owner', sprite: 'Me-1', station: 'case-board',
+      mood: moodOf(stById['case-board'], { alarm: needsYouPrs.length > 0, celebrate: recentMerged }),
+      bubble: needsYouPrs.length ? `${needsYouPrs.length} PR${needsYouPrs.length === 1 ? '' : 's'} need you!` : recentMerged ? 'Case closed!' : null,
+      task: needsYouPrs[0] ? `${needsYouPrs[0].repo}#${needsYouPrs[0].issue}` : null,
+      since: needsYouPrs[0]?.lastFbAt || null,
+    },
+    {
+      id: 'claude', name: 'Lt. Claude', role: 'Reviewer', sprite: 'Claude-1', station: 'review',
+      mood: moodOf(stById.review, { sleeping: !!claudePausedUntil }),
+      bubble: claudePausedUntil ? 'Zzz (plan limit)' : claudeActive ? 'Reviewing fix' : pending.length ? `${pending.length} queued` : null,
+      task: claudeActive ? liveOut.repo : pending[0] ? fmtTask(pending[0].repo, pending[0].issue, pending[0].title) : null,
+      since: claudePausedUntil ? (claudeLim?.at || lastReviewEv?.at || null) : (lastReviewEv?.at || null),
+      pausedUntil: claudePausedUntil,
+    },
+    {
+      id: 'mimo', name: 'Det. Mimo', role: 'Local coder', sprite: 'dev-1', station: 'desk-mimo',
+      mood: moodOf(stById['desk-mimo']),
+      bubble: mimoActive ? (liveOut.files.length > 0 ? `Editing ${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'}` : 'Analyzing repo…') : null,
+      task: mimoActive ? coderTaskFor(lastMimoCodingEv) : null,
+      since: mimoActive ? liveOut.started : lastForStation('desk-mimo')?.at || null,
+    },
+    {
+      id: 'helium', name: 'Det. Helium', role: 'Cloud coder', sprite: 'Frontend-dev-1', station: 'desk-helium',
+      mood: moodOf(stById['desk-helium'], { sleeping: !!agyPausedUntil }),
+      bubble: agyPausedUntil ? 'Zzz (quota)' : heliumActive ? (liveOut.files.length > 0 ? `Editing ${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'}` : 'Analyzing repo…') : null,
+      task: heliumActive ? coderTaskFor(lastHeliumCodingEv) : null,
+      since: heliumActive ? liveOut.started : agyPausedUntil ? (agy?.at || lastForStation('desk-helium')?.at || null) : lastForStation('desk-helium')?.at || null,
+      pausedUntil: agyPausedUntil,
+    },
+    {
+      id: 'gemini', name: 'Analyst Gemini', role: 'Planner', sprite: 'employee-2', station: 'briefing',
+      mood: moodOf(stById.briefing, { sleeping: !!geminiCoolUntil }),
+      bubble: geminiCoolUntil ? 'Zzz (429)' : activeStation === 'briefing' ? 'Planning fix' : null,
+      task: lastPrepEv ? fmtTask(lastPrepEv.repo, lastPrepEv.issue, lastPrepEv.title) : null,
+      since: (geminiCoolUntil ? gemLimEv?.at : lastPlanEv?.at) || null,
+      pausedUntil: geminiCoolUntil,
+    },
+    {
+      id: 'dispatcher', name: 'Dispatcher', role: 'Discovery', sprite: 'explore-1', station: 'dispatch',
+      mood: moodOf(stById.dispatch),
+      bubble: activeStation === 'dispatch' ? 'Scanning repos' : null,
+      task: activeStation === 'dispatch' ? lastForStation('dispatch')?.text?.slice(0, 60) : null,
+      since: lastForStation('dispatch')?.at || null,
+    },
+    {
+      id: 'records', name: 'Records Clerk', role: 'Vetting', sprite: 'security-audit-1', station: 'records',
+      mood: moodOf(stById.records),
+      bubble: activeStation === 'records' ? 'Checking policy' : null,
+      task: lastForStation('records')?.repo || null,
+      since: lastForStation('records')?.at || null,
+    },
+    {
+      id: 'triage', name: 'Triage Officer', role: 'Scoring', sprite: 'employee-1', station: 'triage',
+      mood: moodOf(stById.triage),
+      bubble: activeStation === 'triage' ? 'Ranking issues' : null,
+      task: triageTop[0] ? `${triageTop[0].repo}#${triageTop[0].issue}` : null,
+      since: lastForStation('triage')?.at || null,
+    },
+    {
+      id: 'sergeant', name: 'Sergeant', role: 'Gates', sprite: 'employee-3', station: 'sergeant',
+      mood: moodOf(stById.sergeant),
+      bubble: lastGateEv && isRecent(lastGateEv.at, 10 * 60e3) ? 'Gate rejected!' : null,
+      task: lastGateEv?.repo ? `${lastGateEv.repo}${lastGateEv.issue ? '#' + lastGateEv.issue : ''}` : null,
+      since: lastGateEv?.at || null,
+    },
+    {
+      id: 'tech', name: 'Tech', role: 'Setup, Forensics & Servers', sprite: 'dev-2',
+      station: activeStation === 'forensics'
+        ? 'forensics'
+        : activeStation === 'supply'
+          ? 'supply'
+          : (stById['server-closet']?.state === 'active' || stById['server-closet']?.state === 'warn')
+            ? 'server-closet'
+            : 'supply',
+      mood: moodOf(activeStation === 'forensics'
+        ? stById.forensics
+        : activeStation === 'supply'
+          ? stById.supply
+          : (stById['server-closet']?.state === 'active' || stById['server-closet']?.state === 'warn')
+            ? stById['server-closet']
+            : stById.supply),
+      bubble: activeStation === 'forensics'
+        ? 'Running tests'
+        : activeStation === 'supply'
+          ? 'Setting up deps'
+          : stById['server-closet']?.state === 'active'
+            ? `GPU ${g?.util ?? 0}% · ${Math.round(g?.temp ?? 0)}°C`
+            : stById['server-closet']?.state === 'warn'
+              ? 'Checking servers'
+              : null,
+      task: activeStation === 'forensics'
+        ? lastTestEv?.repo || null
+        : activeStation === 'supply'
+          ? lastSetupEv?.repo || null
+          : stById['server-closet']?.state === 'active'
+            ? (o?.loaded?.[0]?.name || (g ? `${g.util}% GPU` : null))
+            : null,
+      since: activeStation === 'forensics'
+        ? lastTestEv?.at || null
+        : activeStation === 'supply'
+          ? lastSetupEv?.at || null
+          : stById['server-closet']?.since || lastSetupEv?.at || null,
+    },
+    {
+      id: 'mail', name: 'Mail Clerk', role: 'PR Publishing', sprite: 'Helper', station: 'mailroom',
+      mood: moodOf(stById.mailroom, { celebrate: lastOf('pr_opened') && isRecent(lastOf('pr_opened').at, 10 * 60e3) }),
+      bubble: ready.length ? `${ready.length} ready to send` : null,
+      task: ready[0] ? `${ready[0].repo}#${ready[0].issue}` : null,
+      since: lastForStation('mailroom')?.at || null,
+    },
+  ];
+
+  return {
+    now: new Date().toISOString(),
+    precinctName: 'Precinct 7777',
+    stations,
+    actors,
+    events: mergedEvents,
+    live: liveOut,
+    queues: { pending, ready, declined: declinedFixes },
+    prs,
+    meters,
+    run: {
+      running: !!running,
+      startedAt: lastRunStart?.at || null,
+      lastEnd: lastRunEnd ? lastRunEnd.text : null,
+      next: t?.next || null,
+      chain: !!chainLine,
+      error: !!hasActiveError,
+      errorText: hasActiveError ? lastErrEv.text : null,
+      errorAt: hasActiveError ? lastErrEv.at : null,
+      errorStation: hasActiveError ? lastErrEv.station : null,
+      recentErrors: recentErrors.map(e => ({ at: e.at, type: e.type, station: e.station, text: e.text.slice(0, 140) })),
+      lastCoderDone: lastCoderDoneEv ? { at: lastCoderDoneEv.at, station: lastCoderDoneEv.station, ok: !!lastCoderDoneEv.ok, repo: lastCoderDoneRepo?.repo || null, issue: lastCoderDoneRepo?.issue ?? null } : null,
+      lastQueuedAt: lastQueuedEv?.at || null,
+      lastPrOpenedAt: lastPrOpenedEv?.at || null,
+      lastPrMergedAt: lastPrMergedEv?.at || null,
+      lastDeclineAt: lastDeclineEv?.at || null,
+    },
+  };
+}
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.ico': 'image/x-icon' };
 const handler = async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
+    if (url.pathname === '/api/office') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(await cached('office', 2000, office)));
+    }
     if (url.pathname === '/api/status') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(await status()));
@@ -398,7 +1054,7 @@ const handler = async (req, res) => {
 };
 // never die on a stray error: log it and keep serving (the scheduler restarts us if we do exit)
 const crashLog = path.join(BOT, 'logs', 'dashboard.log');
-const note = (kind, e) => { try { fs.appendFileSync(crashLog, `${new Date().toISOString()} ${kind}: ${e?.stack || e}\n`); } catch { } };
+const note = (kind, e) => { if (BOT_OVERRIDE) return; try { fs.appendFileSync(crashLog, `${new Date().toISOString()} ${kind}: ${e?.stack || e}\n`); } catch { } };
 process.on('uncaughtException', e => note('uncaughtException', e));
 process.on('unhandledRejection', e => note('unhandledRejection', e));
 process.on('SIGINT', () => { note('exit', 'SIGINT (console closed or Ctrl+C)'); process.exit(0); });
