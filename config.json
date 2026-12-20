@@ -270,6 +270,7 @@
     "selfLocalCoder": "mimo-v2.6:9b",
     "selfReviewer": "agy:Gemini Helium (High)",
     "selfMaxTasks": 3,
+    "selfRevisitMax": 3,
     "selfFixRounds": 1,
     "selfMergeMax": 10,
     "selfMergeImmediately": true,

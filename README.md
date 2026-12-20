@@ -104,7 +104,8 @@ powershell -File tests\check.ps1      # parse + unit tests + dashboard build; ev
 ## Self-work mode (on hold)
 Open issues labelled `self-work` in this repo are coded by `selfCoder` in `selfwork\issue-N` worktrees, checked with
 `tests\check.ps1`, reviewed by Helium, and merged only by Claude at 08:30. Only owner-authored issues and PRs are
-trusted. Known gaps before re-enabling (from the 2026-12-20 external review): the PR's own `tests\check.ps1` runs
+trusted. Open PRs labelled `helium-changes` (not `dummy` or `revisited`) get one revisit fix round on later work runs
+(up to `selfRevisitMax`, default 3), then receive the `revisited` label. Known gaps before re-enabling (from the 2026-12-20 external review): the PR's own `tests\check.ps1` runs
 before review, the protected-path list does not protect itself or `config.json`, the merge pass must only trust the
 owner's review comment, and dashboard POST endpoints need a token.
 
