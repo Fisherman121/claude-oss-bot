@@ -7,7 +7,7 @@ if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
   'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
-  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk'
+  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -111,6 +111,11 @@ try {
   # atomic writes keep a backup of the previous file
   $af = Join-Path $Bot 'atomic.json'; Write-FileAtomic $af '1'; Write-FileAtomic $af '2'
   Assert 'atomic write: new content and .bak of the old' (((Get-Content $af -Raw) -eq '2') -and ((Get-Content "$af.bak" -Raw) -eq '1'))
+  # follow-up replies: mentions and off-GitHub links removed, length capped
+  $fr = Format-FollowupReply 'Thanks @alice! Fixed in a1b2 (see https://evil.example/x and https://github.com/o/r/pull/1), cc @bob. Mail me at a@b.co'
+  Assert 'follow-up: @mentions removed' (($fr -notmatch '@alice') -and ($fr -notmatch '@bob') -and ($fr -match 'a@b\.co')) $fr
+  Assert 'follow-up: only GitHub links kept' (($fr -notmatch 'evil\.example') -and ($fr -match 'github\.com/o/r/pull/1')) $fr
+  Assert 'follow-up: capped at 1500 chars' ((Format-FollowupReply ('x' * 3000)).Length -le 1502)
   # Python setup: PEP 735 dependency groups
   $toml = "[project]`nname = `"x`"`ndependencies = [`n  `"httpx`",`n]`n[dependency-groups]`ndev = [`n  `"pytest>=8`",`n  `"pytest-asyncio`",`n]`ndocs = [`"mkdocs`"]`ntest = [`"pytest-xdist`"]`n[tool.pytest.ini_options]`naddopts = `"--dist worksteal`"`n"
   $g = @(Get-PyDependencyGroups $toml)
