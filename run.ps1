@@ -443,7 +443,8 @@ function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPat
   # explicit --settings outranks ~/.claude/settings.json, so a global ANTHROPIC_BASE_URL cannot hijack local sessions
   # --bare exposes only Bash, Edit and Read whatever --tools says (mimo could not create a new test file, and had no Glob/Grep).
   # --safe-mode keeps user hooks, plugins, skills, CLAUDE.md and MCP out like --bare did, but honours --tools (prompt ~4.7k tokens vs ~2.3k).
-  $argList = @('--safe-mode', '--disable-slash-commands', '--setting-sources', '""', '--strict-mcp-config', '--tools', '"Read,Edit,Write,Glob,Grep,Bash"', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', $model, '--max-turns', [string]$(if ($maxTurns -gt 0) { $maxTurns } else { $cfg.localMaxTurns }),
+  # --restricted keeps Read/Grep/Glob/Edit/Write inside the work tree, as --bare did (mimo once spent 20 turns grepping site-packages).
+  $argList = @('--safe-mode', '--restricted', '--disable-slash-commands', '--setting-sources', '""', '--strict-mcp-config', '--tools', '"Read,Edit,Write,Glob,Grep,Bash"', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', $model, '--max-turns', [string]$(if ($maxTurns -gt 0) { $maxTurns } else { $cfg.localMaxTurns }),
     '--settings', "`"$(Join-Path $Bot 'local-coder-settings.json')`"", '--allowedTools') + ($allowed | ForEach-Object { "`"$_`"" }) +
     @('--disallowedTools') + ($denied | ForEach-Object { "`"$_`"" })
   $saved = @{}; foreach ($k in 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'MAX_THINKING_TOKENS') { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
