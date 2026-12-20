@@ -889,7 +889,11 @@ function Expand-Template([string]$name, [hashtable]$vars) {
 $mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
 # a chained attempt waits for the run that started it to release the lock
 if ($Chain -gt 0) { Start-Sleep 45 }
-if (-not $mutex.WaitOne($(if ($Chain -gt 0) { 600000 } else { 0 }))) { Write-Log 'Another run is in progress; exiting.'; exit 0 }
+# a scheduled real run waits out a prefetch dry run (its task limit is 20 min): on 2026-12-20 a slow 13:35 prefetch made the 14:00 run exit;
+# a dry run never waits. A holder that was killed leaves the mutex abandoned: that still means we own it.
+$lockWaitMs = if ($Chain -gt 0) { 600000 } elseif ($DryRun) { 0 } else { 22 * 60000 }
+$gotLock = $false; try { $gotLock = $mutex.WaitOne($lockWaitMs) } catch [System.Threading.AbandonedMutexException] { $gotLock = $true }
+if (-not $gotLock) { Write-Log 'Another run is in progress; exiting.'; exit 0 }
 $script:progress = $false   # set when this run tried a candidate, reviewed or opened a PR: then the next run starts right away
 
 try {
