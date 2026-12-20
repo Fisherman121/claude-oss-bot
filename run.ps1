@@ -1282,6 +1282,81 @@ try {
   }
   $script:prThisWindow = $prThisWindow
   Publish-Ready
+  # ---------- Stage 2: one Claude session reviews waiting fixes (max reviewBatchSize), at most maxReviewsPerHour sessions ----------
+  # Dot-sourced (runs in this scope, so $pending/$ready updates stick). With reviewImmediately (owner, 2026-12-20) it runs as soon as
+  # a fix is queued, and at run start for fixes left by an earlier run, instead of waiting for a full batch or the end of the run.
+  $reviewedNow = 0
+  $reviewStage = {
+    if (-not $DryRun -and $pending.Count -gt 0) {
+      $reviewsUsed = Get-ReviewsLastHour
+      $outOfCands = $produced -eq 0 -or $tried -ge [int]$cfg.localCoderMaxCandidates -or $room -le 0 -or ((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes
+      if (-not (Test-ClaudeAvailable)) { Write-Log "Claude plan limit: $($pending.Count) fix(es) wait for review until it resets." }
+      elseif ($reviewsUsed -ge [int]$cfg.maxReviewsPerHour) { Write-Log "Review cap reached ($reviewsUsed/$($cfg.maxReviewsPerHour) this hour); $($pending.Count) fix(es) wait for the next slot." }
+      elseif ($cfg.reviewImmediately -or $pending.Count -ge [int]$cfg.reviewBatchSize -or $outOfCands) {
+        $batch = @($pending | Select-Object -First ([int]$cfg.reviewBatchSize))
+        foreach ($b in $batch) { Invoke-Gh repo fork $b.repo --clone=false | Out-Null }
+        Start-Sleep 5
+        $badFork = @($batch | Where-Object { -not (Test-ForkOk $_.repo ([string]$_.repoName)) })
+        foreach ($b in $badFork) { Write-Log "Fork $ghUser/$($b.repoName) is not a fork of $($b.repo) (name clash?); dropping $($b.repo)#$($b.issue)."; $state.attemptedIssues = @($state.attemptedIssues) + "$($b.repo)#$($b.issue)" }
+        if ($badFork.Count) {
+          Save-State $state
+          $bk = @($badFork | ForEach-Object { "$($_.repo)#$($_.issue)" })
+          $batch = @($batch | Where-Object { $bk -notcontains "$($_.repo)#$($_.issue)" })
+          Save-Pool 'pending' @(Read-Pool 'pending' | Where-Object { $bk -notcontains "$($_.repo)#$($_.issue)" })
+        }
+        $items = @(); $n = 0
+        foreach ($b in $batch) {
+          $n++; $b | Add-Member -Force result (Join-Path $RunDir "review-$n.json")
+          $items += "### Fix $n of $($batch.Count): $($b.repo)#$($b.issue) - $($b.title)`n- REPO: ``$($b.repo)``  ISSUE: $($b.issue)  REPO_NAME: ``$($b.repoName)```n- PATH: ``$($b.path)```n- BRANCH: ``$($b.branch)``  BASE: ``$($b.base)```n- Local coder's report: $($b.summary)`n- RESULT file: ``$($b.result)``"
+        }
+        $rp = Expand-Template 'REVIEW_BATCH.md' @{ GH_USER = $ghUser; COUNT = $batch.Count; ITEMS = ($items -join "`n`n") }
+        $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
+        $budget = [double]$cfg.claudeMaxBudgetUsd + [double]$cfg.reviewBudgetPerExtraFixUsd * ($batch.Count - 1)
+        Write-Log "Reviewer: Claude reviewing $($batch.Count) fix(es) in one session: $(($batch | ForEach-Object { "$($_.repo)#$($_.issue)" }) -join ', ') (cap `$$budget)"
+        Add-Ledger @{ ev = 'review_session'; run = $runId; count = $batch.Count }
+        $script:curRepo = (@($batch | ForEach-Object { $_.repo }) -join ', ')
+        $okSession = if ($batch.Count) { Invoke-ClaudeSession $promptFile $RunDir $budget } else { $true }
+        $script:progress = $true
+        if (-not $okSession -and -not (Test-ClaudeAvailable)) { Write-Log 'Review interrupted by the Claude plan limit; fixes stay queued.'; $batch = @() }
+        $ready = @(Read-Pool 'ready'); $retry = @()
+        foreach ($b in $batch) {
+          $script:curCat = [string]$b.cat
+          $r = $null; if (Test-Path $b.result) { try { $r = Get-Content $b.result -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+          # a timed-out or crashed session leaves later items unreviewed: keep them queued (one more try), not declined
+          if (-not $r -and -not $okSession -and [int]$b.reviewTries -lt 1) { $b | Add-Member -Force reviewTries ([int]$b.reviewTries + 1); $retry += $b; Write-Log "Review: $($b.repo)#$($b.issue) not reached (session failed); kept queued."; continue }
+          # the reviewer's result is untrusted: it must match the queued item, and the pushed fix must pass the size gate
+          if ($r -and [string]$r.status -eq 'ready') {
+            $gate = @()
+            if ([string]$r.repo -ne [string]$b.repo -or [int]$r.issue -ne [int]$b.issue) { $gate += "result names $($r.repo)#$($r.issue)" }
+            if ([string]$r.fork -ne "$ghUser/$(if ($b.repoName) { [string]$b.repoName } else { ([string]$b.repo).Split('/')[1] })") { $gate += "unexpected fork $($r.fork)" }
+            if ($r.baseBranch -and $b.base -and [string]$r.baseBranch -ne [string]$b.base) { $gate += "base $($r.baseBranch) != $($b.base)" }
+            if ($r.testsPassed -ne $true) { $gate += 'testsPassed is not true' }
+            $gate += @(Get-DiffProblems ([string]$b.path) ([string]$b.base))
+            if (-not $gate.Count) {
+              $fsha = Invoke-Gh api "repos/$($r.fork)/branches/$($r.branch)" --jq .commit.sha
+              $lsha = (& git -C ([string]$b.path) rev-parse HEAD 2>$null | Out-String).Trim()
+              if (-not $fsha -or $fsha.Trim() -ne $lsha) { $gate += 'fork branch does not match the reviewed commit' }
+            }
+            if ($gate.Count) { $r.status = 'gate'; $r | Add-Member -Force reason ("post-review gate: " + ($gate -join '; ')) }
+          }
+          $st = if ($r) { [string]$r.status } else { 'missing' }
+          Add-Ledger @{ ev = 'review'; run = $runId; kind = 'issue'; status = $st; repo = $b.repo; issue = $b.issue; reason = ([string]$r.reason).Substring(0, [Math]::Min(200, ([string]$r.reason).Length)) }
+          if ($st -eq 'ready' -and $r.testsPassed -and ([string]$r.branch).StartsWith($cfg.branchPrefix) -and ([string]$r.fork).StartsWith("$ghUser/")) {
+            $r | Add-Member -Force at (Get-Ist).ToString('s'); $r | Add-Member -Force kind 'issue'; $r | Add-Member -Force model ([string]$b.model); $r | Add-Member -Force cat ([string]$b.cat); $r | Add-Member -Force source ([string]$b.source)
+            if (-not $r.baseBranch) { $r | Add-Member -Force baseBranch $b.base }
+            if (-not $r.localPath) { $r | Add-Member -Force localPath $b.path }
+            $ready += $r; $reviewedNow++
+            Write-Log "Review: approved $($b.repo)#$($b.issue)."
+          } else { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })" }
+        }
+        Save-Pool 'ready' $ready
+        $left = @(Read-Pool 'pending' | Where-Object { $k = "$($_.repo)#$($_.issue)"; @($batch | Where-Object { "$($_.repo)#$($_.issue)" -eq $k }).Count -eq 0 }) + $retry
+        Save-Pool 'pending' $left; $pending = $left
+        Publish-Ready
+      }
+    }
+  }
+  if ($cfg.reviewImmediately -and $pending.Count -gt 0) { . $reviewStage }
   $backlog = @(Read-Pool 'pending').Count + @(Read-Pool 'ready').Count
   if (-not $DryRun -and $backlog -ge [int]$cfg.maxBacklog -and (Get-ReviewsLastHour) -ge [int]$cfg.maxReviewsPerHour) {
     Write-Log "Backlog full ($backlog queued fixes) and review cap reached; nothing to do until the next hour."
@@ -1700,79 +1775,12 @@ try {
         summary = "($usedModel) $($rep.summary) Tests: $($rep.testsRun). Regression test fails before the fix: $(if ($null -eq $rep.failsBeforeFix) { 'not reported' } else { $rep.failsBeforeFix }). Changes mapped to the issue: $(if ($chg) { $chg } else { 'none given' })" }
       Save-Pool 'pending' $pending; $produced++; $room--
       Write-Log "Queued for review: $($cand.repo)#$($cand.issue) ($($pending.Count) waiting)."
+      if ($cfg.reviewImmediately) { . $reviewStage }
     }
   }
 
-  # ---------- Stage 2: one Claude session reviews all waiting fixes (max reviewBatchSize), at most maxReviewsPerHour sessions ----------
-  $reviewedNow = 0
-  if (-not $DryRun -and $pending.Count -gt 0) {
-    $reviewsUsed = Get-ReviewsLastHour
-    $outOfCands = $produced -eq 0 -or $tried -ge [int]$cfg.localCoderMaxCandidates -or $room -le 0 -or ((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes
-    if (-not (Test-ClaudeAvailable)) { Write-Log "Claude plan limit: $($pending.Count) fix(es) wait for review until it resets." }
-    elseif ($reviewsUsed -ge [int]$cfg.maxReviewsPerHour) { Write-Log "Review cap reached ($reviewsUsed/$($cfg.maxReviewsPerHour) this hour); $($pending.Count) fix(es) wait for the next slot." }
-    elseif ($pending.Count -ge [int]$cfg.reviewBatchSize -or $outOfCands) {
-      $batch = @($pending | Select-Object -First ([int]$cfg.reviewBatchSize))
-      foreach ($b in $batch) { Invoke-Gh repo fork $b.repo --clone=false | Out-Null }
-      Start-Sleep 5
-      $badFork = @($batch | Where-Object { -not (Test-ForkOk $_.repo ([string]$_.repoName)) })
-      foreach ($b in $badFork) { Write-Log "Fork $ghUser/$($b.repoName) is not a fork of $($b.repo) (name clash?); dropping $($b.repo)#$($b.issue)."; $state.attemptedIssues = @($state.attemptedIssues) + "$($b.repo)#$($b.issue)" }
-      if ($badFork.Count) {
-        Save-State $state
-        $bk = @($badFork | ForEach-Object { "$($_.repo)#$($_.issue)" })
-        $batch = @($batch | Where-Object { $bk -notcontains "$($_.repo)#$($_.issue)" })
-        Save-Pool 'pending' @(Read-Pool 'pending' | Where-Object { $bk -notcontains "$($_.repo)#$($_.issue)" })
-      }
-      $items = @(); $n = 0
-      foreach ($b in $batch) {
-        $n++; $b | Add-Member -Force result (Join-Path $RunDir "review-$n.json")
-        $items += "### Fix $n of $($batch.Count): $($b.repo)#$($b.issue) - $($b.title)`n- REPO: ``$($b.repo)``  ISSUE: $($b.issue)  REPO_NAME: ``$($b.repoName)```n- PATH: ``$($b.path)```n- BRANCH: ``$($b.branch)``  BASE: ``$($b.base)```n- Local coder's report: $($b.summary)`n- RESULT file: ``$($b.result)``"
-      }
-      $rp = Expand-Template 'REVIEW_BATCH.md' @{ GH_USER = $ghUser; COUNT = $batch.Count; ITEMS = ($items -join "`n`n") }
-      $promptFile = Join-Path $RunDir 'review-prompt.md'; [IO.File]::WriteAllText($promptFile, $rp, $utf8)
-      $budget = [double]$cfg.claudeMaxBudgetUsd + [double]$cfg.reviewBudgetPerExtraFixUsd * ($batch.Count - 1)
-      Write-Log "Reviewer: Claude reviewing $($batch.Count) fix(es) in one session: $(($batch | ForEach-Object { "$($_.repo)#$($_.issue)" }) -join ', ') (cap `$$budget)"
-      Add-Ledger @{ ev = 'review_session'; run = $runId; count = $batch.Count }
-      $script:curRepo = (@($batch | ForEach-Object { $_.repo }) -join ', ')
-      $okSession = if ($batch.Count) { Invoke-ClaudeSession $promptFile $RunDir $budget } else { $true }
-      $script:progress = $true
-      if (-not $okSession -and -not (Test-ClaudeAvailable)) { Write-Log 'Review interrupted by the Claude plan limit; fixes stay queued.'; $batch = @() }
-      $ready = @(Read-Pool 'ready'); $retry = @()
-      foreach ($b in $batch) {
-        $script:curCat = [string]$b.cat
-        $r = $null; if (Test-Path $b.result) { try { $r = Get-Content $b.result -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
-        # a timed-out or crashed session leaves later items unreviewed: keep them queued (one more try), not declined
-        if (-not $r -and -not $okSession -and [int]$b.reviewTries -lt 1) { $b | Add-Member -Force reviewTries ([int]$b.reviewTries + 1); $retry += $b; Write-Log "Review: $($b.repo)#$($b.issue) not reached (session failed); kept queued."; continue }
-        # the reviewer's result is untrusted: it must match the queued item, and the pushed fix must pass the size gate
-        if ($r -and [string]$r.status -eq 'ready') {
-          $gate = @()
-          if ([string]$r.repo -ne [string]$b.repo -or [int]$r.issue -ne [int]$b.issue) { $gate += "result names $($r.repo)#$($r.issue)" }
-          if ([string]$r.fork -ne "$ghUser/$(if ($b.repoName) { [string]$b.repoName } else { ([string]$b.repo).Split('/')[1] })") { $gate += "unexpected fork $($r.fork)" }
-          if ($r.baseBranch -and $b.base -and [string]$r.baseBranch -ne [string]$b.base) { $gate += "base $($r.baseBranch) != $($b.base)" }
-          if ($r.testsPassed -ne $true) { $gate += 'testsPassed is not true' }
-          $gate += @(Get-DiffProblems ([string]$b.path) ([string]$b.base))
-          if (-not $gate.Count) {
-            $fsha = Invoke-Gh api "repos/$($r.fork)/branches/$($r.branch)" --jq .commit.sha
-            $lsha = (& git -C ([string]$b.path) rev-parse HEAD 2>$null | Out-String).Trim()
-            if (-not $fsha -or $fsha.Trim() -ne $lsha) { $gate += 'fork branch does not match the reviewed commit' }
-          }
-          if ($gate.Count) { $r.status = 'gate'; $r | Add-Member -Force reason ("post-review gate: " + ($gate -join '; ')) }
-        }
-        $st = if ($r) { [string]$r.status } else { 'missing' }
-        Add-Ledger @{ ev = 'review'; run = $runId; kind = 'issue'; status = $st; repo = $b.repo; issue = $b.issue; reason = ([string]$r.reason).Substring(0, [Math]::Min(200, ([string]$r.reason).Length)) }
-        if ($st -eq 'ready' -and $r.testsPassed -and ([string]$r.branch).StartsWith($cfg.branchPrefix) -and ([string]$r.fork).StartsWith("$ghUser/")) {
-          $r | Add-Member -Force at (Get-Ist).ToString('s'); $r | Add-Member -Force kind 'issue'; $r | Add-Member -Force model ([string]$b.model); $r | Add-Member -Force cat ([string]$b.cat); $r | Add-Member -Force source ([string]$b.source)
-          if (-not $r.baseBranch) { $r | Add-Member -Force baseBranch $b.base }
-          if (-not $r.localPath) { $r | Add-Member -Force localPath $b.path }
-          $ready += $r; $reviewedNow++
-          Write-Log "Review: approved $($b.repo)#$($b.issue)."
-        } else { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })" }
-      }
-      Save-Pool 'ready' $ready
-      $left = @(Read-Pool 'pending' | Where-Object { $k = "$($_.repo)#$($_.issue)"; @($batch | Where-Object { "$($_.repo)#$($_.issue)" -eq $k }).Count -eq 0 }) + $retry
-      Save-Pool 'pending' $left; $pending = $left
-      Publish-Ready
-    }
-  }
+  # ---------- Stage 2: review waiting fixes (see $reviewStage above) ----------
+  . $reviewStage
   $issueWork = $produced -gt 0 -or $pending.Count -gt 0 -or @(Read-Pool 'ready').Count -gt 0
 
   # ---------- Stage 1b: proactive mode - provable defects found by a linter, no issue needed ----------
