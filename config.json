@@ -165,6 +165,7 @@
     "continuous": true,
     "maxReviewsPerHour": 3,
     "reviewBatchSize": 3,
+    "reviewImmediately": true,
     "reviewBudgetPerExtraFixUsd": 0.75,
     "maxBacklog": 6,
     "readyMaxAgeHours": 24,
