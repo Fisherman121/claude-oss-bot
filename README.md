@@ -58,10 +58,12 @@ and opens the pull request from the owner's GitHub account. Fully unattended on 
 ## Quotas
 - **agy (Helium/Hydrogen share one pool)**: paused below `agyReserveWeeklyPct` / `agyReserveShortPct` and after
   `agyDailyMaxPct` (20) points of the weekly quota in one IST day. If `agy usage` cannot be read, agy pauses 30 min.
-  A second agy account may only be switched by hand (sign in yourself); never rotated automatically.
+  The bot never switches agy accounts: the owner signs in and out by hand. Whatever account is signed in is the one
+  the scheduled runs use.
 - **Claude**: plan-limit messages pause reviews until the reset; fixes wait (`pendingMaxAgeHours` 96, approved fixes
   `readyMaxAgeHours` 24), expiries are logged. At most `maxReviewsPerHour` (3) sessions.
-- **Gemini API**: `gemini.key`, one key per line. On 429 the bot uses the local model for 10 minutes.
+- **Gemini API**: `gemini.key` holds the owner's single key; no key rotation. On 429 the bot retries once, then uses the
+  local model for 10 minutes.
 
 ## Files
 | Path | Purpose |
