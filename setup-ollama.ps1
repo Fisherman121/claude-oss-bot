@@ -40,3 +40,9 @@ $test = & powershell -NoProfile -File (Join-Path $bot 'ask-local.ps1') -Text 'Th
 L "Smoke test answer: $test"
 L 'Done.'
 Remove-Item $exe -ErrorAction SilentlyContinue
+
+# Ollama server settings the bot relies on (64k context for the coder, flash attention, 8-bit KV cache to fit 12 GB VRAM).
+# User-level, so they survive reboots; restart Ollama after the first run of this script.
+foreach ($kv in @(@('OLLAMA_CONTEXT_LENGTH', '65536'), @('OLLAMA_FLASH_ATTENTION', '1'), @('OLLAMA_KV_CACHE_TYPE', 'q8_0'))) {
+  if ([Environment]::GetEnvironmentVariable($kv[0], 'User') -ne $kv[1]) { [Environment]::SetEnvironmentVariable($kv[0], $kv[1], 'User'); Write-Host "Set $($kv[0])=$($kv[1]) (restart Ollama to apply)." }
+}

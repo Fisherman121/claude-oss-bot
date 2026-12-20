@@ -1,4 +1,4 @@
-﻿{
+{
     "timezone": "India Standard Time",
     "windowStartHours": [
         19,
@@ -13,6 +13,9 @@
         13,
         15,
         17
+    ],
+    "skipRepos": [
+        "fork-commit-merge/fork-commit-merge"
     ],
     "languages": [
         "python",
@@ -47,13 +50,14 @@
     "claudeModel": "sonnet",
     "claudeMaxBudgetUsd": 1.25,
     "claudeTimeoutMinutes": 60,
-    "ollamaModel": "qwen3.5:9b",
+    "ollamaModel": "mimo-v2.6:9b",
     "ollamaUrl": "http://localhost:11434",
-    "localCoderModel": "qwen3.5:9b",
+    "localCoderModel": "mimo-v2.6:9b",
     "localCoderMaxCandidates": 4,
-    "localCoderTimeoutMinutes": 10,
-    "claudeFallback": true,
-    "proactive": true,
+    "localCoderTimeoutMinutes": 15,
+    "claudeFallback": false,
+    "proactive": false,
+    "proactiveFriendlyOnly": true,
     "proactiveRepos": 10,
     "proactiveMaxFindings": 6,
     "categories": [
@@ -157,18 +161,21 @@
     ],
     "generalPrior": 0.25,
     "categoryPriorStrength": 5,
-    "categoryScoreScale": 20,
+    "categoryScoreScale": 12,
     "continuous": true,
     "maxReviewsPerHour": 3,
     "reviewBatchSize": 3,
+    "reviewImmediately": true,
     "reviewBudgetPerExtraFixUsd": 0.75,
     "maxBacklog": 6,
     "readyMaxAgeHours": 24,
-    "agyReserveWeeklyPct": 10,
-    "agyReserveShortPct": 5,
+    "pendingMaxAgeHours": 96,
+    "agyReserveWeeklyPct": 30,
+    "agyReserveShortPct": 1,
+    "agyDailyMaxPct": 0,
     "primaryCoder": "agy:Gemini Helium (High)",
     "coders": [
-        "qwen3.5:9b",
+        "mimo-v2.6:9b",
         "agy:Gemini Helium (High)"
     ],
     "geminiModel": "gemini-3.8-flash",
@@ -176,6 +183,8 @@
     "repoCacheHours": 72,
     "queueMaxAgeMinutes": 75,
     "coderRetry": true,
+    "coderRetryMinutes": 6,
+    "coderRetryMaxTurns": 25,
     "claudeFallbackBudgetUsd": 0.6,
     "claudeFallbackModel": "sonnet",
     "typoMode": true,
@@ -199,8 +208,8 @@
     "maxRepoSizeKb": 100000,
     "repoRejectCacheHours": 168,
     "agyTimeoutMinutes": 15,
-    "noEditAbortMinutes": 5,
-    "localMaxTurns": 30,
+    "noEditAbortMinutes": 8,
+    "localMaxTurns": 50,
     "setupTimeoutMinutes": 6,
     "proactiveLanguages": [
         "Python",
@@ -208,7 +217,7 @@
         "TypeScript"
     ],
     "maxTypoPrsPerDay": 2,
-    "typoMinFixes": 2,
+    "typoMinFixes": 5,
     "followupBudgetUsd": 0.75,
     "maxFollowupsPerPr": 2,
     "maxPrsPerDay": 12,
@@ -219,12 +228,13 @@
     "maxOpenPerOrg": 2,
     "spamPauseHours": 24,
     "claSignedOwners": [],
-    "localCodersEnabled": false,
+    "localCodersEnabled": true,
     "velocityCacheDays": 7,
     "maxMedianMergeDays": 14,
-    "velocityScoreScale": 15,
+    "velocityScoreScale": 25,
     "invitedBonus": 10,
     "friendlyBonus": 6,
+    "maintainerIssueBonus": 6,
     "gateSmall": {
         "lines": 120,
         "files": 4
@@ -244,8 +254,8 @@
         "feel free to open a PR",
         "feel free to submit a PR"
     ],
-    "pingAfterDays": 7,
-    "staleCloseDays": 21,
+    "pingAfterDays": 21,
+    "staleCloseDays": 45,
     "categoryExploreShare": 0.2,
     "coderAbVariants": [
         "agy:Gemini Helium (High)",
@@ -254,14 +264,31 @@
     "pingText": "Hi! Just a gentle bump on this one. Happy to adjust anything, or feel free to close it if it isn't needed.",
     "staleCloseText": "Closing this to keep your PR queue tidy, since it hasn't had any activity for a while. Feel free to reopen it if it's still useful. Thanks!",
     "selfRepo": "Fisherman121/claude-oss-bot",
-    "selfCoder": "agy:Gemini Helium (High)",
-    "selfLocalCoder": "qwen3.5:9b",
+    "selfCoder": "mimo-v2.6:9b",
+    "selfFallbackCoder": "agy:Gemini Helium (High)",
+    "selfLocalCoder": "mimo-v2.6:9b",
     "selfReviewer": "agy:Gemini Helium (High)",
     "selfMaxTasks": 3,
     "selfFixRounds": 1,
     "selfMergeMax": 10,
-    "selfMergeBudgetUsd": 1.0,
+    "selfMergeImmediately": true,
+    "selfLoopUntilEmpty": true,
+    "selfMergeBudgetUsd": 1,
     "selfProtectedPaths": "^(\\.gitignore|self-work\\.ps1|install-task\\.ps1|uninstall\\.ps1|local-coder-settings\\.json|tests/|SELF_REVIEW\\.md|SELF_CODER\\.md)",
     "selfProtectedRx": "Get-PacingBlock|Get-BotPause|Set-BotPause|spamRx|claSignedOwners|agyReserve|maxPrsPerDay|maxOpen|gh pr (create|merge)|git push|gemini\\.key|ntfy\\.topic|Test-FixGate|Test-ClaudeAvailable",
-    "selfQuotaWaitHours": 4
+    "selfQuotaWaitHours": 4,
+    "selfAuditor": "agy:Gemini Helium (High)",
+    "selfAuditMaxIssues": 3,
+    "selfAuditMaxLines": 80,
+    "selfAuditWhenIdle": true,
+    "selfAuditPerDay": 1,
+    "selfAuditAreas": [
+        "run.ps1: discovery, vetting and triage",
+        "run.ps1: coding, setup and the pre-review gate",
+        "run.ps1: Claude review, publishing and pacing",
+        "run.ps1: PR refresh, maintainer feedback and lifecycle (CI fix, ping, stale close)",
+        "self-work.ps1 and the tests folder",
+        "dashboard/server.js (API, file access, caching)",
+        "dashboard/src (React UI)"
+    ]
 }

@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   GitPullRequest, GitMerge, MessageSquare, Minus, CirclePause, CircleX, Check, CircleDot, Circle, Clock, Cpu,
   CalendarClock, ChevronRight, TriangleAlert, CircleCheck,
-  Eye, Activity as ActivityIcon, Code2,
+  Eye, Activity as ActivityIcon, Code2, Shield,
 } from 'lucide-react';
 import { FloatWin, LiveCoder, Activity, Ide } from './Live.jsx';
 import { SelfWork } from './SelfWork.jsx';
+import { Precinct } from './precinct/Precinct.jsx';
 
 /* ---------- data hooks & formatting ---------- */
 function usePoll(url, ms) {
@@ -299,6 +300,133 @@ function Categories({ st }) {
   );
 }
 
+const safeDayHm = v => (v != null && Number.isFinite(typeof v === 'number' ? v : Date.parse(v))) ? dayHm(v) : null;
+
+function quotaRunwayText(pts, bucket, now) {
+  const resetMs = bucket?.reset ? Date.parse(bucket.reset) : NaN;
+  if (Number.isFinite(resetMs) && resetMs <= now) return 'reset passed (data may be stale)';
+  const cut24 = now - 24 * 3600e3;
+  const recent = pts.filter(p => p.t >= cut24 && p.t <= now && Number.isFinite(p.rem));
+  if (recent.length < 2) return 'not enough 24 h history yet';
+  const spanH = (now - recent[0].t) / 3600e3;
+  const sampleSpanH = (recent[recent.length - 1].t - recent[0].t) / 3600e3;
+  if (spanH < 1 || sampleSpanH < 0.5) return 'not enough 24 h history yet';
+  let drop = 0;
+  for (let i = 1; i < recent.length; i++) {
+    const d = recent[i - 1].rem - recent[i].rem;
+    if (d > 0) drop += d;
+  }
+  const rate = drop / spanH;
+  const rem = Number.isFinite(bucket?.remaining) ? bucket.remaining : recent[recent.length - 1].rem;
+  if (!Number.isFinite(rem)) return 'current quota unknown';
+  if (rem <= 0) return 'runs out in 0 h';
+  if (rate <= 0) return 'lasts until the reset';
+  const hoursLeft = rem / rate;
+  const hoursToReset = Number.isFinite(resetMs) ? (resetMs - now) / 3600e3 : Infinity;
+  if (hoursLeft >= hoursToReset) return 'lasts until the reset';
+  const h = hoursLeft < 10 ? hoursLeft.toFixed(1) : Math.round(hoursLeft);
+  return `at the last 24 h burn rate, runs out in ${h} h`;
+}
+
+function QuotaChart({ winKey, label, pts, bucket, now, setTip }) {
+  const t1 = now, t0 = now - 7 * 864e5;
+  const W = 520, H = 148, P = { l: 40, r: 10, t: 10, b: 24 };
+  const x = t => P.l + (W - P.l - P.r) * Math.max(0, Math.min(1, (t - t0) / (t1 - t0)));
+  const y = v => P.t + (H - P.t - P.b) * (1 - Math.max(0, Math.min(1, v)));
+  const { prior, inRange, tipPts, pathD, areaD, runway } = useMemo(() => {
+    let pr = null;
+    const ir = [];
+    for (const p of pts) {
+      if (!Number.isFinite(p.rem)) continue;
+      if (p.t < t0) pr = p;
+      else if (p.t <= t1) ir.push(p);
+    }
+    const draw = pr ? [{ t: t0, rem: pr.rem }, ...ir] : ir;
+    const pD = draw.length
+      ? draw.map((p, i) => (i ? `H${x(p.t).toFixed(1)}V${y(p.rem).toFixed(1)}` : `M${x(p.t).toFixed(1)} ${y(p.rem).toFixed(1)}`)).join('')
+        + (draw[draw.length - 1].t < t1 ? `H${x(t1).toFixed(1)}` : '')
+      : '';
+    const aD = pD ? `${pD}V${y(0).toFixed(1)}H${x(draw[0].t).toFixed(1)}Z` : '';
+    return { prior: pr, inRange: ir, tipPts: pr ? [pr, ...ir] : ir, pathD: pD, areaD: aD, runway: quotaRunwayText(pts, bucket, now) };
+  }, [pts, bucket, now]);
+  const rem = Number.isFinite(bucket?.remaining) ? bucket.remaining : tipPts.length ? tipPts[tipPts.length - 1].rem : null;
+  const resetStr = safeDayHm(bucket?.reset);
+  const onMove = e => {
+    if (!tipPts.length) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const t = t0 + ((e.clientX - rect.left) / rect.width - P.l / W) / ((W - P.l - P.r) / W) * (t1 - t0);
+    if (t < tipPts[0].t) { setTip(null); return; }
+    let best = tipPts[0];
+    for (const p of tipPts) { if (p.t <= t) best = p; else break; }
+    setTip({ x: e.clientX, y: e.clientY, body: <><b>{label}</b><br />{Math.round(best.rem * 100)}% remaining<br /><span className="dim">{dayHm(best.t)}</span></> });
+  };
+  return (
+    <div className="quota-card">
+      <div className="quota-head">
+        <b>{label}</b>
+        <span className="mono">{rem !== null ? `${Math.round(rem * 100)}% left` : '—'}</span>
+      </div>
+      <div className="quota-meta">
+        <span>{resetStr ? `Resets ${resetStr}` : 'Reset time unknown'}</span>
+        <span>{runway}</span>
+      </div>
+      {tipPts.length ? (
+        <div className="chart">
+          <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${label} Gemini quota over the last 7 days`} onMouseMove={onMove} onMouseLeave={() => setTip(null)}>
+            {[0, 0.5, 1].map(t => <g key={t}><line className="grid-line" x1={P.l} x2={W - P.r} y1={y(t)} y2={y(t)} /><text className="axis" x={P.l - 6} y={y(t) + 4} textAnchor="end">{Math.round(t * 100)}%</text></g>)}
+            {areaD && <path d={areaD} fill="var(--shelf)" />}
+            {pathD && <path d={pathD} fill="none" stroke="var(--bar)" strokeWidth="1.75" />}
+            {inRange.length > 0 && <circle cx={x(inRange[inRange.length - 1].t)} cy={y(inRange[inRange.length - 1].rem)} r={inRange.length === 1 && !prior ? 3.5 : 3} fill="var(--bar)" />}
+            <text className="axis" x={P.l} y={H - 6}>{ist(t0, { day: 'numeric', month: 'short' })}</text>
+            <text className="axis" x={W - P.r} y={H - 6} textAnchor="end">now</text>
+          </svg>
+        </div>
+      ) : <div className="empty">No {winKey} quota history recorded yet.</div>}
+    </div>
+  );
+}
+
+function QuotaRunway({ setTip }) {
+  const [data, err] = usePoll('/api/quota-history', 30000);
+  const tick = useNow(60000);
+  const now = useMemo(() => Date.now(), [data, tick]);
+  const byWin = useMemo(() => {
+    const out = { weekly: [], '5h': [] };
+    for (const e of data?.history || []) {
+      const t = Date.parse(e.at);
+      if (!Number.isFinite(t) || !Number.isFinite(e.remaining)) continue;
+      (out[e.window] ||= []).push({ t, rem: e.remaining });
+    }
+    for (const k of Object.keys(out)) out[k].sort((a, b) => a.t - b.t);
+    return out;
+  }, [data]);
+  const buckets = data?.current?.buckets || [];
+  const lim = data?.claudeLimit;
+  const limUntil = safeDayHm(lim?.until);
+  return (
+    <section className="panel span-12" aria-labelledby="quota-h">
+      <h2 id="quota-h">Gemini quota runway <span className="meta">last 7 days · step chart</span>
+        <span className="right">
+          {!data ? (err ? <span className="badge bad">Claude status unavailable</span> : <span className="badge">Loading…</span>)
+            : lim?.active
+              ? <span className="badge warn" title={lim.reason || undefined}>Claude paused{limUntil ? ` until ${limUntil}` : ''}</span>
+              : <span className="badge good">Claude available{limUntil ? ` · last limit ${limUntil}` : ''}</span>}
+        </span>
+      </h2>
+      {!data ? (err ? <div className="empty">Could not load quota history.</div> : <div className="skeleton" style={{ height: 140 }} />) : (
+        <>
+          {lim?.active && lim.reason && <div className="quota-claude reason">Claude limit: {lim.reason}</div>}
+          <div className="quota-grid">
+            {[['weekly', 'Weekly'], ['5h', '5-hour']].map(([k, lbl]) => (
+              <QuotaChart key={k} winKey={k} label={lbl} pts={byWin[k] || []} bucket={buckets.find(b => b.window === k)} now={now} setTip={setTip} />
+            ))}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 /* ---------- spend chart + runs ---------- */
 function Spend({ runs, setTip }) {
   const data = runs.filter(r => r.claude);
@@ -375,25 +503,25 @@ function Changes({ progress }) {
 
 /* ---------- page ---------- */
 function Standalone({ view }) {
-  const name = { live: 'Live coder', ide: 'IDE' }[view] || 'Model activity';
+  const name = { live: 'Live coder', ide: 'IDE', office: 'Precinct 7777' }[view] || 'Model activity';
   useEffect(() => { document.title = 'OSS Bot · ' + name; }, [name]);
   return (
     <div className="standalone">
       <header className="top slim"><div className="brand"><h1>{name}</h1><span>OSS Bot</span></div></header>
-      {view === 'live' ? <LiveCoder /> : view === 'ide' ? <Ide /> : <Activity />}
+      {view === 'live' ? <LiveCoder /> : view === 'ide' ? <Ide /> : view === 'office' ? <Precinct /> : <Activity />}
     </div>
   );
 }
 
 export default function App() {
   const view = new URLSearchParams(location.search).get('view');
-  if (view === 'live' || view === 'activity' || view === 'ide') return <Standalone view={view} />;
+  if (view === 'live' || view === 'activity' || view === 'ide' || view === 'office') return <Standalone view={view} />;
   return <Dashboard />;
 }
 
 function Dashboard() {
   const [st, err] = usePoll('/api/status', 3000);
-  const [wins, setWins] = useState({ live: false, act: false, ide: false });
+  const [wins, setWins] = useState({ live: false, act: false, ide: false, office: false });
   const toggle = k => setWins(w => ({ ...w, [k]: !w[k] }));
   const now = useNow();
   const [tip, setTip] = useState(null);
@@ -407,6 +535,7 @@ function Dashboard() {
           <button className="btn" aria-pressed={wins.live} onClick={() => toggle('live')}><Eye size={15} aria-hidden="true" />Live coder</button>
           <button className="btn" aria-pressed={wins.act} onClick={() => toggle('act')}><ActivityIcon size={15} aria-hidden="true" />Model activity</button>
           <button className="btn" aria-pressed={wins.ide} onClick={() => toggle('ide')}><Code2 size={15} aria-hidden="true" />IDE</button>
+          <button className="btn" aria-pressed={wins.office} onClick={() => toggle('office')}><Shield size={15} aria-hidden="true" />Precinct</button>
         </div>
         {st && <div className="health">
           <span className="item"><span className={'dot ' + (err ? 'bad' : 'good')} />{err ? 'Dashboard offline' : 'Live'}</span>
@@ -429,6 +558,7 @@ function Dashboard() {
           </div>
           <Runs runs={st.runs} />
           <Spend runs={st.runs} setTip={setTip} />
+          <QuotaRunway setTip={setTip} />
           <SelfWork onIde={() => setWins(w => ({ ...w, ide: true }))} />
           <MorningDigest />
           <Changes progress={st.progress || []} />
@@ -440,6 +570,8 @@ function Dashboard() {
         initial={{ x: 24, y: Math.max(80, window.innerHeight - 560), w: Math.min(900, window.innerWidth - 48), h: 500 }}><Activity /></FloatWin>}
       {wins.ide && <FloatWin title="IDE" sub="the working copy the model is editing, live" view="ide" onClose={() => toggle('ide')}
         initial={{ x: 16, y: 64, w: window.innerWidth - 32, h: window.innerHeight - 90 }}><Ide /></FloatWin>}
+      {wins.office && <FloatWin title="Precinct" sub="Precinct 7777 — live pixel-art pipeline view" view="office" onClose={() => toggle('office')}
+        initial={{ x: 24, y: 56, w: Math.min(1260, window.innerWidth - 48), h: Math.min(780, window.innerHeight - 84) }}><Precinct /></FloatWin>}
       {tip && <div className="tip" role="tooltip" style={{ left: Math.min(tip.x + 14, window.innerWidth - 380), top: tip.y + 16 }}>{tip.body}</div>}
     </div>
   );

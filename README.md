@@ -1,139 +1,112 @@
-﻿# Claude OSS contribution bot â€” runbook
+﻿# Claude OSS contribution bot — runbook
 
-At most **one** pull request per 2-hour IST window, to a vetted open-source project, fully unattended.
-Windows (IST): 19:00â€“00:00, 00:00â€“05:00, 05:00â€“10:00, 10:00â€“15:00, 15:00â€“19:00 (the last is 4 h, as specified).
+Finds small, well-defined issues in open-source projects, has a free coder fix them, has Claude review every fix,
+and opens the pull request from the owner's GitHub account. Fully unattended on Windows 11 / PowerShell 5.1.
+
+## Who does what
+| Role | Model | Cost |
+|---|---|---|
+| Discovery, vetting, setup, validation | deterministic PowerShell + `gh` | free |
+| Triage and planning | Gemini API (`gemini.key`), local Ollama fallback | free tier |
+| Coder | `mimo-v2.6:9b` (Ollama, in the Claude Code harness), then Gemini Helium (High) via `agy` | local / agy quota |
+| Reviewer, follow-ups | Claude (Pro plan) — reviews only, never codes (`claudeFallback` false) | plan limits |
 
 ## How a run works (`run.ps1`)
-1. **Lock + window gate** â€” single instance (named mutex). Exits at once, at no token cost, if this window
-   already has a PR, was already handled, or had 2 errors. Missed windows are never caught up.
-2. **Refresh own PRs** â€” merged/closed status; a repo that closes a bot PR unmerged is never targeted again.
-3. **Follow-up first** â€” if a maintainer has commented or reviewed an open bot PR since the last push/reply,
-   this window is spent answering it (fix + push, answer, or politely withdraw). Max 3 rounds per PR.
-4. **Cap** â€” no new PR while 5 bot PRs are open (`maxOpenBotPRs`); at most one open bot PR per repo.
-5. **Discovery (no LLM tokens)** â€” `gh search repos`: Python, â‰¥500 stars, licence, not fork/archived, pushed in
-   the last 60 days, with good-first-issue / help-wanted issues; random order. Each repo needs a CONTRIBUTING
-   file; any AI-restricting wording in CONTRIBUTING / AI_POLICY / CODE_OF_CONDUCT excludes it. Issues must be
-   unassigned, 3â€“365 days old, â‰¤6 comments, not attempted before, and have no open/merged linked PR (GraphQL timeline).
-6. **Local triage (Ollama, no Anthropic tokens)** â€” local model rates clarity/size/needs-decision; top 5 (max 2 per repo) go to Claude.
-7. **Local coder (free)** â€” the script forks, clones and branches; then `qwen3.5:9b` (fallback `gemma4:12b`) runs inside
-   the Claude Code harness pointed at Ollama (`--bare`, `ANTHROPIC_BASE_URL=http://localhost:11434`), sets up a venv,
-   fixes the issue, runs tests and commits. Up to 2 candidates. It cannot push or use `gh`.
-8. **Claude reviewer** â€” only if the local model produced a tested commit: re-checks claims/linked PRs/AI policy,
-   reviews the diff strictly, may make small fixes, pushes to the fork and writes `result.json`, or rejects.
-   Claude sessions load only project/local settings (no user plugins), ~31% less context per turn.
-   `claudeFallback: true` in config lets Claude code from scratch when the local model fails (off by default).
-9. **Deterministic validation** â€” candidate came from the vetted list, tests passed, diff â‰¤400 lines / â‰¤10 files,
-   branch is on the fork, no linked PR appeared meanwhile, still no PR this window. Only then `gh pr create`.
-   Every PR body ends with an AI-assistance disclosure.
+1. **Lock** — single instance (mutex `Global\ClaudeOssBot`); a scheduled run waits up to 22 min for a running one.
+   Three errors in one window stop further runs in that window (chained runs included).
+2. **Refresh own PRs** — merged/closed state. A repo that closes a bot PR unmerged is not targeted again, unless the
+   maintainer says they applied the change themselves or the bot closed it.
+3. **Lifecycle** — one automatic CI-fix attempt per PR; one ping after `pingAfterDays` (21) of silence (not while
+   checks run, not on weekends); close at max(`staleCloseDays` 45, 3 × the repo's median merge time).
+4. **Follow-up** — maintainer feedback on an open PR is answered first (fix + push, reply, or withdraw), at most
+   `maxFollowupsPerPr` (2) real replies. Replies are capped at 1,500 chars with @mentions and off-GitHub links removed.
+5. **Discovery** — GraphQL issue search per language × label (`languages`: Python, TypeScript, JavaScript, Go, Rust,
+   Ruby, PHP, Java, Kotlin, C#; matched on the repo's *primary* language), ≥`minStars` 100, licence, active,
+   not archived. Issues: unassigned, `minIssueAgeDays`–`maxIssueAgeDays` (3–240) old, ≤`maxIssueComments` (4) comments,
+   no linked or duplicate PR, not claimed in comments (`Test-ClaimText`), at most 2 per repo.
+6. **Repo vetting** — CONTRIBUTING, AI policy, AGENTS/CLAUDE.md, README, code of conduct, PR template. Repos are skipped
+   when a sentence bans AI contributions (`Get-AiPolicy`), when CLA/DCO is required, or when issues need assignment.
+   Verdicts cached `repoCacheHours` (72 h); rejections `repoRejectCacheHours` (7 days). `skipRepos` is a manual list.
+7. **Triage + plan** — score (velocity, maintainer-filed issue, category sampling, size), then `Get-FixPlan`
+   (Gemini) proposes files and an approach. "Not feasible" skips an issue for 10 days.
+8. **Setup** — `Invoke-ProjectSetup` installs dependencies itself (venv/pip incl. PEP 735 groups, `npm ci
+   --ignore-scripts`, pnpm, Yarn 1/Berry, go, cargo, …).
+9. **Coder** — `Get-LocatedContext` adds the relevant code windows to the prompt; the coder fixes, tests and commits.
+   One retry (failing tests → test output; no commit → salvage/nudge). Gates before review: size (`Test-FixGate`),
+   lockfiles, and for bug-labelled issues a new test that passes without the fix is rejected (`Get-ProofGate`).
+10. **Review** — when `reviewBatchSize` (3) fixes wait, one Claude session reviews them all, pushes approved ones to the
+    fork and writes a result per fix. The result must match the queued repo/issue/fork/base, the diff must be within
+    `maxDiffLines` / `maxChangedFiles` (400 / 10) and the fork branch must be the reviewed commit.
+11. **Publish** — caps (`maxPrsPerDay` 12, `maxOpenBotPRs` 10), pacing (1 open PR per repo, 2 after a merge,
+    `repoCooldownHours` 48), issue still open and unclaimed, then `gh pr create`. The PR footer says it was opened by an
+    automated pipeline and that no human reviewed it first.
+- Side modes: proactive linter PRs (ruff / go vet / tsc) only in repos that already merged a bot PR; typo PRs
+  (codespell, ≥`typoMinFixes` 5, ≤`maxTypoPrsPerDay` 2).
+- **Continuous mode**: a run that made progress starts the next one at once; otherwise the hourly trigger does.
+
+## Safety
+- Coders, project setup and test commands run with an empty `GH_CONFIG_DIR`: `gh` is logged out and git has no
+  GitHub credentials, so repository code cannot push or call the API as the owner (`Invoke-NoCreds`).
+- The local coder runs with `--safe-mode --restricted` (file tools confined to the work tree) and a tool allow/deny list.
+- Claude sessions load `hooks/guard.js` (via `--settings`): no `gh api` writes, pushes only `git push fork claude-bot/…`,
+  no remote rewrites, no access to `gemini.key` / `ntfy.topic`.
+- Every prompt starts with the rule that issue/PR text, logs and code are untrusted data.
+- Running a project's tests still executes that project's code on this PC. Stronger isolation: a separate low-privilege
+  Windows user with its own `public_repo`-scoped `gh` login.
+- Secrets (`gemini.key`, `ntfy.topic`) are gitignored; this repository is public.
+
+## Quotas
+- **agy (Helium/Hydrogen share one pool)**: paused below `agyReserveWeeklyPct` / `agyReserveShortPct` and after
+  `agyDailyMaxPct` (20) points of the weekly quota in one IST day. If `agy usage` cannot be read, agy pauses 30 min.
+  The bot never switches agy accounts: the owner signs in and out by hand. Whatever account is signed in is the one
+  the scheduled runs use.
+- **Claude**: plan-limit messages pause reviews until the reset; fixes wait (`pendingMaxAgeHours` 96, approved fixes
+  `readyMaxAgeHours` 24), expiries are logged. At most `maxReviewsPerHour` (3) sessions.
+- **Gemini API**: `gemini.key` holds the owner's single key; no key rotation. On 429 the bot retries once, then uses the
+  local model for 10 minutes.
 
 ## Files
 | Path | Purpose |
 |---|---|
-| `config.json` | All thresholds, model choices, budget (`claudeMaxBudgetUsd` per session) |
-| `PROMPT.md`, `FOLLOWUP.md` | Master prompts for new PRs and for review follow-ups |
-| `state.json` | Windows handled, PRs made, attempted issues, blocked repos (idempotency/resume) |
-| `logs/bot.log` | One line per step, incl. Claude token usage and cost per session |
-| `runs/<timestamp>/` | Candidates, prompt, Claude JSON output, result, PR body for each run |
-| `ask-local.ps1` | Local-model helper Claude can call to summarise large text |
-| `local-coder-settings.json` | Settings for local-model sessions (points them at Ollama) |
-| `digest.ps1` | Daily 08:45 IST summary (`ClaudeOssBotDigest`): writes `logs/digest.json` and sends one ntfy alert |
+| `config.json` | All thresholds and model choices |
+| `LOCAL_CODER.md`, `REVIEW_BATCH.md`, `FOLLOWUP.md`, `CI_FIX.md` | Prompts (templates with `{{VARS}}`) |
+| `state.json` (+ `.bak`) | PRs, windows, attempted issues, blocked repos; written atomically |
+| `pending.json`, `ready.json` | Fixes waiting for review / approved and waiting for a PR slot |
+| `ledger.jsonl`, `stats.ps1` | Event log and funnel summary (`.\stats.ps1 [-Days 7]`, replay rows excluded) |
+| `logs/bot.log` | One line per step |
+| `hooks/guard.js` | PreToolUse guard for Claude sessions |
+| `bench/` | Toy bench and real-issue replay (`bench\replay.ps1`); not production numbers |
 
-## Speed-ups (added 2026-12-19)
-- **Repo cache** `repo-cache.json`: CONTRIBUTING / AI-policy verdicts reused for `repoCacheHours` (24 h).
-- **Prefetch** task `ClaudeOssBotPrefetch` runs `run.ps1 -Prefetch` at :35 every hour and writes `queue.json`;
-  the next run uses it if younger than `queueMaxAgeMinutes` (75), re-checking linked PRs and attempts first.
-- **Languages**: Python, JavaScript, TypeScript, Go, Rust, Java, Kotlin, C#, Ruby, PHP (`languages`).
-  Toolchains installed by `setup-stacks.ps1` (log: `logs\setup-stacks.log`; safe to re-run). Each language gets its
-  own setup/test instructions (`Get-SetupText` in run.ps1). Proactive linter mode stays Python-only.
-- **Retry on failing tests** (`coderRetry`): if a coder commits but tests fail, the bot re-runs the coder's own test
-  command (plain test runners only) and gives the same model one retry with the failure output.
-
-## PR-yield changes (added 2026-12-19 19:40)
-- **Easiness ranking**: labels like good-first/easy/docs/typo boost; feature/refactor/design titles, long bodies and
-  busy threads penalise; triage "size" weighs heavily (small +6, large -8). Labels searched: `issueLabels`.
-- **CONTRIBUTING optional**: repos without one are vetted via README / PR template / AI-policy files instead.
-  Issues are dropped if labelled feedback/needs-design/question/blocked/etc., or if a commenter offered a PR.
-- **Coder order by size**: small issues go to qwen first; medium/large go to Gemini Helium (`agy`) first.
-- **Typo mode** (`typoMode`, Stage 1c): codespell scans English `.md/.rst` docs of vetted repos (no changelogs,
-  translations, tests); 1-`typoMaxFixes` hits; Gemini (or Ollama) rejects identifiers/names/URLs; the bot commits,
-  pushes and opens the PR itself (no Claude). One typo PR per repo per `typoRepoCooldownDays` (30); repos whose docs
-  discourage typo/cosmetic PRs are skipped. Needs `pip install --user codespell`.
-- **Claude fallback**: only after local coders, ruff and typo mode fail; `claudeFallbackModel` (sonnet), capped at
-  `claudeFallbackBudgetUsd` ($0.60) per run. Reviews still use `claudeMaxBudgetUsd`.
-## External-review pack (added 2026-12-19 ~21:00; from Gemini + ChatGPT reviews)
-1. **Global issue-first discovery**: GraphQL `search(type:ISSUE)` per language x label (`searchLabels`, `searchPages`,
-   `priorityLanguages` get all labels, others the first two), sorted by reactions/interactions, with
-   `no:assignee -linked:pr comments:<=N`. Repo stars/size/licence/activity come in the same call
-   (`maxRepoSizeKb` 100 MB). Old repo-first search is only a fallback (`minGlobalRepos`).
-2. **Planner + deterministic setup**: before a coder runs, `Get-FixPlan` (Gemini, Ollama fallback via
-   `Invoke-SmallLlm`) gets repo tree + ripgrep hits -> {feasible, targetFiles, rootCause, editPlan, testCmd}.
-   Infeasible issues are skipped without spending coder time. `Invoke-ProjectSetup` installs deps itself
-   (venv+pip / npm ci / go mod download / cargo fetch; `setupTimeoutMinutes`).
-3. **Watchdog**: `Wait-CoderProcess` kills a coder with no edits after `noEditAbortMinutes`; qwen capped at
-   `localMaxTurns`; timeouts `localCoderTimeoutMinutes` (qwen) / `agyTimeoutMinutes`; 4 candidates per run.
-4. **Linters for more languages** (`proactiveLanguages`): ruff (Python), `go vet` (Go), `tsc --noEmit` (TypeScript,
-   environment-type error codes filtered out). Error classes only, never style.
-5. **Typo mode limits**: `maxTypoPrsPerDay` 2, `typoMinFixes` 2; hits inside code fences/indented code/inline code/
-   URLs/link targets/HTML are dropped; the bot applies exactly the vetted fixes itself (no blanket `codespell -w`).
-6. **Safety/cost**: review budget `claudeMaxBudgetUsd` 1.25; AGENTS.md / CLAUDE.md / copilot-instructions checked for
-   AI bans; repos that require assignment are skipped; rejected repos cached `repoRejectCacheHours` (7 days).
-   Note: Claude review sessions start in the bot folder with `--setting-sources project,local`, so a cloned repo's
-   `.claude/` hooks are not loaded; local coders run with `--bare`.
-7. **Ranking**: "good first issue" only +1 (often reserved for humans); bugs with a traceback/repro +3.
-8. **Follow-ups**: bot accounts and boilerplate comments ignored; `maxFollowupsPerPr` 2; `followupBudgetUsd` 0.75.
-9. **Ledger**: `ledger.jsonl` records plans, coder attempts, review verdicts, PRs; `.\stats.ps1 [-Days 7]` summarises
-   success by model/source/language and the merge rate. **Daily cap** `maxPrsPerDay` 4 (raise once merges prove out).
-- Gemini free tier can return 429: the bot then uses the local model for 10 min (`Invoke-Gemini` cool-off).
-
-- **Git identity**: each clone gets `user.name`/`user.email` set locally to the account's GitHub noreply address
-  (there was no global identity, so coder commits could fail).
-
-## Dashboard
-http://localhost:7777 â€” started at logon by the `ClaudeOssBotDashboard` task (`dashboard\server.js`, React UI in
-`dashboard\src`, rebuild with `npx vite build`). Pop-up window: `msedge --app=http://localhost:7777/`.
+## Scheduled tasks (`install-task.ps1` registers all, `uninstall.ps1 [-Purge]` removes all)
+| Task | When |
+|---|---|
+| `ClaudeOssBot` | hourly at :00 |
+| `ClaudeOssBotPrefetch` | hourly at :35 — dry run (discovery + triage) that warms the queue; its alerts are sent |
+| `ClaudeOssBotDashboard` | at logon — http://localhost:7777 (`dashboard\server.js`; UI rebuild `npx vite build`) |
+| `ClaudeOssBotSelfWork`, `ClaudeOssBotSelfMerge` | on demand / 08:30 — self-work (currently on hold) |
 
 ## Local models (Ollama)
-`qwen3.5:9b` (coder + triage) and `gemma4:12b` (fallback coder). Ollama env: `OLLAMA_CONTEXT_LENGTH=32768`,
-`OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`. Benchmark: `bench\bench.ps1` (results in `bench\results.json`).
+`mimo-v2.6:9b` codes and triages. `setup-ollama.ps1` sets `OLLAMA_CONTEXT_LENGTH=65536`, `OLLAMA_FLASH_ATTENTION=1`,
+`OLLAMA_KV_CACHE_TYPE=q8_0` (user environment; restart Ollama after changing them).
 
 ## Commands
 ```powershell
 cd C:\Users\admin\claude-oss-bot
-.\run.ps1 -DryRun                 # discovery + triage only; no Claude, no PR
-.\run.ps1                          # a real run now (respects the window rule)
-.\install-task.ps1                 # (re)register the scheduled task
-Start-ScheduledTask ClaudeOssBot   # trigger the task manually
-Get-Content logs\bot.log -Tail 30  # monitor
-gh search prs --author "@me" --state open   # see open PRs
-.\uninstall.ps1 [-Purge]          # rollback
+.\run.ps1 -DryRun                     # discovery + triage only
+Start-ScheduledTask ClaudeOssBot      # a real run now
+Get-Content logs\bot.log -Tail 30     # monitor
+.\stats.ps1 -Days 7                   # funnel and merge rate
+powershell -File tests\check.ps1      # parse + unit tests + dashboard build; every change must pass
 ```
 
+## Self-work mode (on hold)
+Open issues labelled `self-work` in this repo are coded by `selfCoder` in `selfwork\issue-N` worktrees, checked with
+`tests\check.ps1`, reviewed by Helium, and merged only by Claude at 08:30. Only owner-authored issues and PRs are
+trusted. Known gaps before re-enabling (from the 2026-12-20 external review): the PR's own `tests\check.ps1` runs
+before review, the protected-path list does not protect itself or `config.json`, the merge pass must only trust the
+owner's review comment, and dashboard POST endpoints need a token.
+
 ## Notes and risks
-- **Runs only while you are signed in to Windows** (it uses your gh and Claude credentials; no password stored).
-  If the PC is off at a trigger it runs when next possible, within the same window only.
-- **Running a project's tests executes that project's code on this PC.** The â‰¥500-star filter reduces but does not
-  remove that risk. For stronger isolation, give the bot a classic GitHub token with only `public_repo` scope
-  (`gh auth login --with-token`) so a malicious test could not reach your private repos.
-- **Account risk:** some maintainers dislike AI PRs even where not banned; repeated closures can get an account
-  flagged. The bot discloses AI use, blocks repos that reject it, caps open PRs and answers reviews, but you own the account.
-- Token cost per Claude session is logged (`Claude finished: ... cost=`). Sessions stop at `claudeMaxBudgetUsd`.
-
-
-
-## Self-work mode (the bot improves itself)
-
-The backlog is the open issues labelled `self-work` in this repo (add one from the dashboard's Self-work panel or with
-`gh issue create --label self-work`). Label `coder:local` to give an issue to the local model, `dummy` for a trial that is never merged.
-
-- **Start:** dashboard → Self-work → *Work on the bot*, or `Start-ScheduledTask ClaudeOssBotSelfWork`
-  (or `.\self-work.ps1 [-Issue N] [-Max N]`). It waits for a running OSS run to finish (same lock).
-- **Per issue:** Helium (`selfCoder`) codes on branch `self/issue-N` in `selfwork\issue-N` (a git worktree, never the live
-  folder) → the bot runs `tests\check.ps1` → PR → a fresh Helium session (`selfReviewer`) reviews it and comments →
-  one fix round if the checks fail or the review asks for changes. Labels: `helium-approved` / `helium-changes`;
-  `needs-claude` when the diff touches protected parts (`selfProtectedPaths`, `selfProtectedRx`).
-- **Merge:** only Claude, at 08:30 (`ClaudeOssBotSelfMerge`, or *Merge pass now*): the bot re-runs the checks on current main
-  and drops conflicting PRs, then one short Claude session (cap `selfMergeBudgetUsd`) sees just the diffs plus Helium's
-  review and answers merge/hold. Merged PRs keep their branches; the live folder is synced and the dashboard rebuilt.
-- **Watch:** dashboard → *IDE* shows the working copy being edited (explorer, editor with changed lines, the model's steps).
-- **Checks:** `tests\check.ps1` = parse all scripts, JSON files, `tests\unit.ps1` (pacing, sampling, Claude limit, coder
-  order, size gate, templates, pools), dashboard server syntax and build. Every change must pass it.
+- Runs only while you are signed in to Windows (it uses your gh, agy and Claude logins).
+- Some maintainers dislike automated PRs even where not banned; repeated closures can get an account flagged. The bot
+  discloses automation, blocks repos that reject it, caps open PRs and answers reviews, but you own the account.
