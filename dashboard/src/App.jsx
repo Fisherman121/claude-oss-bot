@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   GitPullRequest, GitMerge, MessageSquare, Minus, CirclePause, CircleX, Check, CircleDot, Circle, Clock, Cpu,
   CalendarClock, ChevronRight, TriangleAlert, CircleCheck,
-  Eye, Activity as ActivityIcon, Code2,
+  Eye, Activity as ActivityIcon, Code2, Shield,
 } from 'lucide-react';
 import { FloatWin, LiveCoder, Activity, Ide } from './Live.jsx';
 import { SelfWork } from './SelfWork.jsx';
+import { Precinct } from './precinct/Precinct.jsx';
 
 /* ---------- data hooks & formatting ---------- */
 function usePoll(url, ms) {
@@ -486,25 +487,25 @@ function Changes({ progress }) {
 
 /* ---------- page ---------- */
 function Standalone({ view }) {
-  const name = { live: 'Live coder', ide: 'IDE' }[view] || 'Model activity';
+  const name = { live: 'Live coder', ide: 'IDE', office: 'Precinct 7777' }[view] || 'Model activity';
   useEffect(() => { document.title = 'OSS Bot · ' + name; }, [name]);
   return (
     <div className="standalone">
       <header className="top slim"><div className="brand"><h1>{name}</h1><span>OSS Bot</span></div></header>
-      {view === 'live' ? <LiveCoder /> : view === 'ide' ? <Ide /> : <Activity />}
+      {view === 'live' ? <LiveCoder /> : view === 'ide' ? <Ide /> : view === 'office' ? <Precinct /> : <Activity />}
     </div>
   );
 }
 
 export default function App() {
   const view = new URLSearchParams(location.search).get('view');
-  if (view === 'live' || view === 'activity' || view === 'ide') return <Standalone view={view} />;
+  if (view === 'live' || view === 'activity' || view === 'ide' || view === 'office') return <Standalone view={view} />;
   return <Dashboard />;
 }
 
 function Dashboard() {
   const [st, err] = usePoll('/api/status', 3000);
-  const [wins, setWins] = useState({ live: false, act: false, ide: false });
+  const [wins, setWins] = useState({ live: false, act: false, ide: false, office: false });
   const toggle = k => setWins(w => ({ ...w, [k]: !w[k] }));
   const now = useNow();
   const [tip, setTip] = useState(null);
@@ -518,6 +519,7 @@ function Dashboard() {
           <button className="btn" aria-pressed={wins.live} onClick={() => toggle('live')}><Eye size={15} aria-hidden="true" />Live coder</button>
           <button className="btn" aria-pressed={wins.act} onClick={() => toggle('act')}><ActivityIcon size={15} aria-hidden="true" />Model activity</button>
           <button className="btn" aria-pressed={wins.ide} onClick={() => toggle('ide')}><Code2 size={15} aria-hidden="true" />IDE</button>
+          <button className="btn" aria-pressed={wins.office} onClick={() => toggle('office')}><Shield size={15} aria-hidden="true" />Precinct</button>
         </div>
         {st && <div className="health">
           <span className="item"><span className={'dot ' + (err ? 'bad' : 'good')} />{err ? 'Dashboard offline' : 'Live'}</span>
@@ -551,6 +553,8 @@ function Dashboard() {
         initial={{ x: 24, y: Math.max(80, window.innerHeight - 560), w: Math.min(900, window.innerWidth - 48), h: 500 }}><Activity /></FloatWin>}
       {wins.ide && <FloatWin title="IDE" sub="the working copy the model is editing, live" view="ide" onClose={() => toggle('ide')}
         initial={{ x: 16, y: 64, w: window.innerWidth - 32, h: window.innerHeight - 90 }}><Ide /></FloatWin>}
+      {wins.office && <FloatWin title="Precinct" sub="Precinct 7777 — live pixel-art pipeline view" view="office" onClose={() => toggle('office')}
+        initial={{ x: 24, y: 56, w: Math.min(1260, window.innerWidth - 48), h: Math.min(780, window.innerHeight - 84) }}><Precinct /></FloatWin>}
       {tip && <div className="tip" role="tooltip" style={{ left: Math.min(tip.x + 14, window.innerWidth - 380), top: tip.y + 16 }}>{tip.body}</div>}
     </div>
   );
