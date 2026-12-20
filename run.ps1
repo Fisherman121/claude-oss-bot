@@ -323,6 +323,14 @@ function Invoke-AgyCoder([string]$model, [string]$promptFile, [string]$workPath,
 }
 
 # Gemini (agy) quota: Helium and Hydrogen share one weekly and one 5-hour limit. Read with `agy usage --json`
+# Daily Gemini limit (config agyDailyMaxPct, 0 = off): percentage points of the weekly bucket used since local
+# midnight. $start is {date, remaining} from the day's first reading; a weekly reset (remaining goes up) starts afresh.
+function Get-AgyDayBudget($start, [double]$remaining, [string]$day, [double]$limitPct) {
+  if (-not $start -or [string]$start.date -ne $day -or $remaining -gt [double]$start.remaining) { $start = [pscustomobject]@{ date = $day; remaining = $remaining } }
+  $spent = [math]::Round(([double]$start.remaining - $remaining) * 100, 1)
+  return [pscustomobject]@{ dayStart = $start; spent = $spent; over = ($limitPct -gt 0 -and $spent -ge $limitPct) }
+}
+
 # (cached 5 min in logs/agy-usage.json). Below the reserve (config agyReserveWeeklyPct / agyReserveShortPct),
 # agy coders are skipped until the bucket resets, so the bot never drains the user's whole allowance.
 function Get-AgyQuota([switch]$Fresh) {
@@ -343,9 +351,15 @@ function Get-AgyQuota([switch]$Fresh) {
         $paused = $true; $why = "$($b.window) limit at $([int]($rem * 100))% (reserve $([int]($reserve * 100))%)"
         $r = [datetime]::Parse([string]$b.reset_time).ToUniversalTime(); if (-not $until -or $r -gt $until) { $until = $r } } } }
   if (-not $buckets.Count) { return $null }
-  $wasPaused = $false; if (Test-Path $f) { try { $wasPaused = [bool](Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json).paused } catch {} }
+  $prev = $null; if (Test-Path $f) { try { $prev = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+  $wasPaused = [bool]$prev.paused; $dayStart = $null
+  $wk = @($buckets | Where-Object { $_.window -match 'week' })[0]
+  if ($wk) {
+    $db = Get-AgyDayBudget $prev.dayStart ([double]$wk.remaining) ((Get-Ist).ToString('yyyy-MM-dd')) ([double]$cfg.agyDailyMaxPct); $dayStart = $db.dayStart
+    if ($db.over -and -not $paused) { $paused = $true; $until = (Get-Date).Date.AddDays(1).ToUniversalTime()
+      $why = "daily Gemini limit: $($db.spent) points of the weekly quota used today (limit $($cfg.agyDailyMaxPct))" } }
   if ($paused -and -not $wasPaused) { Send-Alert 'OSS bot: Gemini quota low' "$why. Gemini coders paused until $($until.ToLocalTime().ToString('ddd HH:mm')); the local model codes meanwhile." '' 'default' 'hourglass' }
-  $o = [pscustomobject]@{ at = (Get-Date).ToString('o'); buckets = $buckets; paused = $paused; until = $(if ($until) { $until.ToString('o') } else { $null }); why = $why }
+  $o = [pscustomobject]@{ at = (Get-Date).ToString('o'); buckets = $buckets; paused = $paused; until = $(if ($until) { $until.ToString('o') } else { $null }); why = $why; dayStart = $dayStart }
   try { [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Depth 4), $utf8) } catch {}
   $hf = Join-Path $LogDir 'agy-usage-history.jsonl'; $hfTmp = "$hf.tmp.$PID"
   try {

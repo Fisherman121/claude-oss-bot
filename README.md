@@ -126,7 +126,9 @@ The backlog is the open issues labelled `self-work` in this repo (add one from t
 
 - **Start:** dashboard → Self-work → *Work on the bot*, or `Start-ScheduledTask ClaudeOssBotSelfWork`
   (or `.\self-work.ps1 [-Issue N] [-Max N]`). It waits for a running OSS run to finish (same lock).
-- **Per issue:** the self coder (`selfCoder`, mimo by default) codes on branch `self/issue-N` in `selfwork\issue-N` (a git worktree, never the live
+- **Gemini quota:** agy coders, reviews and audits pause below the weekly/5-hour reserve (`agyReserveWeeklyPct`,
+  `agyReserveShortPct`) and once `agyDailyMaxPct` points of the weekly quota are used in a day (0 = no daily limit).
+- **Per issue:** the self coder (`selfCoder`, mimo by default) codes on (if it makes no changes or fails the checks, `selfFallbackCoder` codes it once from scratch) branch `self/issue-N` in `selfwork\issue-N` (a git worktree, never the live
   folder) → the bot runs `tests\check.ps1` → PR → a fresh Helium session (`selfReviewer`) reviews it and comments →
   one fix round if the checks fail or the review asks for changes. Labels: `helium-approved` / `helium-changes`;
   `needs-claude` when the diff touches protected parts (`selfProtectedPaths`, `selfProtectedRx`).
