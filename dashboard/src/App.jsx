@@ -168,6 +168,72 @@ function Now({ st, now }) {
   );
 }
 
+/* ---------- pipeline funnel ---------- */
+function PipelineFunnel() {
+  const [days, setDays] = useState(7);
+  const [lang, setLang] = useState('');
+  const [cat, setCat] = useState('');
+  const qs = useMemo(() => {
+    const p = new URLSearchParams({ days: String(days) });
+    if (lang) p.set('lang', lang);
+    if (cat) p.set('cat', cat);
+    return p.toString();
+  }, [days, lang, cat]);
+  const [data, err] = usePoll(`/api/funnel?${qs}`, 30000);
+  const stages = data?.stages || [];
+  const max = Math.max(1, ...stages.map(s => s.count));
+  const total = stages[0]?.count || 0;
+  const biggest = data?.biggestDrop;
+  const langs = data?.languages || [];
+  const cats = data?.categories || [];
+  return (
+    <section className="panel span-12" aria-labelledby="pf-h">
+      <div className="pf-head">
+        <h2 id="pf-h">Pipeline funnel <span className="meta">last {days} day{days === 1 ? '' : 's'}{total ? ` · ${total} planned` : ''}</span></h2>
+        <div className="pf-filters">
+          <span className="tabs" role="group" aria-label="Time window">
+            {[1, 7, 30].map(d => <button key={d} type="button" aria-pressed={days === d} onClick={() => setDays(d)}>{d}d</button>)}
+          </span>
+          <select aria-label="Filter by language" value={lang} onChange={e => setLang(e.target.value)}>
+            <option value="">All languages</option>
+            {langs.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+          <select aria-label="Filter by category" value={cat} onChange={e => setCat(e.target.value)}>
+            <option value="">All categories</option>
+            {cats.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+        </div>
+      </div>
+      {!data ? (err ? <div className="empty">Could not load pipeline funnel.</div> : <div className="skeleton" style={{ height: 180 }} />)
+        : stages.every(s => s.count === 0) ? <div className="empty">No pipeline events recorded for this filter.</div>
+          : (
+            <div className="pf-rows" role="list" aria-label="Pipeline funnel stages">
+              {stages.map(s => {
+                const isDrop = biggest === s.key;
+                const w = Math.min(100, Math.round((s.count / max) * 100));
+                return (
+                  <div key={s.key} role="listitem" className={'pf-row' + (isDrop ? ' drop' : '')}>
+                    <div className="pf-label">
+                      <span>{s.label}</span>
+                      {isDrop && <span className="badge bad">biggest drop −{s.drop} ({s.dropPct}%)</span>}
+                    </div>
+                    <div className="pf-bar-wrap" aria-hidden="true">
+                      <div className="pf-bar" style={{ width: `${w}%` }} />
+                    </div>
+                    <div className="pf-num">{s.count}</div>
+                    <div className="pf-conv">{s.convPct === null ? '—' : `${s.convPct}%`}</div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+      {data && (lang || cat) && (
+        <div className="funnel-cap">Events without language or category inherit from matching repo entries when available; unmatched events are excluded.</div>
+      )}
+    </section>
+  );
+}
+
 /* ---------- live log ---------- */
 function Log() {
   const [f, setF] = useState('bot');
@@ -562,6 +628,7 @@ function Dashboard() {
         <main className="grid">
           <Now st={st} now={now} />
           <Tracks st={st} now={now} setTip={setTip} />
+          <PipelineFunnel />
           <Log />
           <div className="span-5 side">
             <Prs st={st} />
