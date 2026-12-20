@@ -883,11 +883,42 @@ async function office() {
       since: lastGateEv?.at || null,
     },
     {
-      id: 'tech', name: 'Tech', role: 'Setup & Forensics', sprite: 'dev-2', station: activeStation === 'forensics' ? 'forensics' : 'supply',
-      mood: moodOf(activeStation === 'forensics' ? stById.forensics : stById.supply),
-      bubble: activeStation === 'forensics' ? 'Running tests' : activeStation === 'supply' ? 'Setting up deps' : null,
-      task: (activeStation === 'forensics' ? lastTestEv : lastSetupEv)?.repo || null,
-      since: (activeStation === 'forensics' ? lastTestEv : lastSetupEv)?.at || null,
+      id: 'tech', name: 'Tech', role: 'Setup, Forensics & Servers', sprite: 'dev-2',
+      station: activeStation === 'forensics'
+        ? 'forensics'
+        : activeStation === 'supply'
+          ? 'supply'
+          : (stById['server-closet']?.state === 'active' || stById['server-closet']?.state === 'warn')
+            ? 'server-closet'
+            : 'supply',
+      mood: moodOf(activeStation === 'forensics'
+        ? stById.forensics
+        : activeStation === 'supply'
+          ? stById.supply
+          : (stById['server-closet']?.state === 'active' || stById['server-closet']?.state === 'warn')
+            ? stById['server-closet']
+            : stById.supply),
+      bubble: activeStation === 'forensics'
+        ? 'Running tests'
+        : activeStation === 'supply'
+          ? 'Setting up deps'
+          : stById['server-closet']?.state === 'active'
+            ? `GPU ${g?.util ?? 0}% · ${Math.round(g?.temp ?? 0)}°C`
+            : stById['server-closet']?.state === 'warn'
+              ? 'Checking servers'
+              : null,
+      task: activeStation === 'forensics'
+        ? lastTestEv?.repo || null
+        : activeStation === 'supply'
+          ? lastSetupEv?.repo || null
+          : stById['server-closet']?.state === 'active'
+            ? (o?.loaded?.[0]?.name || (g ? `${g.util}% GPU` : null))
+            : null,
+      since: activeStation === 'forensics'
+        ? lastTestEv?.at || null
+        : activeStation === 'supply'
+          ? lastSetupEv?.at || null
+          : stById['server-closet']?.since || lastSetupEv?.at || null,
     },
     {
       id: 'mail', name: 'Mail Clerk', role: 'PR Publishing', sprite: 'Helper', station: 'mailroom',

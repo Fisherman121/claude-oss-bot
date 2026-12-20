@@ -51,17 +51,27 @@ export const DESK_GEOMETRY = {
 
 // Map Bullpen desk furniture ids (from layout.js) to their station id and default busy screen pair
 export const DESK_STATION_MAP = {
-  'd-1a': { station: 'dispatch',    pair: ['search', 'code'] },
-  'd-1b': { station: 'briefing',    pair: ['chat', 'code'] },
-  'd-1c': { station: 'triage',      pair: ['data', 'chart'] },
-  'd-2a': { station: 'supply',      pair: ['terminal', 'pipeline'] },
-  'd-2b': { station: 'forensics',   pair: ['code', 'tests'] },
-  'd-2c': { station: 'front-desk',  pair: ['mail', 'pipeline'] },
-  'd-3a': { station: 'records',     pair: ['terminal', 'security'] },
-  'd-3b': { station: 'desk-helium', pair: ['diff', 'code'] },
-  'd-3c': { station: 'desk-mimo',   pair: ['diff', 'code'] },
-  'd-3d': { station: 'sergeant',    pair: ['diff', 'tests'] },
+  'd-dispatch':  { station: 'dispatch',    pair: ['search', 'code'] },
+  'd-briefing':  { station: 'briefing',    pair: ['chat', 'code'] },
+  'd-triage':    { station: 'triage',      pair: ['data', 'chart'] },
+  'd-supply':    { station: 'supply',      pair: ['terminal', 'pipeline'] },
+  'd-forensics': { station: 'forensics',   pair: ['code', 'tests'] },
+  'd-front':     { station: 'front-desk',  pair: ['mail', 'pipeline'] },
+  'd-helium':    { station: 'desk-helium', pair: ['diff', 'code'] },
+  'd-mimo':      { station: 'desk-mimo',   pair: ['diff', 'code'] },
+  'd-sergeant':  { station: 'sergeant',    pair: ['diff', 'tests'] },
 };
+
+export function middleEllipsis(p, max = 34) {
+  const s = String(p || '');
+  if (s.length <= max) return s;
+  const parts = s.split('/');
+  const file = parts.pop() || s;
+  if (file.length >= max - 2) return '…' + file.slice(-(max - 1));
+  const budget = max - file.length - 2; // room for prefix + '/…/'
+  const prefix = parts.join('/');
+  return `${prefix.slice(0, Math.max(4, budget))}…/${file}`;
+}
 
 export function deskGeomForSrc(src) {
   for (const key of Object.keys(DESK_GEOMETRY)) {
@@ -403,65 +413,81 @@ export const DeskScreensSvg = React.memo(function DeskScreensSvg({ geometry: g, 
 });
 
 /**
- * Floating real-diff mini panel pinned above an active detective's desk
- * so the real file headers and +/- lines are clearly legible at a glance.
+ * Light-framed live diff callout tethered by an SVG leader line to the active detective's desk monitor.
+ * Only the inner diff viewport is dark (matching the desk monitor aesthetic).
  */
-export function LiveDeskHud({ x, y, model, repo, files, diff, onInspect }) {
+export function LiveDeskHud({ x, y, targetX, targetY, model, repo, files, diff, onInspect }) {
   const previewLines = useMemo(() => {
     if (!diff) return [];
     return diff
       .split('\n')
       .filter(l => l.startsWith('diff --git ') || l.startsWith('+++ b/') || l.startsWith('@@') || l.startsWith('+') || l.startsWith('-'))
       .filter(l => !l.startsWith('+++ /dev/null') && !l.startsWith('--- '))
-      .slice(0, 7);
+      .slice(0, 5);
   }, [diff]);
 
+  const tx = targetX ?? x;
+  const ty = targetY ?? y;
+
   return (
-    <div
-      className="pc-live-hud"
-      style={{ left: `${x}%`, top: `${y}%` }}
-      onClick={onInspect}
-      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onInspect(); } }}
-      role="button"
-      tabIndex={0}
-      title="Click to inspect active coder and full diff"
-    >
-      <div className="pc-live-hud-head">
-        <span className="pc-live-dot" />
-        <b>{model || 'LIVE DIFF'}</b>
-        {repo && <span className="repo">{repo.split('/').pop()}</span>}
+    <>
+      <svg className="pc-leader-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <line x1={x} y1={y} x2={tx} y2={ty} />
+        <circle cx={tx} cy={ty} r="0.85" />
+      </svg>
+      <div
+        className="pc-live-hud"
+        style={{ left: `${x}%`, top: `${y}%` }}
+        onClick={onInspect}
+        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onInspect(); } }}
+        role="button"
+        tabIndex={0}
+        title="Click to inspect active coder and full diff"
+      >
+        <div className="pc-live-hud-head">
+          <span className="pc-live-dot" />
+          <b>{model || 'LIVE DIFF'}</b>
+          {repo && <span className="repo">{repo.split('/').pop()}</span>}
+        </div>
+        {previewLines.length > 0 ? (
+          <div className="pc-live-hud-diff">
+            {previewLines.map((l, i) => {
+              const isHdr = l.startsWith('diff --git') || l.startsWith('+++ b/');
+              const cls = isHdr
+                ? 'hdr'
+                : l.startsWith('@@')
+                  ? 'hunk'
+                  : l.startsWith('+')
+                    ? 'ins'
+                    : 'rem';
+              const raw = l.startsWith('diff --git ')
+                ? l.replace(/^diff --git a\/.+ b\//, '')
+                : l.startsWith('+++ b/')
+                  ? l.slice(6)
+                  : l;
+              const txt = isHdr ? middleEllipsis(raw, 34) : raw.slice(0, 38);
+              return <div key={i} className={cls} title={raw}>{txt}</div>;
+            })}
+          </div>
+        ) : (
+          <div className="pc-live-hud-empty">Analyzing workspace…</div>
+        )}
+        {files?.length > 0 && (
+          <div className="pc-live-papers">
+            {files.slice(0, 2).map(f => {
+              const name = f.path.split('/').pop();
+              return (
+                <span key={f.path} className="pc-paper-chip" title={f.path}>
+                  <span className="pc-paper-name">{middleEllipsis(name, 20)}</span>
+                  <em>+{f.add}</em>
+                  <i>−{f.del}</i>
+                </span>
+              );
+            })}
+            {files.length > 2 && <span className="pc-paper-chip">+{files.length - 2} more</span>}
+          </div>
+        )}
       </div>
-      {previewLines.length > 0 ? (
-        <div className="pc-live-hud-diff">
-          {previewLines.map((l, i) => {
-            const cls = l.startsWith('diff --git') || l.startsWith('+++ b/')
-              ? 'hdr'
-              : l.startsWith('@@')
-                ? 'hunk'
-                : l.startsWith('+')
-                  ? 'ins'
-                  : 'rem';
-            const txt = l.startsWith('diff --git ')
-              ? l.replace(/^diff --git a\/.+ b\//, '')
-              : l.startsWith('+++ b/')
-                ? l.slice(6)
-                : l;
-            return <div key={i} className={cls}>{txt.slice(0, 36)}</div>;
-          })}
-        </div>
-      ) : (
-        <div className="pc-live-hud-empty">Editing workspace…</div>
-      )}
-      {files?.length > 0 && (
-        <div className="pc-live-papers">
-          {files.slice(0, 4).map(f => (
-            <span key={f.path} className="pc-paper-chip" title={f.path}>
-              📄 {f.path.split('/').pop()} <em>+{f.add}</em> <i>−{f.del}</i>
-            </span>
-          ))}
-          {files.length > 4 && <span className="pc-paper-chip">+{files.length - 4} more</span>}
-        </div>
-      )}
-    </div>
+    </>
   );
 }

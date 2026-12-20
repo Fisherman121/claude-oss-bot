@@ -420,17 +420,24 @@ export function Precinct() {
               {err ? <><b>Can&apos;t reach /api/office.</b> Make sure <code>server.js</code> is running.</> : 'Loading Precinct 7777…'}
             </div>
           ) : (
-            <div
-              className={`pc-stage ${incidentActive ? 'incident' : ''}`}
-              role="region"
-              aria-label={`${room.name} room view`}
-            >
-              <img className="pc-bg" src={room.bg} alt={`${room.name} backdrop`} draggable={false} />
-
+            <>
               <div className="pc-room-banner">
                 <b>{room.name}</b>
                 <span>{room.subtitle}</span>
               </div>
+              <div
+                className={`pc-stage ${incidentActive ? 'incident' : ''}`}
+                role="region"
+                aria-label={`${room.name} room view`}
+                style={{ '--pc-room-clip': room.clip }}
+              >
+              <img
+                className="pc-bg"
+                src={room.bg}
+                alt={`${room.name} backdrop`}
+                draggable={false}
+                style={{ clipPath: room.clip }}
+              />
 
               {/* Clickable doors connecting rooms via Corridor */}
               {room.doors.map((d, i) => (
@@ -478,11 +485,13 @@ export function Precinct() {
               {/* Precinct code/CSS/SVG dressing props */}
               <PrecinctProps roomId={roomId} data={data} onSelectStation={selectStation} />
 
-              {/* Real live diff + changed-file papers HUD on active detective desk */}
+              {/* Real live diff + changed-file papers callout tethered to active detective's desk */}
               {roomId === 'office-day' && liveHudStation && (
                 <LiveDeskHud
-                  x={liveHudStation === 'desk-helium' ? 83.0 : 33.5}
-                  y={liveHudStation === 'desk-helium' ? 82.5 : 86.0}
+                  x={liveHudStation === 'desk-helium' ? 12.0 : 99.0}
+                  y={liveHudStation === 'desk-helium' ? 84.5 : 85.0}
+                  targetX={liveHudStation === 'desk-helium' ? 77.0 : 54.0}
+                  targetY={liveHudStation === 'desk-helium' ? 63.5 : 75.5}
                   model={live?.model}
                   repo={live?.repo}
                   files={live?.files}
@@ -538,21 +547,23 @@ export function Precinct() {
                     onClick={() => selectActor(actor.id)}
                     aria-label={`${actor.name} (${actor.role})`}
                   >
-                    {eff && (
-                      <img
-                        className={`pc-actor-effect ${captainNeedsHand ? 'bell-ring' : ''}`}
-                        src={eff}
-                        alt=""
-                        draggable={false}
-                      />
-                    )}
-                    {captainNeedsHand && (
-                      <span className="pc-hand-up" title="Needs your attention">✋ Needs you!</span>
-                    )}
-                    {bubbleText && !captainNeedsHand && (
-                      <span className={`pc-actor-bubble ${bubbleCls}`}>{bubbleText}</span>
-                    )}
-                    <span className="pc-actor-tag">{actor.name}</span>
+                    <div className="pc-actor-labels">
+                      {eff && (
+                        <img
+                          className={`pc-actor-effect ${captainNeedsHand ? 'bell-ring' : ''}`}
+                          src={eff}
+                          alt=""
+                          draggable={false}
+                        />
+                      )}
+                      {captainNeedsHand && (
+                        <span className="pc-hand-up" title="Needs your attention">Needs you!</span>
+                      )}
+                      {bubbleText && !captainNeedsHand && (
+                        <span className={`pc-actor-bubble ${bubbleCls}`}>{bubbleText}</span>
+                      )}
+                      <span className="pc-actor-tag">{actor.name}</span>
+                    </div>
                     <div className="pc-actor-body">
                       <img
                         className="sprite"
@@ -589,6 +600,7 @@ export function Precinct() {
                 onSelectStation={selectStation}
               />
             </div>
+            </>
           )}
         </div>
 

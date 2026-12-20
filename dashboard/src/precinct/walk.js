@@ -24,10 +24,10 @@ const BULLPEN_AISLES = {
 };
 
 // Known sprites that have 4-frame walk cycles vendored under /office/sprites/characters/.
-// Helper.webp is a single image; *-rear-right.webp has no walk1..4 files.
+// Helper uses a single cropped static sprite; *-rear-right.webp has no walk1..4 files.
 export function hasWalkFrames(src) {
   if (!src || typeof src !== 'string') return false;
-  if (src.endsWith('/Helper.webp')) return false;
+  if (src.includes('helper-front-left') || src.endsWith('/Helper.webp') || src.startsWith('data:')) return false;
   if (/-rear-right\.webp$/.test(src)) return false;
   if (/-walk\d\.webp$/.test(src)) return false;
   return /\.webp$/.test(src);
@@ -197,7 +197,7 @@ export function stepWalker(st, dtSec, speedMult = 1) {
     }
   } else {
     st.stepping = true;
-    st.z = Math.max(20, Math.min(98, Math.round(st.y)));
+    st.z = Math.max(200, Math.min(980, Math.round(st.y * 10)));
   }
 
   return moved;

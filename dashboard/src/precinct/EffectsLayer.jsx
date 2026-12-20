@@ -98,8 +98,8 @@ export function IncidentOverlay({ roomId, active, run, onSelectStation }) {
 
       {active && (
         <>
-          <div className="pc-room-tint" aria-hidden="true" />
-          {alarmKey > 0 && <div key={alarmKey} className="pc-room-alarm" aria-hidden="true" />}
+          <div className="pc-room-tint" style={{ clipPath: 'var(--pc-room-clip)' }} aria-hidden="true" />
+          {alarmKey > 0 && <div key={alarmKey} className="pc-room-alarm" style={{ clipPath: 'var(--pc-room-clip)' }} aria-hidden="true" />}
 
           {/* Spinning beacon light over the door */}
           <div className="pc-beacon-sweep" style={{ left: `${beacon.x}%`, top: `${beacon.y}%` }} aria-hidden="true" />
