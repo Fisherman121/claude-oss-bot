@@ -49,10 +49,13 @@ function useOfficePoll(ms = 2000) {
   useEffect(() => {
     let alive = true;
     let timer = null;
+    let ac = null;
 
     const fetchOnce = () => {
       if (document.hidden) return;
-      fetch('/api/office')
+      if (ac) ac.abort();
+      ac = new AbortController();
+      fetch('/api/office', { signal: ac.signal })
         .then(r => {
           if (!r.ok) throw new Error('http ' + r.status);
           return r.json();
@@ -63,8 +66,8 @@ function useOfficePoll(ms = 2000) {
             setErr(false);
           }
         })
-        .catch(() => {
-          if (alive) setErr(true);
+        .catch(e => {
+          if (alive && e?.name !== 'AbortError') setErr(true);
         });
     };
 
@@ -77,6 +80,7 @@ function useOfficePoll(ms = 2000) {
     const onVis = () => {
       if (document.hidden) {
         if (timer) { clearInterval(timer); timer = null; }
+        if (ac) { ac.abort(); ac = null; }
       } else {
         start();
       }
@@ -87,6 +91,7 @@ function useOfficePoll(ms = 2000) {
     return () => {
       alive = false;
       if (timer) clearInterval(timer);
+      if (ac) ac.abort();
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [ms]);
@@ -134,7 +139,7 @@ function effectIconForActor(actor) {
 }
 
 // Determine which animated monitor pair a desk should show
-function deskScreensFor(furnId, stMap, live, incidentActive) {
+function deskScreensFor(furnId, stMap, live, liveCoderActive, incidentActive) {
   const info = DESK_STATION_MAP[furnId];
   if (!info) return null;
   const st = stMap[info.station];
@@ -145,7 +150,7 @@ function deskScreensFor(furnId, stMap, live, incidentActive) {
   const liveIsHelium = /helium|hydrogen|agy/i.test(live?.model || '');
   const matchesLive =
     isCoderDesk &&
-    live?.active &&
+    liveCoderActive &&
     ((info.station === 'desk-helium' && liveIsHelium) || (info.station === 'desk-mimo' && !liveIsHelium));
 
   if (matchesLive) return ['diff', 'code'];
@@ -455,16 +460,17 @@ export function Precinct() {
                     />
                   );
                 }
-                const screens = deskScreensFor(f.id, stMap, live, incidentActive) || ['idle', 'idle'];
+                const screens = deskScreensFor(f.id, stMap, live, liveCoderActive, incidentActive) || ['idle', 'idle'];
+                const screensKey = screens.join(',');
                 return (
                   <div
                     key={f.id}
                     className="pc-desk-wrap"
                     style={{ left: `${f.x}%`, top: `${f.y}%`, width: `${f.w}%`, zIndex: f.z }}
                   >
-                    <DeskScreensSvg geometry={geom} screens={screens} layer="back" diff={live?.diff} />
+                    <DeskScreensSvg geometry={geom} screensKey={screensKey} layer="back" diff={live?.diff} />
                     <img src={f.src} alt="" draggable={false} />
-                    <DeskScreensSvg geometry={geom} screens={screens} layer="front" diff={live?.diff} />
+                    <DeskScreensSvg geometry={geom} screensKey={screensKey} layer="front" diff={live?.diff} />
                   </div>
                 );
               })}
@@ -475,8 +481,8 @@ export function Precinct() {
               {/* Real live diff + changed-file papers HUD on active detective desk */}
               {roomId === 'office-day' && liveHudStation && (
                 <LiveDeskHud
-                  x={liveHudStation === 'desk-helium' ? 79.0 : 42.0}
-                  y={liveHudStation === 'desk-helium' ? 60.0 : 81.5}
+                  x={liveHudStation === 'desk-helium' ? 83.0 : 33.5}
+                  y={liveHudStation === 'desk-helium' ? 82.5 : 86.0}
                   model={live?.model}
                   repo={live?.repo}
                   files={live?.files}
@@ -644,10 +650,18 @@ export function Precinct() {
         <span className="pc-ticker-label">Dispatch ticker</span>
         {tickerEvents.length ? tickerEvents.map((ev, i) => {
           const tone = EVENT_TONE[ev.type] || 'neutral';
+          const stObj = stMap[ev.station];
+          const stLabel = stObj?.name || ev.station;
+          const jumpToStation = () => {
+            if (stObj?.room) setRoomId(stObj.room);
+            if (ev.station) selectStation(ev.station);
+          };
           return (
             <span key={`${ev.at}-${i}`} className={`pc-ev ${tone}`} title={ev.text}>
               <time>{fmtIstTime(ev.at)}</time>
-              <b>{ev.station}</b>
+              <button className="pc-ev-st" onClick={jumpToStation} title={`Jump to ${stLabel}`}>
+                {stLabel}
+              </button>
               {ev.url ? (
                 <a href={ev.url} target="_blank" rel="noreferrer">
                   {ev.text.slice(0, 72)} <ExternalLink size={10} style={{ verticalAlign: '-1px' }} />

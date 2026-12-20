@@ -311,12 +311,18 @@ function activity(n = 300) {
 /* ---------- Precinct / office view ---------- */
 const extractUrl = s => (String(s || '').match(/https:\/\/github\.com\/\S+?(?=[),.;\]"']*(?:\s|$))/) || [])[0] || null;
 const extractRepo = s => {
-  const m = String(s || '').match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:#(\d+))?(?=\s|:|,|\)|;|\.|$)/);
+  const str = String(s || '');
+  // Prefer explicit owner/repo#issue mentions first
+  const withIssue = str.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/);
+  if (withIssue) return { repo: withIssue[1], issue: +withIssue[2] };
+  const m = str.match(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?=\s|:|,|\)|;|\.|$)/);
   if (!m) return { repo: null, issue: null };
-  // skip common false positives like Python/Go/TypeScript or URL paths
-  if (/^(http|https|logs|runs|work|Python|Go|TypeScript|Rust|JavaScript|a|b)\//i.test(m[0]) || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(m[1])) return { repo: null, issue: null };
-  if (/^(Python|Go|TypeScript|Rust|JavaScript|Node|React)$/i.test(m[1].split('/')[0])) return { repo: null, issue: null };
-  return { repo: m[1], issue: m[2] ? +m[2] : null };
+  const [owner, name] = m[1].split('/');
+  // Reject abbreviations (CLA/DCO, CI/CD, PR/MR, etc.) and common code/dir prefixes
+  if (/^[A-Z]{2,6}\/[A-Z]{2,6}$/.test(m[1])) return { repo: null, issue: null };
+  if (/^(http|https|logs|runs|work|Python|Go|TypeScript|Rust|JavaScript|Node|React|a|b|src|lib|pkg|cmd|app|doc|docs|test|tests|model|models|internal|tree|net|org|com|java|main|api|ui|cli|core|util|utils|config|bin|dist|build)$/i.test(owner)) return { repo: null, issue: null };
+  if (/^(java|ts|tsx|js|jsx|py|go|rs|md|json|yaml|yml|toml|txt|xml|css|html)$/i.test(name)) return { repo: null, issue: null };
+  return { repo: m[1], issue: null };
 };
 const extractRepoFromUrl = u => {
   const m = String(u || '').match(/github\.com\/([^/\s]+\/[^/\s]+)\/(?:pull|issues)\/(\d+)/);
@@ -338,9 +344,15 @@ function parseBotEvent(line) {
     ...(url ? { url } : {}),
     ...extra,
   });
+  const mkNoRepo = (type, station, extra = {}) => ({
+    at, type, station, text,
+    ...(url ? { url } : {}),
+    ...extra,
+  });
 
   if (/^=== Run /.test(text)) return mk('run_start', 'front-desk');
-  if (/^(Run done:|No fix this run:|No PR this window|Dry run finished|Three errors already|Another run is in progress|Bot paused until)/.test(text)) return mk('run_end', 'front-desk');
+  if (/^(Run done:|No fix this run:|No PR this window|Dry run finished|Three errors already|Bot paused until)/.test(text)) return mk('run_end', 'front-desk');
+  if (/^Another run is in progress/.test(text)) return mkNoRepo('log', 'front-desk');
   if (/Starting the next run now/.test(text)) return mk('run_start', 'front-desk');
   if (/^PR merged:/.test(text)) return mk('pr_merged', 'case-board');
   if (/was closed but the maintainer applied/.test(text)) return mk('pr_applied', 'case-board');
@@ -372,16 +384,21 @@ function parseBotEvent(line) {
     const st = /agy:|Helium/i.test(text) ? 'desk-helium' : 'desk-mimo';
     return mk('coding', st);
   }
-  if (/^Local coder: preparing /.test(text)) return mk('coding', 'supply');
+  if (/^Local coder: preparing /.test(text)) {
+    const tm = text.match(/preparing\s+\S+\s+\((.+)\)\s*$/);
+    return mk('coding', 'supply', tm ? { title: tm[1].slice(0, 120) } : {});
+  }
   if (/^Setup \(/.test(text)) {
     const fail = /(\d+) failed/.exec(text);
     const ok = /(\d+) ok/.exec(text);
     return mk(fail && +fail[1] > 0 && (!ok || +ok[1] === 0) ? 'setup_fail' : 'setup_ok', 'supply');
   }
-  if (/^Planner: not feasible/.test(text)) return mk('plan_infeasible', 'briefing');
-  if (/^Planner: /.test(text)) return mk('plan', 'briefing');
+  if (/^Planner: not feasible/.test(text)) return mkNoRepo('plan_infeasible', 'briefing');
+  if (/^Planner: /.test(text)) return mkNoRepo('plan', 'briefing');
+  if (/^(Located code context:|Coder order )/.test(text)) return mkNoRepo('log', 'briefing');
   if (/^Local triage:|^Triage:/.test(text)) return mk('triage', 'triage');
-  if (/^Skip |^Vetted |^Repo pool:|^Queued fix .* dropped/.test(text)) return mk('vet_reject', 'records');
+  if (/^Vetted \d+ repos/.test(text)) return mkNoRepo('vet_reject', 'records');
+  if (/^Skip |^Repo pool:|^Queued fix .* dropped/.test(text)) return mk('vet_reject', 'records');
   if (/^Global issue search:|^Repo-first fallback|^Issue sources:|^Category |^Repo pool by category|^Proactive: scanning|^Typo scan:|^Typo:|^Using prefetched queue|^Prefetch saved:|^No candidates/.test(text)) return mk('discovery', 'dispatch');
   if (/^Queued for review:/.test(text)) return mk('queued', 'evidence');
   if (/^Queues:|^Backlog full|^Daily PR cap|^Open-PR cap/.test(text)) return mk('log', /Daily PR cap|Open-PR cap/.test(text) ? 'mailroom' : 'evidence');
@@ -609,6 +626,21 @@ async function office() {
   const lastReviewEv = lastOf('review_start', 'approve', 'decline', 'claude_paused');
   const lastErrEv = lastOf('error');
 
+  // Merge ledger PR decided events if missing from recent log tail
+  const ledgerEvs = ledgerToEvents(ledgerLines).filter(le => !events.some(e => e.type === le.type && e.url && e.url === le.url));
+  const mergedEvents = [...events, ...ledgerEvs.map(({ _src, ...rest }) => rest)]
+    .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+    .slice(-80);
+
+  // Format helper for IST HH:mm display
+  const fmtIstHm = iso => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return '';
+    return d.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }) + ' IST';
+  };
+  if (meters.gpu) meters.gpu.temp = Math.round(meters.gpu.temp);
+
   // Coder active determination
   const liveIsHelium = /helium|hydrogen|agy/i.test(liveOut.model || '');
   const liveIsClaude = /claude/i.test(liveOut.model || '');
@@ -629,8 +661,37 @@ async function office() {
   const lastCoderDoneEv = lastOf('coder_done');
   const lastQueuedEv = lastOf('queued');
   const lastPrOpenedEv = lastOf('pr_opened');
-  const lastPrMergedEv = lastOf('pr_merged');
+  const lastPrMergedEv = [...mergedEvents].reverse().find(e => e.type === 'pr_merged') || null;
   const lastDeclineEv = lastOf('decline', 'gate_reject');
+
+  // Enrich coder/planner task info with repo#issue and title from recent preparing/coding events
+  const lastPrepEv = [...parsedLog].reverse().find(e => e.type === 'coding' && e.station === 'supply' && e.repo);
+  const lastMimoCodingEv = [...parsedLog].reverse().find(e => e.type === 'coding' && e.station === 'desk-mimo' && e.repo);
+  const lastHeliumCodingEv = [...parsedLog].reverse().find(e => e.type === 'coding' && e.station === 'desk-helium' && e.repo);
+  const fmtTask = (repo, issue, title) => {
+    if (!repo) return null;
+    const base = `${repo}${issue != null ? '#' + issue : ''}`;
+    return title ? `${base} · ${title}` : base;
+  };
+  const coderTaskFor = (ev) => {
+    if (liveOut.repo && ev?.repo === liveOut.repo) {
+      const title = lastPrepEv?.repo === ev.repo && lastPrepEv?.issue === ev.issue ? lastPrepEv.title : null;
+      return fmtTask(ev.repo, ev.issue, title);
+    }
+    return liveOut.repo || fmtTask(ev?.repo, ev?.issue, null);
+  };
+  const lastCoderDoneRepo = (() => {
+    if (!lastCoderDoneEv) return null;
+    if (lastCoderDoneEv.repo) return { repo: lastCoderDoneEv.repo, issue: lastCoderDoneEv.issue ?? null };
+    const idx = parsedLog.lastIndexOf(lastCoderDoneEv);
+    for (let i = idx - 1; i >= 0; i--) {
+      const e = parsedLog[i];
+      if (e.type === 'coding' && e.station === lastCoderDoneEv.station && e.repo) {
+        return { repo: e.repo, issue: e.issue ?? null };
+      }
+    }
+    return null;
+  })();
 
   const stDetail = (ev, fb) => ev ? ev.text.slice(0, 180) : fb;
   const stations = [
@@ -666,7 +727,7 @@ async function office() {
     {
       id: 'briefing', num: 5, name: 'Briefing Board', room: 'office-day',
       state: geminiCoolUntil ? 'warn' : activeStation === 'briefing' ? 'active' : lastPlanEv?.type === 'plan_infeasible' ? 'warn' : 'idle',
-      detail: geminiCoolUntil ? `Rate-limited · local fallback until ${geminiCoolUntil.slice(11, 16)}Z` : planInfo ? `Targets: ${planInfo.files.slice(0, 3).join(', ')}` : stDetail(lastPlanEv, 'Gemini planner ready'),
+      detail: geminiCoolUntil ? `Rate-limited · local fallback until ${fmtIstHm(geminiCoolUntil)}` : planInfo ? `Targets: ${planInfo.files.slice(0, 3).join(', ')}` : stDetail(lastPlanEv, 'Gemini planner ready'),
       since: (geminiCoolUntil ? gemLimEv?.at : lastPlanEv?.at) || null,
       counts: planInfo ? { files: planInfo.files.length, estLines: planInfo.estLines || 0 } : {},
       items: planInfo?.files || [],
@@ -737,9 +798,9 @@ async function office() {
     {
       id: 'server-closet', num: 15, name: 'Server Closet', room: 'server-room-day',
       state: !o?.up || agyPausedUntil ? 'warn' : (g?.util > 75 || g?.temp >= 80) ? 'active' : 'idle',
-      detail: g ? `${g.util}% GPU · ${g.temp}°C · ${(g.usedMiB / 1024).toFixed(1)}/${(g.totalMiB / 1024).toFixed(0)} GB` : (o?.up ? `Ollama ${o.version}` : 'Telemetry unavailable'),
+      detail: g ? `${g.util}% GPU · ${Math.round(g.temp)}°C · ${(g.usedMiB / 1024).toFixed(1)}/${(g.totalMiB / 1024).toFixed(0)} GB` : (o?.up ? `Ollama ${o.version}` : 'Telemetry unavailable'),
       since: agy?.at || null,
-      counts: { gpuUtil: g?.util ?? null, gpuTemp: g?.temp ?? null, helium5h: meters.helium5h, heliumWeekly: meters.heliumWeekly },
+      counts: { gpuUtil: g?.util ?? null, gpuTemp: g ? Math.round(g.temp) : null, helium5h: meters.helium5h, heliumWeekly: meters.heliumWeekly },
     },
   ];
 
@@ -753,7 +814,7 @@ async function office() {
     return 'idle';
   };
   const stById = Object.fromEntries(stations.map(x => [x.id, x]));
-  const recentMerged = lastOf('pr_merged') && isRecent(lastOf('pr_merged').at, 20 * 60e3);
+  const recentMerged = lastPrMergedEv && isRecent(lastPrMergedEv.at, 20 * 60e3);
   const actors = [
     {
       id: 'captain', name: 'Captain', role: 'Owner', sprite: 'Me-1', station: 'case-board',
@@ -766,31 +827,31 @@ async function office() {
       id: 'claude', name: 'Lt. Claude', role: 'Reviewer', sprite: 'Claude-1', station: 'review',
       mood: moodOf(stById.review, { sleeping: !!claudePausedUntil }),
       bubble: claudePausedUntil ? 'Zzz (plan limit)' : claudeActive ? 'Reviewing fix' : pending.length ? `${pending.length} queued` : null,
-      task: claudeActive ? liveOut.repo : pending[0] ? `${pending[0].repo}#${pending[0].issue}` : null,
-      since: claudePausedUntil || lastReviewEv?.at || null,
+      task: claudeActive ? liveOut.repo : pending[0] ? fmtTask(pending[0].repo, pending[0].issue, pending[0].title) : null,
+      since: claudePausedUntil ? (claudeLim?.at || lastReviewEv?.at || null) : (lastReviewEv?.at || null),
       pausedUntil: claudePausedUntil,
     },
     {
       id: 'mimo', name: 'Det. Mimo', role: 'Local coder', sprite: 'dev-1', station: 'desk-mimo',
       mood: moodOf(stById['desk-mimo']),
-      bubble: mimoActive ? `Editing ${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'}` : null,
-      task: mimoActive ? liveOut.repo : null,
+      bubble: mimoActive ? (liveOut.files.length > 0 ? `Editing ${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'}` : 'Analyzing repo…') : null,
+      task: mimoActive ? coderTaskFor(lastMimoCodingEv) : null,
       since: mimoActive ? liveOut.started : lastForStation('desk-mimo')?.at || null,
     },
     {
       id: 'helium', name: 'Det. Helium', role: 'Cloud coder', sprite: 'Frontend-dev-1', station: 'desk-helium',
       mood: moodOf(stById['desk-helium'], { sleeping: !!agyPausedUntil }),
-      bubble: agyPausedUntil ? 'Zzz (quota)' : heliumActive ? `Editing ${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'}` : null,
-      task: heliumActive ? liveOut.repo : null,
-      since: heliumActive ? liveOut.started : agyPausedUntil || lastForStation('desk-helium')?.at || null,
+      bubble: agyPausedUntil ? 'Zzz (quota)' : heliumActive ? (liveOut.files.length > 0 ? `Editing ${liveOut.files.length} file${liveOut.files.length === 1 ? '' : 's'}` : 'Analyzing repo…') : null,
+      task: heliumActive ? coderTaskFor(lastHeliumCodingEv) : null,
+      since: heliumActive ? liveOut.started : agyPausedUntil ? (agy?.at || lastForStation('desk-helium')?.at || null) : lastForStation('desk-helium')?.at || null,
       pausedUntil: agyPausedUntil,
     },
     {
       id: 'gemini', name: 'Analyst Gemini', role: 'Planner', sprite: 'employee-2', station: 'briefing',
       mood: moodOf(stById.briefing, { sleeping: !!geminiCoolUntil }),
       bubble: geminiCoolUntil ? 'Zzz (429)' : activeStation === 'briefing' ? 'Planning fix' : null,
-      task: lastPlanEv?.repo ? `${lastPlanEv.repo}${lastPlanEv.issue ? '#' + lastPlanEv.issue : ''}` : null,
-      since: lastPlanEv?.at || null,
+      task: lastPrepEv ? fmtTask(lastPrepEv.repo, lastPrepEv.issue, lastPrepEv.title) : null,
+      since: (geminiCoolUntil ? gemLimEv?.at : lastPlanEv?.at) || null,
       pausedUntil: geminiCoolUntil,
     },
     {
@@ -837,12 +898,6 @@ async function office() {
     },
   ];
 
-  // Merge ledger PR decided events if missing from recent log tail
-  const ledgerEvs = ledgerToEvents(ledgerLines).filter(le => !events.some(e => e.type === le.type && e.url && e.url === le.url));
-  const mergedEvents = [...events, ...ledgerEvs.map(({ _src, ...rest }) => rest)]
-    .sort((a, b) => String(a.at).localeCompare(String(b.at)))
-    .slice(-80);
-
   return {
     now: new Date().toISOString(),
     precinctName: 'Precinct 7777',
@@ -864,7 +919,7 @@ async function office() {
       errorAt: hasActiveError ? lastErrEv.at : null,
       errorStation: hasActiveError ? lastErrEv.station : null,
       recentErrors: recentErrors.map(e => ({ at: e.at, type: e.type, station: e.station, text: e.text.slice(0, 140) })),
-      lastCoderDone: lastCoderDoneEv ? { at: lastCoderDoneEv.at, station: lastCoderDoneEv.station, ok: !!lastCoderDoneEv.ok, repo: lastCoderDoneEv.repo || null, issue: lastCoderDoneEv.issue || null } : null,
+      lastCoderDone: lastCoderDoneEv ? { at: lastCoderDoneEv.at, station: lastCoderDoneEv.station, ok: !!lastCoderDoneEv.ok, repo: lastCoderDoneRepo?.repo || null, issue: lastCoderDoneRepo?.issue ?? null } : null,
       lastQueuedAt: lastQueuedEv?.at || null,
       lastPrOpenedAt: lastPrOpenedEv?.at || null,
       lastPrMergedAt: lastPrMergedEv?.at || null,
@@ -873,12 +928,12 @@ async function office() {
   };
 }
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.woff': 'font/woff', '.svg': 'image/svg+xml', '.json': 'application/json', '.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.ico': 'image/x-icon' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.ico': 'image/x-icon' };
 const handler = async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname === '/api/office') {
-      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(await cached('office', 2000, office)));
     }
     if (url.pathname === '/api/status') {

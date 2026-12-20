@@ -1,9 +1,9 @@
 // Precinct 7777 code/CSS/SVG props layered over the daytime room art.
 // Original police precinct theme (zero TV-show references).
 
-export function PrecinctBadgeSvg({ className = 'pc-badge-svg' }) {
+export function PrecinctBadgeSvg({ className = 'pc-badge-svg', width, height }) {
   return (
-    <svg className={className} viewBox="0 0 36 36" aria-hidden="true">
+    <svg className={className} width={width} height={height} viewBox="0 0 36 36" aria-hidden="true">
       <path
         d="M18 2L31 7v10.5c0 8-5.4 13.8-13 16.5C10.4 31.3 5 25.5 5 17.5V7L18 2z"
         fill="#1d2c48"
@@ -29,6 +29,13 @@ export function PrecinctBadgeSvg({ className = 'pc-badge-svg' }) {
   );
 }
 
+const keyClick = fn => e => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    fn();
+  }
+};
+
 export function PrecinctProps({ roomId, data, onSelectStation }) {
   if (!data) return null;
   const stMap = Object.fromEntries((data.stations || []).map(s => [s.id, s]));
@@ -44,7 +51,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
     return (
       <>
         <div className="pc-prop pc-wall-sign" style={{ left: '81%', top: '34%', zIndex: 28 }}>
-          <PrecinctBadgeSvg className="" />
+          <PrecinctBadgeSvg className="pc-sign-badge" width={16} height={16} />
           <span style={{ fontSize: 9 }}>PRECINCT 7777 · BULLPEN</span>
         </div>
         {data.run?.error && (
@@ -52,7 +59,15 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
             <span>INCIDENT · CHECK LOG</span>
           </div>
         )}
-        <div className="pc-prop pc-brief-card" style={{ left: '54.5%', top: '39.5%' }}>
+        <div
+          className="pc-prop pc-brief-card pc-clickable"
+          style={{ left: '54.5%', top: '39.5%' }}
+          role="button"
+          tabIndex={0}
+          onClick={() => onSelectStation('briefing')}
+          onKeyDown={keyClick(() => onSelectStation('briefing'))}
+          title="Inspect Briefing Board"
+        >
           <b>BRIEFING BOARD</b>
           {meters.geminiCoolUntil ? (
             <div className="file">Gemini rate-limited</div>
@@ -63,7 +78,15 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           )}
         </div>
         {topIssue && (
-          <div className="pc-prop pc-brief-card" style={{ left: '29%', top: '47%', minWidth: 100 }}>
+          <div
+            className="pc-prop pc-brief-card pc-clickable"
+            style={{ left: '29%', top: '47%', minWidth: 100 }}
+            role="button"
+            tabIndex={0}
+            onClick={() => onSelectStation('triage')}
+            onKeyDown={keyClick(() => onSelectStation('triage'))}
+            title="Inspect Triage Desk"
+          >
             <b>TOP TRIAGE</b>
             <div className="file">#{topIssue.issue} [{topIssue.score}]</div>
           </div>
@@ -98,9 +121,13 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           <span>INTERROGATION ROOM</span>
         </div>
         <div
-          className={`pc-prop pc-verdict-card ${cls}`}
+          className={`pc-prop pc-verdict-card pc-clickable ${cls}`}
           style={{ left: '47%', top: '65%', zIndex: 66 }}
+          role="button"
+          tabIndex={0}
           onClick={() => onSelectStation('review')}
+          onKeyDown={keyClick(() => onSelectStation('review'))}
+          title="Inspect Review station"
         >
           <div>{stamp}</div>
           <div style={{ fontSize: 7.5, fontWeight: 500, opacity: 0.85, marginTop: 1 }}>
@@ -122,9 +149,12 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
         </div>
         {/* Holding cell with bars for declined / gate-rejected fixes */}
         <div
-          className="pc-prop pc-cell"
+          className="pc-prop pc-cell pc-clickable"
           style={{ left: '22%', top: '44%' }}
+          role="button"
+          tabIndex={0}
           onClick={() => onSelectStation('evidence')}
+          onKeyDown={keyClick(() => onSelectStation('evidence'))}
           title="Declined and gate-rejected fixes"
         >
           <div className="pc-cell-bars" />
@@ -137,7 +167,15 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           </div>
         </div>
         {/* Evidence boxes for pending & ready queues */}
-        <div className="pc-prop pc-boxes" style={{ left: '37%', top: '79%' }}>
+        <div
+          className="pc-prop pc-boxes pc-clickable"
+          style={{ left: '37%', top: '79%' }}
+          role="button"
+          tabIndex={0}
+          onClick={() => onSelectStation('evidence')}
+          onKeyDown={keyClick(() => onSelectStation('evidence'))}
+          title="Inspect Evidence Locker queues"
+        >
           {pending.slice(0, 4).map((x, i) => (
             <span key={`p-${i}`} className="pc-box" title={`Pending review: ${x.repo}#${x.issue}`}>
               📦 {String(x.repo || '').split('/').pop()}#{x.issue}
@@ -154,9 +192,13 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
         </div>
         {/* Mailroom counters */}
         <div
-          className="pc-prop pc-verdict-card active"
-          style={{ left: '72%', top: '79%', zIndex: 96, pointerEvents: 'auto', cursor: 'pointer' }}
+          className="pc-prop pc-verdict-card active pc-clickable"
+          style={{ left: '72%', top: '79%', zIndex: 96 }}
+          role="button"
+          tabIndex={0}
           onClick={() => onSelectStation('mailroom')}
+          onKeyDown={keyClick(() => onSelectStation('mailroom'))}
+          title="Inspect Mailroom outbox"
         >
           <div>MAILROOM OUTBOX</div>
           <div style={{ fontSize: 8, fontWeight: 500, marginTop: 2 }}>
@@ -178,23 +220,37 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           <span>CAPTAIN&apos;S AREA &amp; BREAK CORNER</span>
         </div>
         <div
-          className="pc-prop pc-caseboard"
+          className="pc-prop pc-caseboard pc-clickable"
           style={{ left: '84%', top: '34%' }}
+          role="button"
+          tabIndex={0}
           onClick={() => onSelectStation('case-board')}
+          onKeyDown={keyClick(() => onSelectStation('case-board'))}
+          title="Inspect Case Board"
         >
           <div className="pc-caseboard-head">
             <span>CASE BOARD</span>
             <span>{prs.filter(p => p.state === 'OPEN').length} open</span>
           </div>
           <div className="pc-caseboard-grid">
+            {shown.length > 1 && (
+              <svg className="pc-caseboard-strings" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                <line x1="25" y1="14" x2="75" y2="38" />
+                {shown.length > 2 && <line x1="75" y1="14" x2="25" y2="38" />}
+                {shown.length > 3 && <line x1="25" y1="38" x2="75" y2="62" />}
+                {shown.length > 5 && <line x1="75" y1="38" x2="25" y2="86" />}
+              </svg>
+            )}
             {shown.map(p => {
               const cls = p.state === 'MERGED'
                 ? 'merged'
-                : p.fb === 'needs-you'
-                  ? 'needs-you'
-                  : p.ci === 'failing'
-                    ? 'ci-fail'
-                    : '';
+                : p.state === 'CLOSED'
+                  ? 'closed'
+                  : p.fb === 'needs-you'
+                    ? 'needs-you'
+                    : p.ci === 'failing'
+                      ? 'ci-fail'
+                      : '';
               return (
                 <a
                   key={p.url}
@@ -205,10 +261,12 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
                   title={`${p.repo}#${p.issue} — ${p.state}${p.ci ? ` · CI ${p.ci}` : ''}${p.fb ? ` · ${p.fb}` : ''}`}
                   onClick={e => e.stopPropagation()}
                 >
-                  {p.ci === 'failing' && (
-                    <img className="pc-pin-ci-icon" src="/office/sprites/effects/build-failed.webp" alt="CI fail" draggable={false} />
-                  )}
-                  {String(p.repo || '').split('/').pop()}#{p.issue || 'PR'}
+                  <span className="pc-pin-label">
+                    {p.ci === 'failing' && (
+                      <img className="pc-pin-ci-icon" src="/office/sprites/effects/build-failed.webp" alt="CI fail" draggable={false} />
+                    )}
+                    {String(p.repo || '').split('/').pop()}#{p.issue || 'PR'}
+                  </span>
                   {p.state === 'MERGED' && <span className="pc-stamp">CASE CLOSED</span>}
                 </a>
               );
@@ -233,9 +291,13 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           <span>SERVER CLOSET · TELEMETRY</span>
         </div>
         <div
-          className="pc-prop pc-rack-panel"
+          className="pc-prop pc-rack-panel pc-clickable"
           style={{ left: '66%', top: '70%' }}
+          role="button"
+          tabIndex={0}
           onClick={() => onSelectStation('server-closet')}
+          onKeyDown={keyClick(() => onSelectStation('server-closet'))}
+          title="Inspect Server Closet"
         >
           <div style={{ fontWeight: 700, fontSize: 9, letterSpacing: '0.06em', marginBottom: 4, borderBottom: '1px solid var(--rule)', paddingBottom: 2 }}>
             RACK METERS

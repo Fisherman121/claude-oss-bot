@@ -121,6 +121,7 @@ export function IncidentOverlay({ roomId, active, run, onSelectStation }) {
             role="button"
             tabIndex={0}
             onClick={() => onSelectStation(run?.errorStation || 'front-desk')}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectStation(run?.errorStation || 'front-desk'); } }}
             title="Click to inspect the affected station"
           >
             <img className="pc-ib-art" src="/office/sprites/incident/incident-board.webp" alt="" draggable={false} />

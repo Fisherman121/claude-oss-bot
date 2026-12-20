@@ -10,9 +10,9 @@ const fmtTime = iso => {
   return d.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 };
 
-const fmtDur = iso => {
+const fmtDur = (iso, nowMs = Date.now()) => {
   if (!iso) return null;
-  const ms = Date.now() - Date.parse(iso);
+  const ms = nowMs - Date.parse(iso);
   if (!Number.isFinite(ms) || ms < 0) return null;
   const s = Math.round(ms / 1000);
   if (s < 60) return `${s}s`;
@@ -51,7 +51,7 @@ export function ActorCard({ actor, station, live, events, nowMs, onClose }) {
   const recentSteps = liveMatches ? (live?.steps || []).slice(-12).reverse() : [];
   const files = liveMatches ? (live?.files || []) : [];
   const stEvents = (events || []).filter(e => e.station === actor.station).slice(-6).reverse();
-  const timeOnTask = fmtDur(actor.since);
+  const timeOnTask = fmtDur(actor.since, nowMs || Date.now());
   const countdown = formatCountdown(actor.pausedUntil, nowMs || Date.now());
 
   return (
@@ -113,6 +113,9 @@ export function ActorCard({ actor, station, live, events, nowMs, onClose }) {
                 {s.error && <AlertTriangle size={11} style={{ marginRight: 4, verticalAlign: '-1px' }} />}
                 <b>{s.name || s.kind}</b>{' '}
                 <span>{String(s.text || '').slice(0, 120)}</span>
+                {s.error && s.output && (
+                  <pre className="pc-step-err">{String(s.output).slice(0, 220)}</pre>
+                )}
               </li>
             ))}
           </ul>
@@ -177,6 +180,20 @@ export function StationCard({ station, events, onClose }) {
             <li key={i} className="mono">{x.repo}#{x.issue} <span style={{ color: 'var(--info)' }}>[{x.score}]</span></li>
           ))}
         </ul>
+      )}
+
+      {station.id === 'evidence' && station.items?.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          <div style={{ fontWeight: 600, fontSize: 11.5 }}>Held (declined / gate-rejected)</div>
+          <ul className="pc-list">
+            {station.items.map((x, i) => (
+              <li key={i}>
+                <span className="mono">{x.repo}#{x.issue}</span>{' '}
+                <span style={{ color: 'var(--ink-2)' }}>· {x.reason}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       <div style={{ marginTop: 8, fontWeight: 600, fontSize: 11.5 }}>Recent events</div>

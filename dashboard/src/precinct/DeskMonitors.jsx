@@ -327,8 +327,9 @@ function ScreenFace({ q, mode, clipId, diffLines }) {
   );
 }
 
-export const DeskScreensSvg = React.memo(function DeskScreensSvg({ geometry: g, screens, layer, diff }) {
+export const DeskScreensSvg = React.memo(function DeskScreensSvg({ geometry: g, screensKey, layer, diff }) {
   const id = useId().replace(/:/g, '');
+  const screens = useMemo(() => (screensKey ? screensKey.split(',') : ['idle', 'idle']), [screensKey]);
   const diffLines = useMemo(() => (screens.includes('diff') ? parseDiffToLines(diff) : null), [diff, screens]);
   const isBug = screens[0] === 'bug';
   const glowColor = GLOW[isBug ? 'bug' : screens.find(m => GLOW[m]) || ''];
@@ -416,7 +417,15 @@ export function LiveDeskHud({ x, y, model, repo, files, diff, onInspect }) {
   }, [diff]);
 
   return (
-    <div className="pc-live-hud" style={{ left: `${x}%`, top: `${y}%` }} onClick={onInspect} role="button" tabIndex={0}>
+    <div
+      className="pc-live-hud"
+      style={{ left: `${x}%`, top: `${y}%` }}
+      onClick={onInspect}
+      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onInspect(); } }}
+      role="button"
+      tabIndex={0}
+      title="Click to inspect active coder and full diff"
+    >
       <div className="pc-live-hud-head">
         <span className="pc-live-dot" />
         <b>{model || 'LIVE DIFF'}</b>
