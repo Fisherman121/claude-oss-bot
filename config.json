@@ -14,6 +14,9 @@
         15,
         17
     ],
+    "skipRepos": [
+        "fork-commit-merge/fork-commit-merge"
+    ],
     "languages": [
         "python",
         "typescript",

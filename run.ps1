@@ -1243,6 +1243,8 @@ try {
   foreach ($r in $repoList) {
     if ($fetched -ge 60 -or $checked -ge 300 -or $pre.Count -ge [int]$cfg.candidatesToTriage) { break }
     $checked++
+    # owner-kept skip list, e.g. practice repos whose 'issues' are newcomer exercises in languages this PC cannot test
+    if (@($cfg.skipRepos) -contains $r) { Add-Why 'skip list'; continue }
     $ce = $cache[$r]
     $ttlCut = if ($ce -and -not $ce.ok) { (Get-Date).AddHours(-[int]$cfg.repoRejectCacheHours) } else { $cacheCut }   # rejections are kept longer
     if ($ce -and [datetime]::Parse([string]$ce.at) -gt $ttlCut -and [string]$ce.why -ne 'no CONTRIBUTING' -and ((-not $ce.ok) -or ($ce.PSObject.Properties.Name -contains 'needsAssign' -and [int]$ce.pv -ge $policyVersion))) {
