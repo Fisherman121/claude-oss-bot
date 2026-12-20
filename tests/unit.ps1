@@ -120,6 +120,10 @@ try {
   Assert 'risk: environment bug with a trace is not penalised' ($r.why -notmatch 'environment') $r.why
   $r = Get-IssueRisk 'Some rules should be set to warn' 'Perhaps not all rules should be set to error.' '' $null
   Assert 'risk: tentative ask' ($r.why -match 'tentative') $r.why
+  $r = Get-IssueRisk 'JSON arrays are replaced, not appended' "Should arrays merge by default, or should this be opt-in?`n**Option 1**: merge always`n**Option 2**: a flag" '' $null
+  Assert 'risk: issue weighing options' ($r.why -match 'design options') $r.why
+  $r = Get-IssueRisk 'Reduce duplication when getting Groups and Users' 'x' '' $null
+  Assert 'risk: vague refactor title' ($r.why -match 'refactor') $r.why
   $r = Get-IssueRisk 'parse() drops the last field' 'Steps to reproduce: call parse("a,b"). Expected output: 2 fields.' '' $null
   Assert 'risk: plain reproducible bug is clean' ($r.delta -eq 0 -and -not $r.drop) $r.why
   $r = Get-IssueRisk 'How do I configure X?' '' '' ([pscustomobject]@{ kind = 'question' })

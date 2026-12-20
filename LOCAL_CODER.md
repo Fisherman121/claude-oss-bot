@@ -15,6 +15,9 @@ Steps:
 3. Find the relevant code. Make the smallest correct change that fixes the issue, in the project's style.
    Size limit: at most ~150 changed lines outside tests (~300 if the issue truly needs it). If the fix needs more, or needs a
    design decision, stop: write BOT_RESULT.json with ok=false and explain why.
+   If the issue or its comments weigh several options, implement only the one the issue author or a maintainer chose or
+   recommended; if none was chosen, that is a design decision: stop. A refactor must actually remove the duplication or
+   complexity the issue names; renames alone are not a fix.
    Change only what the fix needs: no reformatting of untouched code, no lockfile or dependency changes, no refactors.
 4. If the project has tests, add a regression test that FAILS on the original code and PASSES with your fix:
    write it first, run it to confirm it fails, then make the fix. Skip this only for docs/config changes.
