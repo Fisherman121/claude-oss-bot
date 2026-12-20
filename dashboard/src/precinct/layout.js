@@ -97,6 +97,9 @@ export const ROOMS = {
     bg: '/office/rooms/corridor-day.webp',
     clip: ROOM_CLIP['corridor-day'],
     furniture: [
+      // 12 · Evidence Locker — filing cabinets tucked into the back corner between Interrogation & Records
+      { id: 'c-ev-1',      src: '/office/sprites/furniture/filling-closed.webp',         x: 37.8, y: 48.2, w: 6.0, z: zy(48.2) },
+      { id: 'c-ev-2',      src: '/office/sprites/furniture/filling-open.webp',           x: 42.6, y: 45.8, w: 6.0, z: zy(45.8) },
       // Mailroom sorting desk (lower right, clear of all 4 doors)
       { id: 'c-mail-desk', src: '/office/sprites/furniture/standing-desk-left-front.webp', x: 76.5, y: 74.5, w: 10.5, z: zy(74.5) },
       { id: 'c-plant',     src: '/office/sprites/decoration/snake-plant.webp',             x: 89.5, y: 71.5, w: 4.2, z: zy(71.5) },
@@ -123,8 +126,8 @@ export const ROOMS = {
       { id: 'l-plant',     src: '/office/sprites/decoration/monstera-plant.webp',           x: 16.5, y: 60.5, w: 5.0, z: zy(60.5) },
       // Compact break corner tucked along the right wall
       { id: 'l-water',   src: '/office/sprites/rooms/water-cooler.webp',       x: 56.5, y: 47.0, w: 4.5, z: zy(47.0) },
-      { id: 'l-counter', src: '/office/sprites/rooms/kitchen-counter.webp',    x: 82.0, y: 64.0, w: 14.5, z: zy(64.0) },
-      { id: 'l-coffee',  src: '/office/sprites/appliances/coffee-on.webp',     x: 81.5, y: 56.5, w: 4.2, z: zy(64.5) },
+      { id: 'l-counter', src: '/office/sprites/rooms/kitchen-counter.webp',    x: 83.0, y: 66.0, w: 13.0, z: zy(66.0) },
+      { id: 'l-coffee',  src: '/office/sprites/appliances/coffee-on.webp',     x: 82.5, y: 59.2, w: 3.8, z: zy(66.5) },
       // Single cafe table in lower center-right for idle staff
       { id: 'l-c5', src: '/office/sprites/rooms/cafe-chair-front-right.webp', x: 54.0, y: 71.0, w: 4.6, z: zy(69.0) },
       { id: 'l-c6', src: '/office/sprites/rooms/cafe-chair-front-left.webp',  x: 63.8, y: 71.0, w: 4.6, z: zy(69.0) },
@@ -167,19 +170,19 @@ export const STATION_POS = {
   'dispatch':      { room: 'office-day',       x: 20.0, y: 54.5, lx: 25.0, ly: 56.2, facing: 'front-right', z: zy(54.5), mx: 62, my: 28, plate: '2 · DISPATCH' },
   'records':       { room: 'office-day',       x: 37.5, y: 45.5, lx: 44.5, ly: 43.2, facing: 'front-right', z: zy(45.5), mx: 74, my: 32, plate: '3 · RECORDS' },
   'briefing':      { room: 'office-day',       x: 61.5, y: 49.0, lx: 56.5, ly: 50.2, facing: 'front-left',  z: zy(49.0), mx: 84, my: 36, plate: '5 · BRIEFING' },
-  'supply':        { room: 'office-day',       x: 80.5, y: 56.5, lx: 75.5, ly: 57.5, facing: 'front-left',  z: zy(56.5), mx: 62, my: 58, plate: '6 · SUPPLY' },
+  'supply':        { room: 'office-day',       x: 80.5, y: 56.5, lx: 75.0, ly: 51.8, facing: 'front-left',  z: zy(56.5), mx: 62, my: 58, plate: '6 · SUPPLY' },
   'triage':        { room: 'office-day',       x: 31.8, y: 60.5, lx: 37.0, ly: 61.5, facing: 'front-right', z: zy(60.5), mx: 62, my: 44, plate: '4 · TRIAGE' },
   'sergeant':      { room: 'office-day',       x: 69.0, y: 61.5, lx: 64.0, ly: 62.8, facing: 'front-left',  z: zy(61.5), mx: 88, my: 78, plate: '10 · SERGEANT' },
   'front-desk':    { room: 'office-day',       x: 24.5, y: 69.5, lx: 31.0, ly: 70.5, facing: 'front-right', z: zy(69.5), mx: 65, my: 74, plate: '1 · FRONT DESK' },
-  'desk-helium':   { room: 'office-day',       x: 82.8, y: 70.0, lx: 73.5, ly: 71.2, facing: 'front-left',  z: zy(70.0), mx: 88, my: 64, plate: '8 · DET. HELIUM' },
-  'forensics':     { room: 'office-day',       x: 37.0, y: 77.0, lx: 42.0, ly: 78.2, facing: 'front-right', z: zy(77.0), mx: 74, my: 48, plate: '9 · FORENSICS' },
-  'desk-mimo':     { room: 'office-day',       x: 48.2, y: 82.5, lx: 54.0, ly: 84.5, facing: 'front-right', z: zy(82.5), mx: 75, my: 64, plate: '7 · DET. MIMO' },
+  'desk-helium':   { room: 'office-day',       x: 84.5, y: 72.5, lx: 71.5, ly: 69.5, facing: 'front-left',  z: zy(72.5), mx: 88, my: 64, plate: '8 · DET. HELIUM' },
+  'forensics':     { room: 'office-day',       x: 37.0, y: 77.0, lx: 39.5, ly: 78.2, facing: 'front-right', z: zy(77.0), mx: 74, my: 48, plate: '9 · FORENSICS' },
+  'desk-mimo':     { room: 'office-day',       x: 60.0, y: 82.5, lx: 54.0, ly: 84.8, facing: 'front-left',  z: zy(82.5), mx: 75, my: 64, plate: '7 · DET. MIMO' },
 
-  // Interrogation
-  'review':        { room: 'meeting-room-day', x: 56.0, y: 55.5, lx: 46.5, ly: 49.0, facing: 'front-left',  z: zy(66.0), mx: 18, my: 28, plate: '11 · REVIEW' },
+  // Interrogation — Lt. Claude stands on open carpet at the right head of the table, clear of table & chairs
+  'review':        { room: 'meeting-room-day', x: 70.2, y: 64.5, lx: 30.0, ly: 70.8, facing: 'front-left',  z: zy(64.5), mx: 18, my: 28, plate: '11 · REVIEW' },
 
-  // Corridor
-  'evidence':      { room: 'corridor-day',     x: 42.5, y: 64.5, lx: 49.5, ly: 67.5, facing: 'front-left',  z: zy(64.5), mx: 42, my: 44, plate: '12 · EVIDENCE' },
+  // Corridor — Evidence Locker anchored to filing cabinets in back corner
+  'evidence':      { room: 'corridor-day',     x: 42.8, y: 53.5, lx: 41.2, ly: 52.8, facing: 'front-left',  z: zy(53.5), mx: 42, my: 44, plate: '12 · EVIDENCE' },
   'mailroom':      { room: 'corridor-day',     x: 68.5, y: 75.5, lx: 76.5, ly: 76.8, facing: 'front-right', z: zy(75.5), mx: 42, my: 62, plate: '13 · MAILROOM' },
 
   // Captain's Office
@@ -189,14 +192,14 @@ export const STATION_POS = {
   'server-closet': { room: 'server-room-day',  x: 48.5, y: 55.5, lx: 30.0, ly: 64.0, facing: 'front-left',  z: zy(55.5), mx: 42, my: 18, plate: '15 · SERVERS' },
 };
 
-// Break corner spots in Captain's Office (lunch-room-day) for idle cast drift
+// Break corner spots in Captain's Office (lunch-room-day) for idle cast drift — all on open floor clear of furniture
 export const BREAK_SPOTS = [
-  { x: 52.0, y: 50.5, facing: 'front-right', z: zy(50.5) }, // water cooler
-  { x: 75.0, y: 64.0, facing: 'front-right', z: zy(64.0) }, // coffee counter
-  { x: 54.0, y: 73.0, facing: 'front-right', z: zy(73.0) },
-  { x: 64.0, y: 73.0, facing: 'front-left',  z: zy(73.0) },
-  { x: 60.0, y: 80.0, facing: 'front-left',  z: zy(80.0) },
-  { x: 48.0, y: 77.0, facing: 'front-right', z: zy(77.0) },
+  { x: 52.0, y: 50.5, facing: 'front-right', z: zy(50.5) }, // beside water cooler
+  { x: 71.0, y: 63.5, facing: 'front-right', z: zy(63.5) }, // clear left of kitchen counter
+  { x: 49.0, y: 74.5, facing: 'front-right', z: zy(74.5) }, // clear left of cafe table
+  { x: 69.5, y: 74.5, facing: 'front-left',  z: zy(74.5) }, // clear right of cafe table
+  { x: 59.5, y: 84.0, facing: 'front-left',  z: zy(84.0) }, // clear in front of cafe table
+  { x: 47.5, y: 80.5, facing: 'front-right', z: zy(80.5) }, // open floor lower-left of cafe table
 ];
 
 export function spriteUrl(spriteSet, facing = 'front-left') {

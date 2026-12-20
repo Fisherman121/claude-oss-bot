@@ -45,11 +45,11 @@ const shortRepoIssue = (repo, issue) => {
 };
 
 export function PrecinctProps({ roomId, data, onSelectStation }) {
-  if (!data) return null;
-  const stMap = Object.fromEntries((data.stations || []).map(s => [s.id, s]));
-  const queues = data.queues || { pending: [], ready: [], declined: [] };
-  const prs = data.prs || [];
-  const meters = data.meters || {};
+  const stMap = Object.fromEntries((data?.stations || []).map(s => [s.id, s]));
+  const queues = data?.queues || { pending: [], ready: [], declined: [] };
+  const prs = data?.prs || [];
+  const meters = data?.meters || {};
+  const loaded = !!data;
 
   if (roomId === 'office-day') {
     const briefing = stMap.briefing;
@@ -69,7 +69,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           <span>PRECINCT 7777 · BULLPEN</span>
         </div>
 
-        {data.run?.error && (
+        {data?.run?.error && (
           <div className="pc-prop pc-tape" style={{ left: '53%', top: '36%', width: '24%', transform: 'translate(-50%, -50%) rotate(-3deg)', zIndex: 99 }}>
             <span>INCIDENT · CHECK LOG</span>
           </div>
@@ -78,7 +78,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
         {/* Briefing Board mounted cleanly over the back-right whiteboard wall */}
         <div
           className="pc-prop pc-brief-card pc-clickable"
-          style={{ left: '84.5%', top: '35.5%', width: '20%' }}
+          style={{ left: '83.2%', top: '35.5%', width: '18.5%' }}
           role="button"
           tabIndex={0}
           onClick={() => onSelectStation('briefing')}
@@ -91,7 +91,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           ) : planFiles.length ? (
             planFiles.slice(0, 3).map(f => <div key={f} className="file" title={f}>{f.split('/').pop()}</div>)
           ) : (
-            <div className="file">No active plan</div>
+            <div className="file">{loaded ? 'No active plan' : 'Loading…'}</div>
           )}
         </div>
 
@@ -141,7 +141,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
     return (
       <>
         {/* Angled INTERROGATION door sign covering MEETING sign */}
-        <div className="pc-prop pc-door-plaque wide" style={{ left: '68.7%', top: '30.5%' }}>
+        <div className="pc-prop pc-door-plaque wide" style={{ left: '68.7%', top: '29.2%' }}>
           INTERROGATION
         </div>
 
@@ -176,10 +176,10 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           <div>✓ Proof log</div>
         </div>
 
-        {/* Manila case file folders laid out on the interrogation table */}
+        {/* Manila case file folders laid out on the center of the interrogation table */}
         <div
           className="pc-prop pc-case-folders pc-clickable"
-          style={{ left: '44.5%', top: '62.0%', zIndex: 660 }}
+          style={{ left: '47.5%', top: '59.8%', zIndex: 660 }}
           role="button"
           tabIndex={0}
           onClick={() => onSelectStation('review')}
@@ -194,7 +194,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           )) : (
             <div className="pc-folder empty">
               <span className="pc-folder-tab" />
-              <span className="pc-folder-txt">No files open</span>
+              <span className="pc-folder-txt">{loaded ? 'No files open' : 'Loading…'}</span>
             </div>
           )}
         </div>
@@ -234,7 +234,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
         </div>
 
         {/* Subtle precinct door signs matching room doors */}
-        <div className="pc-prop pc-door-plaque left" style={{ left: '29.5%', top: '31.5%' }}>INTERROGATION</div>
+        <div className="pc-prop pc-door-plaque left" style={{ left: '29.5%', top: '30.0%' }}>INTERROGATION</div>
         <div className="pc-prop pc-door-plaque" style={{ left: '50.8%', top: '26.6%' }}>RECORDS</div>
         <div className="pc-prop pc-door-plaque" style={{ left: '63.2%', top: '33.0%' }}>SERVERS</div>
         <div className="pc-prop pc-door-plaque" style={{ left: '75.3%', top: '38.8%' }}>CAPTAIN</div>
@@ -289,10 +289,16 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           </div>
         </div>
 
-        {/* Readable Evidence Locker shelf rack for pending & ready queues */}
+        {/* Short tether connecting Evidence Locker sign directly to the back-corner filing cabinets */}
+        <svg className="pc-leader-svg pc-locker-leader" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <line x1="40.5" y1="26.0" x2="40.5" y2="39.5" />
+          <circle cx="40.5" cy="39.5" r="0.7" />
+        </svg>
+
+        {/* Evidence Locker shelf label mounted directly above the corner filing cabinets */}
         <div
           className="pc-prop pc-locker-shelf pc-clickable"
-          style={{ left: '52.0%', top: '56.5%', zIndex: 590 }}
+          style={{ left: '40.5%', top: '24.5%', zIndex: 935 }}
           role="button"
           tabIndex={0}
           onClick={() => onSelectStation('evidence')}
@@ -300,8 +306,8 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           title="Inspect Evidence Locker queues"
         >
           <div className="pc-locker-head">
-            <span>EVIDENCE LOCKER</span>
-            <span>{pending.length} review · {ready.length} ready</span>
+            <span>EVIDENCE</span>
+            <span>{loaded ? `${pending.length} rev · ${ready.length} rdy` : '—'}</span>
           </div>
           <div className="pc-locker-shelves">
             {queuedAll.length ? queuedAll.slice(0, 4).map((x, i) => (
@@ -313,7 +319,7 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
                 {x.kind === 'ready' ? '✓ ' : '📦 '}{shortRepoIssue(x.repo, x.issue)}
               </span>
             )) : (
-              <span className="pc-box empty">No boxes queued</span>
+              <span className="pc-box empty">{loaded ? 'No boxes queued' : 'Loading…'}</span>
             )}
           </div>
         </div>
@@ -338,11 +344,12 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
   }
 
   if (roomId === 'lunch-room-day') {
-    const shown = prs.slice(0, 8);
+    const shown = prs.slice(0, 4);
+    const extraCount = Math.max(0, prs.length - shown.length);
     return (
       <>
         {/* Angled door sign covering LUNCH sign */}
-        <div className="pc-prop pc-door-plaque wide" style={{ left: '68.8%', top: '30.5%' }}>
+        <div className="pc-prop pc-door-plaque wide" style={{ left: '68.8%', top: '29.2%' }}>
           CAPTAIN&apos;S OFFICE
         </div>
 
@@ -351,32 +358,31 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           <span>CAPTAIN&apos;S OFFICE &amp; BREAK CORNER</span>
         </div>
 
-        {/* Captain's desk executive nameplate */}
-        <div className="pc-prop pc-desk-plate" style={{ left: '33.0%', top: '51.0%', zIndex: 622 }}>
-          CAPT. · PRECINCT 7777
+        {/* Captain's desk executive nameplate (clear of Captain's head/face) */}
+        <div className="pc-prop pc-desk-plate" style={{ left: '30.5%', top: '47.5%', zIndex: 622 }}>
+          CAPT. · 7777
         </div>
 
-        {/* Large corkboard Case Board mounted cleanly on the right wall (clear of the door!) */}
+        {/* Case Board fitted fully onto the right-hand wall corkboard (clear of door, clock & counter) */}
         <div
           className="pc-prop pc-caseboard pc-clickable"
-          style={{ left: '90.2%', top: '40.5%' }}
+          style={{ left: '90.0%', top: '39.8%' }}
           role="button"
           tabIndex={0}
           onClick={() => onSelectStation('case-board')}
           onKeyDown={keyClick(() => onSelectStation('case-board'))}
-          title="Inspect Case Board"
+          title="Inspect Case Board (all PRs)"
         >
           <div className="pc-caseboard-head">
-            <span>CASE BOARD</span>
-            <span>{prs.filter(p => p.state === 'OPEN').length} open</span>
+            <span>CASES</span>
+            <span>{loaded ? `${prs.filter(p => p.state === 'OPEN').length} open` : '—'}</span>
           </div>
           <div className="pc-caseboard-grid">
             {shown.length > 1 && (
               <svg className="pc-caseboard-strings" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                <line x1="25" y1="15" x2="75" y2="38" />
-                {shown.length > 2 && <line x1="75" y1="15" x2="25" y2="38" />}
-                {shown.length > 3 && <line x1="25" y1="38" x2="75" y2="62" />}
-                {shown.length > 5 && <line x1="75" y1="38" x2="25" y2="85" />}
+                <line x1="20" y1="16" x2="80" y2="44" />
+                {shown.length > 2 && <line x1="80" y1="44" x2="22" y2="72" />}
+                {shown.length > 3 && <line x1="22" y1="72" x2="78" y2="90" />}
               </svg>
             )}
             {shown.map(p => {
@@ -411,7 +417,10 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
               );
             })}
             {!shown.length && (
-              <div className="pc-pin-card" style={{ gridColumn: '1 / -1', textAlign: 'center' }}>No PR cases yet</div>
+              <div className="pc-pin-card" style={{ textAlign: 'center' }}>{loaded ? 'No PR cases yet' : 'Loading…'}</div>
+            )}
+            {extraCount > 0 && (
+              <div className="pc-caseboard-more">+{extraCount} more · click board</div>
             )}
           </div>
         </div>
@@ -430,10 +439,10 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
           <span>SERVER CLOSET · TELEMETRY</span>
         </div>
 
-        {/* Wall-mounted monitoring screen on the right wall beside the door (NOT floating mid-floor!) */}
+        {/* Wall-mounted monitoring screen on the right wall beside the door (kept inside stage) */}
         <div
           className="pc-prop pc-rack-panel wall-mounted pc-clickable"
-          style={{ left: '89.5%', top: '38.5%' }}
+          style={{ left: '86.2%', top: '38.5%' }}
           role="button"
           tabIndex={0}
           onClick={() => onSelectStation('server-closet')}

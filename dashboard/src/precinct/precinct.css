@@ -110,6 +110,18 @@
 .pc-chip.warn { background: var(--warn-bg); color: var(--warn); border-color: #ecd3a6; }
 .pc-chip.bad { background: var(--bad-bg); color: var(--bad); border-color: #f1c2bb; }
 .pc-chip.info { background: var(--info-bg); color: var(--info); border-color: #c3d5f3; }
+.pc-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid rgb(29 95 196 / 0.25);
+  border-top-color: var(--info);
+  animation: pcSpin 0.75s linear infinite;
+  flex: none;
+}
+@keyframes pcSpin {
+  to { transform: rotate(360deg); }
+}
 
 /* ---------- main workspace ---------- */
 .pc-body {
@@ -294,7 +306,7 @@
   font-weight: 700;
   letter-spacing: 0.05em;
   white-space: nowrap;
-  z-index: 910;
+  z-index: 250;
   box-shadow: 0 1px 3px rgb(15 23 42 / 0.22);
 }
 .pc-door-plaque.wide {
@@ -434,17 +446,17 @@
   box-shadow: 0 2px 6px rgb(30 41 59 / 0.16);
 }
 .pc-caseboard {
-  width: 28%;
-  min-width: 186px;
+  width: 18.0%;
+  min-width: 128px;
   background: #c69c6d;
   background-image:
     radial-gradient(rgb(92 58 26 / 0.14) 1px, transparent 1px),
     radial-gradient(rgb(255 240 214 / 0.16) 1px, transparent 1px);
   background-size: 12px 12px;
   background-position: 0 0, 6px 6px;
-  border: 3px solid #6b4926;
+  border: 2.5px solid #6b4926;
   border-radius: 6px;
-  padding: 7px;
+  padding: 5px;
   box-shadow: 0 5px 16px rgb(30 41 59 / 0.24);
   transform: translate(-50%, -50%);
   pointer-events: auto;
@@ -453,22 +465,39 @@
 .pc-caseboard-head {
   font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: #2f1f0e;
   background: #fff9ec;
   border: 1px solid #d5c19d;
   border-radius: 3px;
-  padding: 2px 6px;
-  margin-bottom: 5px;
+  padding: 2px 5px;
+  margin-bottom: 4px;
   display: flex;
   justify-content: space-between;
+  gap: 4px;
+  white-space: nowrap;
 }
 .pc-caseboard-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
   position: relative;
+}
+.pc-caseboard-more {
+  position: relative;
+  z-index: 2;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #2f1f0e;
+  background: rgb(255 249 236 / 0.92);
+  border: 1px dashed #8b6d2e;
+  border-radius: 3px;
+  padding: 1px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .pc-caseboard-strings {
   position: absolute;
@@ -488,8 +517,8 @@
   background: #fffdf8;
   border: 1px solid #d5cab6;
   border-radius: 3px;
-  padding: 3px 4px;
-  font-size: 10.5px;
+  padding: 2px 4px;
+  font-size: 11px;
   line-height: 1.25;
   color: var(--ink);
   position: relative;
@@ -614,8 +643,8 @@
 }
 
 .pc-locker-shelf {
-  width: 27%;
-  min-width: 176px;
+  width: 24.5%;
+  min-width: 162px;
   background: #f8fafc;
   border: 2px solid #64748b;
   border-radius: 6px;
@@ -623,6 +652,19 @@
   transform: translate(-50%, -50%);
   box-shadow: 0 4px 12px rgb(30 41 59 / 0.16);
   pointer-events: auto;
+}
+.pc-leader-svg.pc-locker-leader {
+  z-index: 920;
+}
+.pc-locker-leader line {
+  stroke: #475569;
+  stroke-width: 0.45;
+  stroke-dasharray: 1.1 0.8;
+}
+.pc-locker-leader circle {
+  fill: #475569;
+  stroke: #fff;
+  stroke-width: 0.25;
 }
 .pc-locker-head {
   display: flex;
@@ -704,13 +746,13 @@
 
 /* ---------- Server Closet: wall-mounted monitoring screen ---------- */
 .pc-rack-panel {
-  width: 24.5%;
-  min-width: 168px;
+  width: 21.5%;
+  min-width: 152px;
   background: #ffffff;
   border: 2px solid #64748b;
   border-radius: 6px;
-  padding: 7px 9px;
-  font-size: 11.5px;
+  padding: 6px 8px;
+  font-size: 11px;
   color: var(--ink);
   box-shadow: 0 4px 14px rgb(30 41 59 / 0.2);
   transform: translate(-50%, -50%);
@@ -1255,9 +1297,9 @@
   position: absolute;
   transform: translate(-50%, -50%);
   z-index: 955;
-  width: 29%;
-  min-width: 215px;
-  max-width: 270px;
+  width: 26.5%;
+  min-width: 196px;
+  max-width: 260px;
   background: #ffffff;
   color: var(--ink);
   border: 1.5px solid #475569;
@@ -1758,6 +1800,7 @@
   .pc-actor-effect.bell-ring,
   .pc-hand-up,
   .pc-live-dot,
+  .pc-spinner,
   .pc-ci-alert-icon,
   .pc-paper-flight,
   .pc-burst-rocket {

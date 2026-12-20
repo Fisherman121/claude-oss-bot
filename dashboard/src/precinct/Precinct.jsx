@@ -387,15 +387,26 @@ export function Precinct() {
         </nav>
 
         <div className="pc-meters">
+          {!data && !err && (
+            <span className="pc-chip info" role="status" aria-live="polite">
+              <span className="pc-spinner" aria-hidden="true" />
+              Loading…
+            </span>
+          )}
+          {!data && err && (
+            <span className="pc-chip bad" role="alert">
+              Can&apos;t reach /api/office
+            </span>
+          )}
           {incidentActive ? (
             <span className="pc-chip bad">● Incident active</span>
           ) : data?.run?.running ? (
             <span className="pc-chip good">● Shift active</span>
-          ) : (
+          ) : data ? (
             <span className="pc-chip">
               Idle{nextRunLabel ? ` · next ${nextRunLabel}` : ''}
             </span>
-          )}
+          ) : null}
           {meters.helium5h != null && (
             <span className={`pc-chip ${meters.heliumPaused ? 'warn' : ''}`} title="Gemini Helium quota (5h / weekly)">
               Helium {meters.helium5h}% · wk {meters.heliumWeekly ?? '—'}%
@@ -415,90 +426,86 @@ export function Precinct() {
       {/* Main stage + side rail */}
       <div className="pc-body">
         <div className="pc-stage-wrap">
-          {!data ? (
-            <div className="empty" style={{ maxWidth: 420 }}>
-              {err ? <><b>Can&apos;t reach /api/office.</b> Make sure <code>server.js</code> is running.</> : 'Loading Precinct 7777…'}
-            </div>
-          ) : (
-            <>
-              <div className="pc-room-banner">
-                <b>{room.name}</b>
-                <span>{room.subtitle}</span>
-              </div>
-              <div
-                className={`pc-stage ${incidentActive ? 'incident' : ''}`}
-                role="region"
-                aria-label={`${room.name} room view`}
-                style={{ '--pc-room-clip': room.clip }}
+          <div className="pc-room-banner">
+            <b>{room.name}</b>
+            <span>{room.subtitle}</span>
+          </div>
+          <div
+            className={`pc-stage ${incidentActive ? 'incident' : ''}`}
+            role="region"
+            aria-label={`${room.name} room view`}
+            style={{ '--pc-room-clip': room.clip }}
+          >
+            <img
+              className="pc-bg"
+              src={room.bg}
+              alt={`${room.name} backdrop`}
+              draggable={false}
+              style={{ clipPath: room.clip }}
+            />
+
+            {/* Clickable doors connecting rooms via Corridor */}
+            {room.doors.map((d, i) => (
+              <button
+                key={i}
+                className="pc-door"
+                style={{ left: `${d.x}%`, top: `${d.y}%`, width: `${d.w}%`, height: `${d.h}%` }}
+                onClick={() => setRoomId(d.to)}
+                aria-label={`Enter ${d.label}`}
               >
-              <img
-                className="pc-bg"
-                src={room.bg}
-                alt={`${room.name} backdrop`}
-                draggable={false}
-                style={{ clipPath: room.clip }}
-              />
+                <span className="pc-door-tag">→ {d.label}</span>
+              </button>
+            ))}
 
-              {/* Clickable doors connecting rooms via Corridor */}
-              {room.doors.map((d, i) => (
-                <button
-                  key={i}
-                  className="pc-door"
-                  style={{ left: `${d.x}%`, top: `${d.y}%`, width: `${d.w}%`, height: `${d.h}%` }}
-                  onClick={() => setRoomId(d.to)}
-                  aria-label={`Enter ${d.label}`}
-                >
-                  <span className="pc-door-tag">→ {d.label}</span>
-                </button>
-              ))}
-
-              {/* Room furniture sprites (standing desks get live SVG monitor overlays) */}
-              {room.furniture.map(f => {
-                const geom = roomId === 'office-day' ? deskGeomForSrc(f.src) : null;
-                if (!geom) {
-                  return (
-                    <img
-                      key={f.id}
-                      className="pc-furn"
-                      src={f.src}
-                      alt=""
-                      draggable={false}
-                      style={{ left: `${f.x}%`, top: `${f.y}%`, width: `${f.w}%`, zIndex: f.z }}
-                    />
-                  );
-                }
-                const screens = deskScreensFor(f.id, stMap, live, liveCoderActive, incidentActive) || ['idle', 'idle'];
-                const screensKey = screens.join(',');
+            {/* Room furniture sprites (standing desks get live SVG monitor overlays) */}
+            {room.furniture.map(f => {
+              const geom = roomId === 'office-day' ? deskGeomForSrc(f.src) : null;
+              if (!geom) {
                 return (
-                  <div
+                  <img
                     key={f.id}
-                    className="pc-desk-wrap"
+                    className="pc-furn"
+                    src={f.src}
+                    alt=""
+                    draggable={false}
                     style={{ left: `${f.x}%`, top: `${f.y}%`, width: `${f.w}%`, zIndex: f.z }}
-                  >
-                    <DeskScreensSvg geometry={geom} screensKey={screensKey} layer="back" diff={live?.diff} />
-                    <img src={f.src} alt="" draggable={false} />
-                    <DeskScreensSvg geometry={geom} screensKey={screensKey} layer="front" diff={live?.diff} />
-                  </div>
+                  />
                 );
-              })}
+              }
+              const screens = data
+                ? (deskScreensFor(f.id, stMap, live, liveCoderActive, incidentActive) || ['idle', 'idle'])
+                : ['off', 'idle'];
+              const screensKey = screens.join(',');
+              return (
+                <div
+                  key={f.id}
+                  className="pc-desk-wrap"
+                  style={{ left: `${f.x}%`, top: `${f.y}%`, width: `${f.w}%`, zIndex: f.z }}
+                >
+                  <DeskScreensSvg geometry={geom} screensKey={screensKey} layer="back" diff={live?.diff} />
+                  <img src={f.src} alt="" draggable={false} />
+                  <DeskScreensSvg geometry={geom} screensKey={screensKey} layer="front" diff={live?.diff} />
+                </div>
+              );
+            })}
 
-              {/* Precinct code/CSS/SVG dressing props */}
-              <PrecinctProps roomId={roomId} data={data} onSelectStation={selectStation} />
+            {/* Precinct code/CSS/SVG dressing props (static frame renders immediately on load) */}
+            <PrecinctProps roomId={roomId} data={data} onSelectStation={selectStation} />
 
-              {/* Real live diff + changed-file papers callout tethered to active detective's desk */}
-              {roomId === 'office-day' && liveHudStation && (
-                <LiveDeskHud
-                  x={liveHudStation === 'desk-helium' ? 12.0 : 99.0}
-                  y={liveHudStation === 'desk-helium' ? 84.5 : 85.0}
-                  targetX={liveHudStation === 'desk-helium' ? 77.0 : 54.0}
-                  targetY={liveHudStation === 'desk-helium' ? 63.5 : 75.5}
-                  model={live?.model}
-                  repo={live?.repo}
-                  files={live?.files}
-                  diff={live?.diff}
-                  onInspect={() => selectActor(liveHudActorId)}
-                />
-              )}
+            {/* Real live diff + changed-file papers callout seated next to the active detective's desk */}
+            {roomId === 'office-day' && liveHudStation && (
+              <LiveDeskHud
+                x={82.0}
+                y={86.2}
+                targetX={liveHudStation === 'desk-helium' ? 77.0 : 56.5}
+                targetY={liveHudStation === 'desk-helium' ? 63.5 : 76.5}
+                model={live?.model}
+                repo={live?.repo}
+                files={live?.files}
+                diff={live?.diff}
+                onInspect={() => selectActor(liveHudActorId)}
+              />
+            )}
 
               {/* Station nameplates (15 across all rooms) */}
               {roomStations.map(st => {
@@ -600,8 +607,6 @@ export function Precinct() {
                 onSelectStation={selectStation}
               />
             </div>
-            </>
-          )}
         </div>
 
         {/* Right rail: Minimap + Inspector/Station card + Station roster */}
