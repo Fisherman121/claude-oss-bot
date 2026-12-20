@@ -5,7 +5,7 @@ $Root = Split-Path $PSScriptRoot -Parent
 $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'run.ps1'), [ref]$null, [ref]$e)
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
-  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert'
+  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -63,6 +63,19 @@ try {
   Assert 'coder order starts with the primary coder' ($o.Count -ge 1 -and ($o[0] -eq $cfg.primaryCoder -or @($cfg.coderAbVariants) -contains $o[0])) ($o -join ',')
   Assert 'coder order keeps an agy fallback after a local primary' ($cfg.primaryCoder -like 'agy:*' -or @($o | Where-Object { $_ -like 'agy:*' }).Count -ge 1) ($o -join ',')
   Assert 'local coders excluded while disabled' (@($o | Where-Object { $_ -notlike 'agy:*' }).Count -eq 0 -or $cfg.localCodersEnabled)
+
+  # --- daily Gemini limit ---
+  $d0 = Get-AgyDayBudget $null 0.62 '2026-12-20' 20
+  Assert 'daily limit: first reading starts the day' ($d0.spent -eq 0 -and -not $d0.over -and $d0.dayStart.remaining -eq 0.62)
+  $d1 = Get-AgyDayBudget $d0.dayStart 0.45 '2026-12-20' 20
+  Assert 'daily limit: under the limit' ($d1.spent -eq 17 -and -not $d1.over) "spent=$($d1.spent)"
+  $d2 = Get-AgyDayBudget $d0.dayStart 0.41 '2026-12-20' 20
+  Assert 'daily limit: over the limit' ($d2.over) "spent=$($d2.spent)"
+  $d3 = Get-AgyDayBudget $d0.dayStart 0.41 '2026-12-21' 20
+  Assert 'daily limit: a new day starts afresh' (-not $d3.over -and $d3.dayStart.remaining -eq 0.41)
+  $d4 = Get-AgyDayBudget $d0.dayStart 1.0 '2026-12-20' 20
+  Assert 'daily limit: a weekly reset starts afresh' (-not $d4.over -and $d4.spent -eq 0)
+  Assert 'daily limit: 0 turns it off' (-not (Get-AgyDayBudget $d0.dayStart 0.1 '2026-12-20' 0).over)
 
   # --- pre-review gate ---
   $g = Join-Path $Bot 'gate'; New-Item -ItemType Directory $g | Out-Null

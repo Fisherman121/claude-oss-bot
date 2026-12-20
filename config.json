@@ -1,4 +1,4 @@
-﻿{
+{
     "timezone": "India Standard Time",
     "windowStartHours": [
         19,
@@ -166,6 +166,7 @@
     "readyMaxAgeHours": 24,
     "agyReserveWeeklyPct": 5,
     "agyReserveShortPct": 1,
+    "agyDailyMaxPct": 20,
     "primaryCoder": "mimo-v2.6:9b",
     "coders": [
         "mimo-v2.6:9b",
@@ -255,6 +256,7 @@
     "staleCloseText": "Closing this to keep your PR queue tidy, since it hasn't had any activity for a while. Feel free to reopen it if it's still useful. Thanks!",
     "selfRepo": "Fisherman121/claude-oss-bot",
     "selfCoder": "mimo-v2.6:9b",
+    "selfFallbackCoder": "agy:Gemini Helium (High)",
     "selfLocalCoder": "mimo-v2.6:9b",
     "selfReviewer": "agy:Gemini Helium (High)",
     "selfMaxTasks": 3,

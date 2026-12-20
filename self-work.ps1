@@ -80,6 +80,8 @@ function Invoke-Audit {
   $areas = @($cfg.selfAuditAreas); $sf = Join-Path $LogDir 'audit-state.json'
   $as = if (Test-Path $sf) { Get-Content $sf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ next = 0; runs = @() } }
   $area = [string]$areas[[int]$as.next % $areas.Count]
+  $q = Get-AgyQuota -Fresh
+  if ($q -and $q.paused) { Set-Phase "bug hunt skipped: $($q.why)"; Write-Log "Self-work: bug hunt skipped ($($q.why))."; return ,@() }
   Set-Phase "bug hunt: $($cfg.selfAuditor) is auditing $area"
   $wt = Join-Path $SelfDir 'audit'; Remove-Worktree $wt
   $null = Invoke-Git $Bot worktree add -q --detach $wt origin/main
@@ -170,7 +172,7 @@ try {
       $null = Invoke-Git $Bot worktree add -q -B $branch $wt origin/main
       if (-not (Test-Path (Join-Path $wt 'run.ps1'))) { Set-Task $t @{ state = 'failed'; note = 'could not create a worktree' }; continue }
 
-      $feedback = ''; $pr = $null; $review = $null; $chk = $null; $round = 0; $summary = ''
+      $feedback = ''; $pr = $null; $review = $null; $chk = $null; $round = 0; $summary = ''; $fellBack = $false
       while ($true) {
         # --- code ---
         $script:liveRole = 'self-coder'
@@ -184,14 +186,24 @@ try {
         if ((Invoke-Git $wt status --porcelain).Trim()) {   # small models often forget to commit
           $null = Invoke-Git $wt add -A; $null = Invoke-Git $wt commit -q -m "$(if ($round) { 'fix: address review' } else { "feat: $($iss.title)" }) (#$n)" }
         $newC = [int](Invoke-Git $wt rev-list --count "$head0..HEAD").Trim()
+        # the local coder's first attempt made nothing usable: Helium (selfFallbackCoder) codes it from scratch, once
+        $canFall = (-not $pr -and -not $fellBack -and $cfg.selfFallbackCoder -and $coder -ne [string]$cfg.selfFallbackCoder)
+        if ($newC -gt 0) {
+          # --- verify (the bot runs the checks itself; the coder's word is not enough) ---
+          Set-Task $t @{ state = 'checking' }; Set-Phase "#${n}: running tests/check.ps1"
+          $chk = Invoke-Checks $wt
+          $viol = Test-Contract $wt ([string]$iss.body)
+          if ($viol) { $chk = [pscustomobject]@{ ok = $false; text = "TASK CONTRACT VIOLATED: $viol`n`n$($chk.text)" } }
+          Set-Task $t @{ checks = $(if ($chk.ok) { 'pass' } else { 'fail' }) }
+        }
+        if ($canFall -and ($newC -eq 0 -or -not $chk.ok)) {
+          $qf = Get-AgyQuota -Fresh
+          if (-not ($qf -and $qf.paused)) {
+            Write-Log "Self-work: #$n $coder $(if ($newC) { 'failed the checks' } else { 'made no changes' }); $($cfg.selfFallbackCoder) codes it instead."
+            $null = Invoke-Git $wt reset -q --hard $head0; $null = Invoke-Git $wt clean -qfd
+            $coder = [string]$cfg.selfFallbackCoder; $fellBack = $true; $summary = ''
+            Set-Task $t @{ coder = $coder; state = 'coding' }; Set-Phase "#$n $($iss.title): $coder is coding (fallback)"; continue } }
         if ($newC -eq 0) { Set-Task $t @{ state = $(if ($pr) { 'reviewed' } else { 'failed' }); note = 'the coder made no changes' }; break }
-
-        # --- verify (the bot runs the checks itself; the coder's word is not enough) ---
-        Set-Task $t @{ state = 'checking' }; Set-Phase "#${n}: running tests/check.ps1"
-        $chk = Invoke-Checks $wt
-        $viol = Test-Contract $wt ([string]$iss.body)
-        if ($viol) { $chk = [pscustomobject]@{ ok = $false; text = "TASK CONTRACT VIOLATED: $viol`n`n$($chk.text)" } }
-        Set-Task $t @{ checks = $(if ($chk.ok) { 'pass' } else { 'fail' }) }
 
         # --- push + PR ---
         $null = Invoke-Git $wt push -q -f -u origin $branch
@@ -242,7 +254,8 @@ try {
     $ok = @($done | Where-Object { $_.verdict -eq 'approve' })
     Set-Phase "finished: $($done.Count) PR(s), $($ok.Count) approved by Helium"
     # backlog empty: hunt for bugs next (a new process that waits for this one to release the lock)
-    if (-not $Issue -and $cfg.selfAuditWhenIdle -and ($Audit -or $remaining -le $limit)) {
+    $qa = if (-not $Issue -and $cfg.selfAuditWhenIdle) { Get-AgyQuota } else { $null }
+    if (-not $Issue -and $cfg.selfAuditWhenIdle -and ($Audit -or $remaining -le $limit) -and -not ($qa -and $qa.paused)) {
       $today = (Get-Ist).ToString('yyyy-MM-dd'); $sf = Join-Path $LogDir 'audit-state.json'
       $runsToday = 0; if (Test-Path $sf) { $runsToday = @((Get-Content $sf -Raw | ConvertFrom-Json).runs | Where-Object { "$_" -like "$today*" }).Count }
       if ($runsToday -lt [int]$cfg.selfAuditPerDay) {
