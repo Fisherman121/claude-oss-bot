@@ -76,6 +76,7 @@ and opens the pull request from the owner's GitHub account. Fully unattended on 
 | `logs/bot.log` | One line per step |
 | `hooks/guard.js` | PreToolUse guard for Claude sessions |
 | `bench/` | Toy bench and real-issue replay (`bench\replay.ps1`); not production numbers |
+| `digest.ps1` | Morning digest: `logs/digest.json` + one ntfy alert (`ClaudeOssBotDigest`) |
 
 ## Scheduled tasks (`install-task.ps1` registers all, `uninstall.ps1 [-Purge]` removes all)
 | Task | When |
@@ -83,7 +84,8 @@ and opens the pull request from the owner's GitHub account. Fully unattended on 
 | `ClaudeOssBot` | hourly at :00 |
 | `ClaudeOssBotPrefetch` | hourly at :35 — dry run (discovery + triage) that warms the queue; its alerts are sent |
 | `ClaudeOssBotDashboard` | at logon — http://localhost:7777 (`dashboard\server.js`; UI rebuild `npx vite build`) |
-| `ClaudeOssBotSelfWork`, `ClaudeOssBotSelfMerge` | on demand / 08:30 — self-work (currently on hold) |
+| `ClaudeOssBotSelfWork`, `ClaudeOssBotSelfMerge` | on demand / 08:30 — self-work (loops over the backlog; Claude merges approved PRs at once) |
+| `ClaudeOssBotDigest` | daily at 08:45 — morning digest (ntfy + dashboard card) |
 
 ## Local models (Ollama)
 `mimo-v2.6:9b` codes and triages. `setup-ollama.ps1` sets `OLLAMA_CONTEXT_LENGTH=65536`, `OLLAMA_FLASH_ATTENTION=1`,
