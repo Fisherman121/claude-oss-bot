@@ -160,7 +160,7 @@ Run the test again to confirm it passes. You do not need to commit.
       Say "Run: $m on $($c.id)$(if ($Prod) { " [prod flow, tag $Tag]" })"
       $t0 = Get-Date
       $out = Join-Path $LogDir ("out-" + ($m -replace '[^\w]+', '_') + "-$($c.id).json")
-      $turns = $null
+      $turns = $null; $att = $null
       if ($Prod) {
         # -Prod: the production flow. The tests the maintainer added are removed (the real bot has none), the model gets LOCAL_CODER.md plus the
         # deterministic located-code context (no planner/Gemini), must commit, and goes through Invoke-CoderAttempt (retries/salvage). Judged by the hidden tests below.
@@ -171,7 +171,7 @@ Run the test again to confirm it passes. You do not need to commit.
         $lrp = Join-Path $LogDir "result-$($c.id).json"; Remove-Item $lrp -ErrorAction SilentlyContinue
         $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = 'The project is already set up in this folder (dependencies installed); do not reinstall.'; PLAN = $plan; PATH = $dir; BRANCH = 'replay-work'; ISSUE = $c.issue; REPO = $c.repo; TITLE = $c.title; BODY = $body; RESULT = $lrp }
         [IO.File]::WriteAllText($pf, $lp, $utf8)
-        $null = Invoke-CoderAttempt $mName $pf $dir $lrp 'replay-base' $c.id $true
+        $att = Invoke-CoderAttempt $mName $pf $dir $lrp 'replay-base' $c.id $true
         try { $turns = (Get-Content (Join-Path $RunDir 'local-coder.json') -Raw | ConvertFrom-Json).num_turns } catch {}
       } else { $null = Invoke-LocalCoder $mName $pf $dir $out }
       $secs = [int]((Get-Date) - $t0).TotalSeconds
@@ -185,7 +185,7 @@ Run the test again to confirm it passes. You do not need to commit.
       $ok = [bool]$r.passed
       if (@($c.targets).Count) { $fl = Get-FailedTests $tf; $ok = ($null -ne $fl) -and -not @($c.targets | Where-Object { $fl -contains $_ }).Count }
       $row = [pscustomobject]@{ model = $m; case = $c.id; lang = $c.lang; solved = $ok -and $lines -gt 0; testsTampered = $tamper
-        lines = $lines; refLines = $c.refLines; seconds = $secs; turns = $turns; mode = $(if ($Prod) { $Tag } else { 'direct' }); at = (Get-Date).ToString('s') }
+        lines = $lines; refLines = $c.refLines; seconds = $secs; turns = $turns; coderOk = $(if ($att) { [bool]$att.ok } else { $null }); commits = $(if ($att) { [int]$att.commits } else { $null }); mode = $(if ($Prod) { $Tag } else { 'direct' }); at = (Get-Date).ToString('s') }
       if ($row.solved) { $won++ }
       Say "  -> solved=$($row.solved) lines=$lines (maintainer $($c.refLines)) tampered=$tamper ${secs}s turns=$turns"
       $res = @($res | Where-Object { -not ($_.model -eq $m -and $_.case -eq $c.id) }) + $row
@@ -195,5 +195,6 @@ Run the test again to confirm it passes. You do not need to commit.
   }
   Say 'Summary:'
   $res | Group-Object model | ForEach-Object { $s = @($_.Group | Where-Object solved).Count; $tn = @($_.Group | Where-Object { $null -ne $_.turns })
-    Say ("  {0,-28} solved {1}/{2}  tampered {3}  avg {4}s  avg turns {5}" -f $_.Name, $s, $_.Count, @($_.Group | Where-Object testsTampered).Count, [int](($_.Group | Measure-Object seconds -Average).Average), $(if ($tn.Count) { [int](($tn | Measure-Object turns -Average).Average) } else { 'n/a' })) }
+    $po = @($_.Group | Where-Object { $_.coderOk -eq $true }).Count
+    Say ("  {0,-28} solved {1}/{2}  production-ok {6}  tampered {3}  avg {4}s  avg turns {5}" -f $_.Name, $s, $_.Count, @($_.Group | Where-Object testsTampered).Count, [int](($_.Group | Measure-Object seconds -Average).Average), $(if ($tn.Count) { [int](($tn | Measure-Object turns -Average).Average) } else { 'n/a' }), $po) }
 }
