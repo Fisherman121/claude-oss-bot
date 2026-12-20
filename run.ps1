@@ -744,6 +744,12 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
   return $note
 }
 
+# True when a GitHub primary-language name ("Python", "C#", "TypeScript") is in config languages (lower-case, # as 'sharp').
+function Test-LanguageSupported([string]$name) {
+  $k = $name.Trim().ToLowerInvariant() -replace '#', 'sharp'
+  return [bool]($k -and (@($cfg.languages | ForEach-Object { ([string]$_).ToLowerInvariant() }) -contains $k))
+}
+
 # Names of the PEP 735 [dependency-groups] in a pyproject.toml text that a test run needs (test-ish groups and dev), in install order.
 function Get-PyDependencyGroups([string]$toml) {
   $in = $false; $found = @()
@@ -1352,6 +1358,9 @@ try {
   }
   $scored = @()
   foreach ($c in $cands) {
+    # the issue search's language: qualifier matches ANY language in a repo; require the repo's PRIMARY language to be one we can build and test
+    # (2026-12-20: CSS-primary fork-commit-merge Crystal/Vyper exercises and a Swift macOS app reached the coders and burned a whole run)
+    if (-not (Test-LanguageSupported ([string]$repoInfo[$c.repository.nameWithOwner].language))) { continue }
     # heuristic baseline (used alone if Ollama is down): favour bugs/docs, short focused issues; avoid features
     $lbl = (@($c.labels | ForEach-Object { $_.name }) -join ' ').ToLower()
     # rank by EASINESS (what a small model can finish and verify), not by how interesting the bug is

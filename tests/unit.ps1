@@ -6,7 +6,7 @@ $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Jo
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
-  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups'
+  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -94,6 +94,9 @@ try {
   Assert 'gate allows the same size for a medium issue' (-not (Test-FixGate $g 'main' 'medium' $iss))
 
   # --- located code context for the local coder ---
+  # candidates: primary language must be one we can build/test
+  $lt = @{ 'Python' = $true; 'C#' = $true; 'TypeScript' = $true; 'Swift' = $false; 'CSS' = $false; '' = $false; 'C++' = $false }
+  foreach ($k in $lt.Keys) { Assert "language supported: '$k' = $($lt[$k])" ((Test-LanguageSupported $k) -eq $lt[$k]) }
   # Python setup: PEP 735 dependency groups
   $toml = "[project]`nname = `"x`"`ndependencies = [`n  `"httpx`",`n]`n[dependency-groups]`ndev = [`n  `"pytest>=8`",`n  `"pytest-asyncio`",`n]`ndocs = [`"mkdocs`"]`ntest = [`"pytest-xdist`"]`n[tool.pytest.ini_options]`naddopts = `"--dist worksteal`"`n"
   $g = @(Get-PyDependencyGroups $toml)
