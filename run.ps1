@@ -115,6 +115,14 @@ function Invoke-GhOk {
   & gh @args 2>$null | Out-Null
   return ($LASTEXITCODE -eq 0)
 }
+# Comment text that asks for a different fix: specific change verbs, not questions, suggestions or praise.
+function Test-ChangeRequest([string]$body) {
+  if (-not $body) { return $false }
+  $cr = '(?i)((please|could you|can you|would you|shall we) (kindly )?(change|update|fix|revise|rewrite|amend|redraft|resubmit|rework|correct|replace|patch)|changes (to|requested|required)|changes request(ed|ing)|must (be )?(changed|updated|fixed)|i''d (like to|suggest) (changes|a change)|unresolved|still (not )?(fixed|working)|does not (yet )?(fix|work)|not (yet )?acceptable|reject(ed|ing)|amend(ed)? the fix|resubmit)'
+  $not = '(?i)(how do|question|help|suggest|discussion|feedback|opinion|idea|thought|comment on|improve|enhance|feature|request|thanks)'
+  return [bool]($body -match $cr -and $body -notmatch $not)
+}
+
 # Comment text that claims the issue ("I'll send a PR", "working on this"); questions and invitations are not claims.
 function Test-ClaimText([string]$body) {
   if (-not $body -or (Test-InviteText $body)) { return $false }
@@ -996,28 +1004,65 @@ function Get-LocatedContext([string]$path, [string[]]$files, [string]$text, [int
   return $sb.ToString().TrimEnd()
 }
 
+# Lessons from logs/lessons.json (capped at 200, de-duplicated by lesson text). Read as a flat array: ConvertFrom-Json turns
+# a JSON array into a single pipeline object, so @() must not wrap it a second time.
+function Get-JsonLessons([string]$f) {
+  $ErrorActionPreference = 'Continue'
+  $t = Get-Content $f -Raw -Encoding UTF8
+  $j = try { $t | ConvertFrom-Json } catch { return @() }
+  if (-not $j) { return @(Get-Content $f -Raw -Encoding UTF8) }   # corrupt: keep it rather than truncate the history
+  if ($j -is [array]) { return $j }
+  return @($j)
+}
+
+# The repo's primary language, fetched once per repo and cached for the run.
+function Get-RepoLanguage([string]$repo) {
+  $ErrorActionPreference = 'Continue'
+  if (-not $script:repoLang.ContainsKey($repo)) {
+    $script:repoLang[$repo] = Invoke-Gh repo view $repo --json primaryLanguage --jq .primaryLanguage.name
+  }
+  return $script:repoLang[$repo]
+}
+
+# The 3 most recent lessons whose language matches (and whose framework matches $fw[0] when given), framework match first.
+function Get-TopLessons([string]$lang, [string[]]$fw) {
+  $ErrorActionPreference = 'Continue'
+  $l = @(Get-JsonLessons (Join-Path $LogDir 'lessons.json') | Where-Object { $_ -and $_.lesson })
+  if (-not $l.Count) { return '' }
+  $match = { param($x) $m = if (-not $lang) { $true } else { $x.language -and $x.language -eq $lang }
+    if (-not $m) { return $false }
+    $mfw = if (-not $fw.Count) { $true } else { $x.framework -and $x.framework -eq $fw[0] }
+    if ($mfw) { return $true }
+    return $false }
+  $m = @($l | Where-Object $match)
+  if (-not $m.Count) { return '' }
+  $fw0 = if ($fw.Count) { [string]$fw[0] } else { '' }
+  $ranked = @($m | Sort-Object { if (($_.framework -eq $fw0) -or (-not $lang)) { 0 } else { 1 } }, $_.lesson) | Select-Object -First 3
+  return ($ranked | ForEach-Object { [string]$_.lesson }) -join "`n`n"
+}
+
 # Lesson memory: one generalizable sentence per repeated failure (logs/lessons.json, capped at 200, de-duplicated by lesson text).
 # Called when a PR closes unmerged, when the reviewer declines a fix, and when a maintainer asks for changes, so the same mistake
 # is not repeated. $lang is optional: the repo's primary language is fetched on demand. A failure here never aborts the run.
 function Invoke-LessonMemory([string]$kind, [string]$repo, [int]$issue, [string]$lang, [string[]]$fw, [string]$detail) {
   $f = Join-Path $LogDir 'lessons.json'
   if (-not (Test-Path $f)) { [IO.File]::WriteAllText($f, '[]', $utf8) }
-  $old = @(@(Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json))
-  if (-not $old.Count) { $old = @(@{}) }
-  $l = @{ lesson = ''; language = ''; framework = ''; failure_type = '' }
-  if (-not $lang) { $lang = Invoke-Gh repo view $repo --json primaryLanguage --jq .primaryLanguage.name }
+  $old = @(Get-JsonLessons $f | Where-Object { $_ -and $_.lesson })
+  $l = [pscustomobject]@{ lesson = ''; language = ''; framework = ''; failure_type = '' }
+  if (-not $lang) { $lang = Get-RepoLanguage $repo }
   $p = "One generalizable lesson from this failure: $kind in $repo (issue #$issue, language $lang, framework $($fw -join ', ')). $detail Reply as JSON only: {`"lesson`": one sentence, `"language`": the project language, `"framework`": the framework or 'none', `"failure_type`": a short tag}"
-  try { $txt = Invoke-SmallLlm $p 8192 } catch { return $null }
-  if (-not $txt) { return $null }
-  try { $l = $txt | ConvertFrom-Json } catch { return $null }
-  $l.lesson = [string]$l.lesson; $l.lesson = $l.lesson.Substring(0, [Math]::Min(280, $l.lesson.Length)).Trim()
-  $l.language = [string]$l.language; $l.framework = [string]$l.framework; $l.failure_type = [string]$l.failure_type
-  if (-not $l.lesson -or -not $l.language -or -not $l.failure_type) { return $null }
-  $old = @($old) | Where-Object { ([string]$_.lesson) -ne $l.lesson }
-  if ($old.Count -ge 200) { $old = @($old[1..200]) }
-  $old = @(@($old) + $l)
-  [IO.File]::WriteAllText($f, ([string]$old | ConvertTo-Json -Depth 8), $utf8)
-  return $l
+  try {
+    $txt = Invoke-SmallLlm $p 8192
+    if (-not $txt) { return $null }
+    try { $l = $txt | ConvertFrom-Json } catch { return $null }
+    $l.lesson = [string]$l.lesson; $l.lesson = $l.lesson.Substring(0, [Math]::Min(280, $l.lesson.Length)).Trim()
+    $l.language = [string]$l.language; $l.framework = [string]$l.framework; $l.failure_type = [string]$l.failure_type
+    if (-not $l.lesson -or -not $l.language -or -not $l.failure_type) { return $null }
+    $old = @($old | Where-Object { ([string]$_.lesson) -ne $l.lesson })
+    if ($old.Count -ge 200) { $old = $old[1..200] }
+    [IO.File]::WriteAllText($f, ((@($old) + $l) | ConvertTo-Json -Depth 8), $utf8)
+    return $l
+  } catch { return $null }
 }
 
 # Free planning pass (Gemini, Ollama fallback): repo tree + ripgrep hits for names in the issue -> where/what to change.
@@ -1150,7 +1195,7 @@ try {
         if ($p.selfClosed) { Write-Log "PR $($p.url) was closed by the bot itself; $($p.repo) stays eligible." }
         elseif ($applied) { Add-Ledger @{ ev = 'pr_applied'; repo = [string]$p.repo; url = [string]$p.url; cat = [string]$p.cat }; Write-Log "PR $($p.url) was closed but the maintainer applied the change; $($p.repo) stays eligible. Maintainer: $note"; Send-Alert "Fix applied: $($p.repo)" "Closed, but the maintainer applied the change themselves. Maintainer: $note" $p.url 'default' 'white_check_mark' }
         else {
-          $l = Invoke-LessonMemory 'closed' $p.repo $p.issue ([string](Invoke-Gh repo view $p.repo --json primaryLanguage --jq .primaryLanguage.name)) @() ($note)
+          $l = Invoke-LessonMemory 'closed' $p.repo $p.issue (Get-RepoLanguage $p.repo) @() ($note)
           if ($l) { Write-Log "Lesson: $($l.lesson) ($($l.failure_type)) for $($p.repo)#$($p.issue) (closed unmerged)." }
         if ($state.blockedRepos -notcontains $p.repo) { $state.blockedRepos = @($state.blockedRepos) + $p.repo }
         Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again.$(if ($note) { " Maintainer: $note" })"
@@ -1171,10 +1216,14 @@ try {
     if (-not $v) { continue }
     $since = [datetime]::Parse(@($v.commits)[-1].committedDate.ToString()).ToUniversalTime()
     if ($p.lastFollowup) { $lf = [datetime]::Parse($p.lastFollowup).ToUniversalTime(); if ($lf -gt $since) { $since = $lf } }
-    $fb = @(); $fbText = ''
-    foreach ($c in @($v.comments)) { if ($c.author.login -ne $ghUser -and $c.author.login -notmatch $botRx -and $c.body -notmatch $noiseRx) { $fb += [pscustomobject]@{ at = $c.createdAt; who = $c.author.login }; $fbText = $c.body } }
-    foreach ($r in @($v.reviews)) { if ($r.author.login -ne $ghUser -and $r.author.login -notmatch $botRx -and (($r.body -and $r.body -notmatch $noiseRx) -or $r.state -eq 'CHANGES_REQUESTED')) { $fb += [pscustomobject]@{ at = $r.submittedAt; who = $r.author.login } } }
-    foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
+    $fb = @()
+    foreach ($c in @($v.comments)) { if ($c.author.login -ne $ghUser -and $c.author.login -notmatch $botRx -and $c.body -notmatch $noiseRx) { $fb += [pscustomobject]@{ at = $c.createdAt; who = $c.author.login; body = $c.body } } }
+    foreach ($r in @($v.reviews)) { if ($r.author.login -ne $ghUser -and $r.author.login -notmatch $botRx -and (($r.body -and $r.body -notmatch $noiseRx) -or $r.state -eq 'CHANGES_REQUESTED')) { $fb += [pscustomobject]@{ at = $r.submittedAt; who = $r.author.login; body = $r.body } } }
+    foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login; body = $c.body } } }
+    # a maintainer asking for a different fix is the change-request hook: remember the mistake
+    $cr = @($fb | Where-Object { $_.body -and Test-ChangeRequest $_.body }) | Select-Object -Last 1
+    if ($cr) { $l = Invoke-LessonMemory 'change requested' $p.repo $p.issue (Get-RepoLanguage $p.repo) @() ($cr.body)
+      if ($l) { Write-Log "Lesson: $($l.lesson) ($($l.failure_type)) for $($p.repo)#$($p.issue) (maintainer asked for changes)." } }
     # kill switch: a maintainer calling it spam / AI slop pauses everything; a CLA/DCO bot means the owner must act
     $spamRx = '(?i)\bspam\b|ai[- ]?slop|\bslop\b|please stop|stop (sending|opening|submitting)|(don''t|do not) (send|open|submit) (more|any|these|such)|low[- ]effort (ai|pr|bot)|bot[- ]spam'
     $hits = @(@($v.comments) + @($v.reviews) | Where-Object { $_ -and [string]$_.author.login -ne $ghUser -and [string]$_.author.login -notmatch $botRx -and [string]$_.body -match $spamRx })
