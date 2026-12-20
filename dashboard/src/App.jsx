@@ -472,6 +472,22 @@ function Runs({ runs }) {
   );
 }
 
+function MorningDigest() {
+  const [d, err] = usePoll('/api/digest', 60000);
+  const lines = Array.isArray(d?.lines) ? d.lines : [];
+  return (
+    <section className="panel span-12" aria-labelledby="digest-h">
+      <h2 id="digest-h">Morning digest <span className="meta">{d?.at ? `updated ${dayHm(d.at)} IST` : 'daily at 08:45 IST'}</span></h2>
+      {err ? <div className="empty">Could not load morning digest.</div>
+        : lines.length ? (
+          <ul className="self-list">
+            {lines.map((l, i) => <li key={i}>{l}</li>)}
+          </ul>
+        ) : <div className="empty">No morning digest yet. It runs daily at 08:45 IST.</div>}
+    </section>
+  );
+}
+
 function Changes({ progress }) {
   return (
     <section className="panel span-12">
@@ -544,6 +560,7 @@ function Dashboard() {
           <Spend runs={st.runs} setTip={setTip} />
           <QuotaRunway setTip={setTip} />
           <SelfWork onIde={() => setWins(w => ({ ...w, ide: true }))} />
+          <MorningDigest />
           <Changes progress={st.progress || []} />
         </main>
       )}

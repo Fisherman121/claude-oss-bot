@@ -1043,6 +1043,10 @@ const handler = async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(tail(path.join(BOT, 'logs', which), Math.min(500, +url.searchParams.get('n') || 200))));
     }
+    if (url.pathname === '/api/digest' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(json(path.join(BOT, 'logs', 'digest.json'))));
+    }
     let p = path.join(DIR, 'dist', decodeURIComponent(url.pathname));
     if (!p.startsWith(path.join(DIR, 'dist'))) { res.writeHead(403); return res.end(); }
     if (!fs.existsSync(p) || fs.statSync(p).isDirectory()) p = path.join(DIR, 'dist', 'index.html');

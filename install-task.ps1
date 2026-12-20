@@ -62,3 +62,11 @@ $mAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" `
 Register-ScheduledTask -TaskName 'ClaudeOssBotSelfMerge' -Action $mAction -Trigger (New-ScheduledTaskTrigger -Daily -At '08:30') -Settings $sSettings -Principal $principal `
   -Description 'OSS bot self-work: Claude merges the Helium-approved PRs each morning' -Force | Out-Null
 "Registered 'ClaudeOssBotSelfWork' (on demand) and 'ClaudeOssBotSelfMerge' (daily 08:30)."
+
+# Morning digest: sends one short ntfy summary and updates the dashboard card daily at 08:45.
+$digAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" `
+  -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$bot\digest.ps1`"" -WorkingDirectory $bot
+$digSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'ClaudeOssBotDigest' -Action $digAction -Trigger (New-ScheduledTaskTrigger -Daily -At '08:45') -Settings $digSettings -Principal $principal `
+  -Description 'OSS bot morning digest: ntfy summary and dashboard card daily at 08:45' -Force | Out-Null
+"Registered 'ClaudeOssBotDigest' (daily 08:45)."
