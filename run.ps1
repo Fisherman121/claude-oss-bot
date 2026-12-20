@@ -1056,6 +1056,29 @@ function Get-LintFindings([string]$lang, [string]$path, [string]$logBase) {
   return $null
 }
 
+# Returns a non-default target branch (develop/next/canary) explicitly required for PRs in CONTRIBUTING*.
+function Get-ContributingTargetBranch([string]$path, [string]$defaultBranch = '') {
+  if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Container)) { return '' }
+  $def = $defaultBranch.Trim().ToLowerInvariant()
+  $tbRx = '(?i)\b(?:base\s+(?:your\s+|the\s+|a\s+)?(?:pr|pull\s+request|branch)\s+on|based?\s+on|branch(?:ed)?\s+off|merge[d]?\s+into|push(?:ed)?\s+into|submit(?:ted)?\s+(?:to|into|against)|direct(?:ed)?\s+to|send\s+(?:your\s+|all\s+)?(?:pr|pull\s+request)s?\s+(?:to|into|against)|(?:open|file|create|make)(?:ed)?\s+(?:a\s+|your\s+|the\s+|all\s+)?(?:pr|pull\s+request)s?\s+(?:against|to|into)|(?:pr|pull\s+request)s?\s+(?:should\s+|must\s+|are\s+)?(?:be\s+|go\s+)?(?:against|to|into|target(?:ed)?(?:\s+at)?|based?\s+on)|target(?:ed)?(?:\s+(?:at|to|on))?|(?:base|target|default\s+pr|pr\s+target)\s+branch(?:\s*[:=]|\s+is)|(?:base|target)\s*[:=]|(?:against|rebase[d]?\s+(?:on|onto|against)))\s+(?:the\s+)?(?:branch\s+)?[`''"]?(?:origin/)?(develop|next|canary)\b(?!\s+(?:release|version|major|minor|patch|step|section|page|item|line|day|week|month|year|stable|milestone|build|run|time|part|feature|update|cycle)\b)'
+  $negBefore = '(?i)\b(?:do\s+not|don[''\u2019]t|never|avoid|cannot|can[''\u2019]t|should\s+not|shouldn[''\u2019]t|must\s+not|mustn[''\u2019]t|no\s+longer|not|instead\s+of|rather\s+than|deprecated|obsolete|retired|archived|removed|frozen|read-?only)\b'
+  $negAfter = '(?i)\b(?:is\s+(?:deprecated|obsolete|retired|archived|frozen|read-?only|no\s+longer)|are\s+(?:deprecated|obsolete|retired|archived)|will\s+be\s+(?:closed|rejected|ignored)|only\s+(?:used\s+)?for\s+(?:v\d|major|release|beta|alpha|ci|deploy|publish))\b'
+  foreach ($cf in 'CONTRIBUTING.md', 'CONTRIBUTING.rst', 'CONTRIBUTING.txt', 'CONTRIBUTING', '.github/CONTRIBUTING.md', 'docs/CONTRIBUTING.md') {
+    $fp = Join-Path $path $cf
+    if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { continue }
+    foreach ($raw in ([IO.File]::ReadAllText($fp) -split '(?:[!?;]|\.(?=\s|$)|\r?\n\s*\r?\n|\r?\n(?=\s*(?:[-*+#]|\d+\.)))')) {
+      $clause = ($raw -replace '\s+', ' ').Trim(); if (-not $clause) { continue }
+      foreach ($m in [regex]::Matches($clause, $tbRx)) {
+        $bn = $m.Groups[1].Value.ToLowerInvariant(); if ($bn -eq $def) { continue }
+        $before = $clause.Substring(0, $m.Index); $after = $clause.Substring($m.Index + $m.Length)
+        if ($before -match $negBefore -or $m.Value -match $negBefore -or $after -match $negAfter) { continue }
+        return $bn
+      }
+    }
+  }
+  return ''
+}
+
 # Repo convention sniffer and style card: returns at most 10 lines built from the local clone and gh.
 function Get-RepoConventions([string]$path, [string]$repo = '', [string]$defaultBranch = '') {
   $ErrorActionPreference = 'Continue'
@@ -1070,18 +1093,7 @@ function Get-RepoConventions([string]$path, [string]$repo = '', [string]$default
       $def = if ($cur -and $cur -ne 'HEAD') { $cur } else { 'unknown' }
     }
   }
-  $altBranch = ''
-  $tbRx = '(?i)(?:(?:base|target|against|into|branch(?:ed)? off|submit(?:ted)? to|open(?:ed)? (?:a |your |the )?(?:pr|pull request)s? (?:against|to|into)|prs? (?:should |must )?(?:be |go )?(?:against|to|into|target(?:ed)?)|merge(?:d)? into|pull requests? (?:against|to|into))(?:\s+branch)?[:\s]+(?:the\s+|is\s+)?[`''"]?(?:origin/)?(develop|next|canary)\b|[`''"]?(?:origin/)?(develop|next|canary)[`''"]?\s+branch\b)'
-  foreach ($cf in 'CONTRIBUTING.md', 'CONTRIBUTING.rst', 'CONTRIBUTING.txt', 'CONTRIBUTING', '.github/CONTRIBUTING.md', 'docs/CONTRIBUTING.md') {
-    $fp = Join-Path $path $cf
-    if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { continue }
-    $ct = [IO.File]::ReadAllText($fp)
-    foreach ($m in [regex]::Matches($ct, $tbRx)) {
-      $bn = (@($m.Groups[1].Value, $m.Groups[2].Value) | Where-Object { $_ } | Select-Object -First 1)
-      if ($bn -and $bn.ToLowerInvariant() -ne $def.ToLowerInvariant()) { $altBranch = $bn.ToLowerInvariant(); break }
-    }
-    if ($altBranch) { break }
-  }
+  $altBranch = Get-ContributingTargetBranch $path $def
   $lines += if ($altBranch) { "Default branch: $def; CONTRIBUTING targets non-default branch: $altBranch" } else { "Default branch: $def" }
   $subjects = @(& git -C $path log -n 30 --format=%s 2>$null | Where-Object { $_ })
   $total = $subjects.Count
@@ -1131,13 +1143,19 @@ function Format-ConventionalTitle([string]$title, [string]$conventions, [string]
   if (-not $t -or $t -match '^\w+(\(.+\))?!?: ') { return $t }
   if ($conventions -notmatch '(?m)^Conventional Commits:\s*(\d+)/(\d+)\b' -or [int]$Matches[2] -eq 0 -or ([int]$Matches[1] * 2) -le [int]$Matches[2]) { return $t }
   $pfx = if ($kind -eq 'typo') { 'docs' }
-    elseif ($t -match '(?i)^(docs?|readme|typo|comment)\b') { 'docs' }
-    elseif ($t -match '(?i)^(tests?|specs?)\b') { 'test' }
-    elseif ($t -match '(?i)^(refactor|cleanup|clean up)\b') { 'refactor' }
-    elseif ($t -match '(?i)^(feat|feature|add|support|implement)\b') { 'feat' }
-    elseif ($t -match '(?i)^(chore|bump)\b') { 'chore' }
+    elseif ($t -match '(?i)^fix(?:es|ed|ing)?\b') { 'fix' }
+    elseif ($t -match '(?i)^(?:docs?|documentation|readme|typo)\b') { 'docs' }
+    elseif ($t -match '(?i)^(?:refactor|clean\s*up)\b') { 'refactor' }
+    elseif ($t -match '(?i)^(?:chore|bump)\b') { 'chore' }
+    elseif ($t -match '(?i)\b(?:crash(?:es|ed|ing)?|fail(?:s|ed|ing|ure|ures)?|break(?:s|ing)?|broke(?:n)?|bug|error(?:s)?|exception(?:s)?|panic(?:s|ked)?|hang(?:s|ing)?|leak(?:s|ed|ing)?|corrupt(?:s|ed|ing)?|incorrect|wrong|invalid|regression)\b') { 'fix' }
+    elseif ($t -match '(?i)^(?:tests?|specs?)\b') { 'test' }
+    elseif ($t -match '(?i)^(?:feat|feature|add|support|implement)\b') { 'feat' }
     else { 'fix' }
-  if ($t -match "^$pfx\s+(.+)$") { $t = $Matches[1] }
+  $strip = switch ($pfx) {
+    'fix' { '^fix(?:es|ed|ing)?\s+' }; 'docs' { '^docs?\s+(?:for\s+)?' }; 'test' { '^(?:tests?|specs?)\s+(?:for\s+)?' }
+    'refactor' { '^(?:refactor|clean\s*up)\s+' }; 'feat' { '^(?:feat|feature)\s+' }; 'chore' { '^chore\s+' }
+  }
+  if ($strip -and $t -match "(?i)$strip(.+)$") { $t = $Matches[1] }
   if ($t -cmatch '^[A-Z][a-z]') { $t = $t.Substring(0, 1).ToLowerInvariant() + $t.Substring(1) }
   return "${pfx}: $t"
 }
@@ -1806,19 +1824,20 @@ try {
     Write-Log "Local coder: preparing $($cand.repo)#$($cand.issue) ($($cand.title))"
     # deterministic prep: fork, clone upstream, add fork remote, branch
     $ErrorActionPreference = 'Continue'
-    & git clone --quiet --depth 20 --single-branch --no-tags "https://github.com/$($cand.repo).git" $path 2>$null
+    & git clone --quiet --depth 30 --single-branch --no-tags "https://github.com/$($cand.repo).git" $path 2>$null
     if ($LASTEXITCODE -ne 0) { $ErrorActionPreference = 'Stop'; Write-Log 'Clone failed; next candidate.'; continue }
     & git -C $path remote add fork "https://github.com/$ghUser/$repoName.git" 2>$null
     & git -C $path checkout --quiet -b $branch 2>$null
     Set-GitIdentity $path
     $ErrorActionPreference = 'Stop'
     $body = [string]$src.body; if ($body.Length -gt 6000) { $body = $body.Substring(0, 6000) + "`n[...truncated]" }
-    $conventions = Get-RepoConventions $path $cand.repo $cand.defaultBranch
-    if ($conventions -match '(?m)^Default branch: .+CONTRIBUTING targets non-default branch: (\S+)') {
-      Write-Log "Skip $($cand.repo)#$($cand.issue): CONTRIBUTING targets non-default branch '$($Matches[1])' (default is '$($cand.defaultBranch)')."
+    $altBranch = Get-ContributingTargetBranch $path $cand.defaultBranch
+    if ($altBranch) {
+      Write-Log "Skip $($cand.repo)#$($cand.issue): CONTRIBUTING targets non-default branch '$altBranch' (default is '$($cand.defaultBranch)')."
       $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
       Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue
     }
+    $conventions = Get-RepoConventions $path $cand.repo $cand.defaultBranch
     Write-Log "Conventions ($($cand.repo)): $(($conventions -split "`n")[0..1] -join '; ')"
     $script:curRepo = $cand.repo; $script:curLang = $cand.language; $script:curSource = 'issue'; $script:curCat = [string]$cand.cat
     # free planning pass: where to change what; also a cheap feasibility gate before spending coder time

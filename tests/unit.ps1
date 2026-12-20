@@ -8,7 +8,7 @@ $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
   'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
   'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty',
-  'Get-RepoConventions', 'Format-ConventionalTitle'
+  'Get-ContributingTargetBranch', 'Get-RepoConventions', 'Format-ConventionalTitle'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -259,9 +259,12 @@ try {
   Assert 'conventions: includes merged PR titles up to 5 (total <= 10 lines)' ($card -match 'Recent PR: fix: a' -and $card -match 'Recent PR: chore: e' -and $card -notmatch 'sixth') $card
   $cardDev = Get-RepoConventions $cr 'org/demo' 'develop'
   Assert 'conventions: same target branch as default is not flagged' ($cardDev -match 'Default branch: develop$' -or $cardDev -match '(?m)^Default branch: develop\r?$') ($cardDev -split "`n")[0]
-  [IO.File]::WriteAllText((Join-Path $cr 'CONTRIBUTING.md'), 'We develop features locally and explain the next step for canary builds.', $utf8)
-  $cardProse = Get-RepoConventions $cr 'org/demo' 'main'
-  Assert 'conventions: prose words develop/next/canary are not flagged' ($cardProse -notmatch 'non-default branch') ($cardProse -split "`n")[0]
+  $negDocs = @('Do not open PRs against the `develop` branch; target `main`.', 'The `develop` branch is deprecated. Please submit PRs to `main`.', 'The `next` branch is only used for v2 releases. Bug fixes go to `main`.', 'Automated builds publish from the canary branch nightly.', 'Do not base your PR on `develop`; base it on `main`.', 'Please target the next release.', 'We develop features locally and explain the next step for canary builds.')
+  $negBad = @($negDocs | Where-Object { [IO.File]::WriteAllText((Join-Path $cr 'CONTRIBUTING.md'), $_, $utf8); (Get-ContributingTargetBranch $cr 'main') -ne '' })
+  Assert 'conventions: negated/deprecated/release-only/prose mentions are not flagged' ($negBad.Count -eq 0) ($negBad -join ' | ')
+  $posDocs = @(@('PRs should be targeted at `develop`.', 'develop'), @('Feature branches should be based on `develop`.', 'develop'), @('Target branch is `next`.', 'next'))
+  $posBad = @($posDocs | Where-Object { [IO.File]::WriteAllText((Join-Path $cr 'CONTRIBUTING.md'), $_[0], $utf8); (Get-ContributingTargetBranch $cr 'main') -ne $_[1] } | ForEach-Object { $_[0] })
+  Assert 'conventions: targeted at / based on / target branch is are detected' ($posBad.Count -eq 0) ($posBad -join ' | ')
   $cr2 = Join-Path $Bot 'convplain'; New-Item -ItemType Directory -Force (Join-Path $cr2 'newsfragments') | Out-Null
   $ErrorActionPreference = 'Continue'
   & git -C $cr2 init -q 2>$null; & git -C $cr2 config user.email t@t; & git -C $cr2 config user.name t
@@ -276,6 +279,8 @@ try {
   Assert 'title: keeps already conventional title' ((Format-ConventionalTitle 'fix(cli): keep me' $card) -eq 'fix(cli): keep me')
   Assert 'title: uses feat for Add title and docs for typo' (((Format-ConventionalTitle 'Add retry flag' $card) -eq 'feat: add retry flag') -and ((Format-ConventionalTitle 'Spelling fixes' $card 'typo') -eq 'docs: spelling fixes'))
   Assert 'title: leaves non-conventional repo title unchanged' ((Format-ConventionalTitle 'Fix crash on empty list (#12)' $card2) -eq 'Fix crash on empty list (#12)')
+  Assert 'title: classifies test/comment bugs as fix without duplicating word' (((Format-ConventionalTitle 'Tests fail on empty list (#12)' $card) -eq 'fix: tests fail on empty list (#12)') -and ((Format-ConventionalTitle 'Comment parser crashes (#9)' $card) -eq 'fix: comment parser crashes (#9)'))
+  Assert 'title: strips matched prefix synonyms for test/docs/feat' (((Format-ConventionalTitle 'Tests for empty list (#12)' $card) -eq 'test: empty list (#12)') -and ((Format-ConventionalTitle 'Docs update installation guide' $card) -eq 'docs: update installation guide') -and ((Format-ConventionalTitle 'Feature dark mode' $card) -eq 'feat: dark mode'))
 
   # --- templates ---
   foreach ($t in 'LOCAL_CODER.md', 'REVIEW_BATCH.md', 'CI_FIX.md', 'SELF_CODER.md', 'SELF_REVIEW.md') {
