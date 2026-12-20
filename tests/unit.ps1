@@ -7,7 +7,7 @@ if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Test-PublishHold', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
   'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
-  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty'
+  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-RepoPolicyDocs', 'Get-IssueRisk', 'Get-RepoFailPenalty'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -174,6 +174,31 @@ try {
     @('CONTRIBUTING.md', 'AI-assisted contributions are welcome if you test them.'))
   foreach ($c in $mustBan) { Assert "AI policy bans: $($c[1])" ((Get-AiPolicy @([pscustomobject]@{ path = $c[0]; text = $c[1] })).banned) }
   foreach ($c in $mustNotBan) { Assert "AI policy allows: $($c[1])" (-not (Get-AiPolicy @([pscustomobject]@{ path = $c[0]; text = $c[1] })).banned) }
+  # policy doc fetching: fail closed on non-404 API errors or zero 200 responses
+  $script:ghMap = @{}; $script:ghCalls = @()
+  function Invoke-GhApi { $ep = [string]$args[0]; $script:ghCalls += $ep; if ($script:ghMap.ContainsKey($ep)) { return $script:ghMap[$ep] }; return [pscustomobject]@{ status = 'not_found'; text = $null; err = 'HTTP 404' } }
+  $script:ghMap = @{ 'repos/o/r/community/profile' = [pscustomobject]@{ status = 'error'; text = $null; err = 'HTTP 403 rate limit' } }
+  $script:ghCalls = @(); $pr = Get-RepoPolicyDocs 'o/r'
+  Assert 'policy fetch: community/profile 403 fails closed and stops early' (-not $pr.ok -and $script:ghCalls.Count -eq 1) "ok=$($pr.ok) calls=$($script:ghCalls.Count)"
+  $script:ghMap = @{ 'repos/o/r/community/profile' = [pscustomobject]@{ status = 'ok'; text = '{bad json'; err = '' } }
+  Assert 'policy fetch: invalid profile JSON fails closed' (-not (Get-RepoPolicyDocs 'o/r').ok)
+  $script:ghMap = @{ 'repos/o/r/community/profile' = [pscustomobject]@{ status = 'ok'; text = '{"files":{"contributing":{"url":"https://api.github.com/repos/o/r/contents/CONTRIBUTING.md"}}}'; err = '' }
+    'https://api.github.com/repos/o/r/contents/CONTRIBUTING.md' = [pscustomobject]@{ status = 'ok'; text = 'Be nice.'; err = '' }
+    'repos/o/r/contents/AI_POLICY.md' = [pscustomobject]@{ status = 'error'; text = $null; err = 'HTTP 502' } }
+  Assert 'policy fetch: non-404 error on policy file fails closed' (-not (Get-RepoPolicyDocs 'o/r').ok)
+  $script:ghMap = @{}
+  Assert 'policy fetch: all 404 with no 200 fails closed' (-not (Get-RepoPolicyDocs 'o/r').ok)
+  $script:ghMap = @{ 'repos/o/r/contents/README.md' = [pscustomobject]@{ status = 'ok'; text = '# Hello'; err = '' } }
+  $pr = Get-RepoPolicyDocs 'o/r'
+  Assert 'policy fetch: profile 404 + README 200 succeeds' ($pr.ok -and -not $pr.hasContributing -and @($pr.docs).Count -eq 1) "ok=$($pr.ok) docs=$(@($pr.docs).Count)"
+  $script:ghMap = @{ 'repos/o/r/community/profile' = [pscustomobject]@{ status = 'ok'; text = '{"files":{"contributing":{"url":"https://api.github.com/repos/o/r/contents/CONTRIBUTING.md"}}}'; err = '' }
+    'https://api.github.com/repos/o/r/contents/CONTRIBUTING.md' = [pscustomobject]@{ status = 'ok'; text = 'PRs welcome.'; err = '' }
+    'repos/o/r/contents/README.md' = [pscustomobject]@{ status = 'ok'; text = '# Hello'; err = '' } }
+  $pr = Get-RepoPolicyDocs 'o/r'
+  Assert 'policy fetch: contributing + README 200 with 404s succeeds' ($pr.ok -and $pr.hasContributing -and @($pr.docs).Count -eq 2) "ok=$($pr.ok) docs=$(@($pr.docs).Count)"
+  $script:ghMap = @{ 'repos/o/r/community/profile' = [pscustomobject]@{ status = 'ok'; text = '{"files":{"contributing":null}}'; err = '' } }
+  $pr = Get-RepoPolicyDocs 'o/r'
+  Assert 'policy fetch: profile 200 (no contributing) + all 404 succeeds' ($pr.ok -and -not $pr.hasContributing -and @($pr.docs).Count -eq 0) "ok=$($pr.ok)"
   # Python setup: PEP 735 dependency groups
   $toml = "[project]`nname = `"x`"`ndependencies = [`n  `"httpx`",`n]`n[dependency-groups]`ndev = [`n  `"pytest>=8`",`n  `"pytest-asyncio`",`n]`ndocs = [`"mkdocs`"]`ntest = [`"pytest-xdist`"]`n[tool.pytest.ini_options]`naddopts = `"--dist worksteal`"`n"
   $g = @(Get-PyDependencyGroups $toml)
