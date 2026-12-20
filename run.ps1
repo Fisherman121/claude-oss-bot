@@ -715,6 +715,10 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
       $pip = '.venv\Scripts\python -m pip install -q --disable-pip-version-check'
       $cmds += 'python -m venv .venv'
       if ((Test-Path "$path\pyproject.toml") -or (Test-Path "$path\setup.py")) { $cmds += "$pip -e .[test] || $pip -e .[tests] || $pip -e .[dev] || $pip -e ." }
+      # PEP 735 [dependency-groups] (uv-style projects keep pytest plugins there; pip installs them from 25.1 on). Missing pytest-asyncio/xdist
+      # cost mimo about 12 of its 50 turns on apify-sdk-python#1186.
+      $groups = @(); if (Test-Path "$path\pyproject.toml") { $groups = @(Get-PyDependencyGroups ([IO.File]::ReadAllText("$path\pyproject.toml"))) }
+      if ($groups.Count) { $cmds += "$pip -U pip"; foreach ($g in $groups) { $cmds += "$pip --group $g" } }
       foreach ($rq in 'requirements-dev.txt', 'requirements-test.txt', 'requirements_dev.txt', 'requirements_test.txt', 'test-requirements.txt', 'dev-requirements.txt', 'requirements\test.txt', 'requirements\dev.txt', 'requirements.txt') {
         if (Test-Path (Join-Path $path $rq)) { $cmds += "$pip -r $rq" } }
       $cmds += "$pip pytest" }
@@ -733,7 +737,18 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
   Write-Log "Setup ($lang): $($done.Count) ok, $($failed.Count) failed in $([int]((Get-Date) - $t0).TotalSeconds)s."
   $note = "`n   The bot ALREADY ran these setup commands for you (do not repeat them unless they failed):"
   foreach ($c in $done) { $note += "`n   - OK: $c" }; foreach ($c in $failed) { $note += "`n   - FAILED: $c" }
+  if ($lang -eq 'Python') { $note += "`n   Run tests with forward slashes, e.g. ``.venv/Scripts/python -m pytest tests/path/test_x.py -q`` (backslash paths fail in this shell)." }
   return $note
+}
+
+# Names of the PEP 735 [dependency-groups] in a pyproject.toml text that a test run needs (test-ish groups and dev), in install order.
+function Get-PyDependencyGroups([string]$toml) {
+  $in = $false; $found = @()
+  foreach ($l in ($toml -split "`r?`n")) {
+    if ($l -match '^\s*\[') { if ($l -match '^\s*\[\s*[A-Za-z]') { $in = ($l -match '^\s*\[\s*dependency-groups\s*\]') }; continue }
+    if ($in -and $l -match '^\s*"?([A-Za-z0-9_.-]+)"?\s*=') { $found += $Matches[1] }
+  }
+  return @('test', 'tests', 'testing', 'dev' | Where-Object { $found -contains $_ })
 }
 
 # Identifiers worth searching for in an issue text: `backticked` code, dotted names, snake_case, CamelCase, *Error/*Exception.
