@@ -179,17 +179,36 @@ function PipelineFunnel() {
     if (cat) p.set('cat', cat);
     return p.toString();
   }, [days, lang, cat]);
-  const [data, err] = usePoll(`/api/funnel?${qs}`, 30000);
+  const [state, setState] = useState({ qs: null, data: null, err: false });
+  const [opts, setOpts] = useState({ languages: [], categories: [] });
+  useEffect(() => {
+    let alive = true;
+    setState(prev => (prev.qs === qs ? prev : { qs, data: null, err: false }));
+    const tick = () => fetch(`/api/funnel?${qs}`)
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then(d => {
+        if (!alive) return;
+        setState({ qs, data: d, err: false });
+        setOpts({ languages: d.languages || [], categories: d.categories || [] });
+      })
+      .catch(() => { if (alive) setState(prev => ({ qs, data: prev.qs === qs ? prev.data : null, err: true })); });
+    tick();
+    const id = setInterval(tick, 30000);
+    return () => { alive = false; clearInterval(id); };
+  }, [qs]);
+  const data = state.qs === qs ? state.data : null;
+  const err = state.qs === qs ? state.err : false;
   const stages = data?.stages || [];
   const max = Math.max(1, ...stages.map(s => s.count));
   const total = stages[0]?.count || 0;
   const biggest = data?.biggestDrop;
-  const langs = data?.languages || [];
-  const cats = data?.categories || [];
+  const langs = data?.languages || opts.languages;
+  const cats = data?.categories || opts.categories;
+  const otherKinds = Object.entries(data?.other?.byKind || {}).filter(([, v]) => v.approved || v.pr || v.merged);
   return (
     <section className="panel span-12" aria-labelledby="pf-h">
       <div className="pf-head">
-        <h2 id="pf-h">Pipeline funnel <span className="meta">last {days} day{days === 1 ? '' : 's'}{total ? ` · ${total} planned` : ''}</span></h2>
+        <h2 id="pf-h">Pipeline funnel <span className="meta">issue pipeline · last {days} day{days === 1 ? '' : 's'}{total ? ` · ${total} planned` : ''}</span></h2>
         <div className="pf-filters">
           <span className="tabs" role="group" aria-label="Time window">
             {[1, 7, 30].map(d => <button key={d} type="button" aria-pressed={days === d} onClick={() => setDays(d)}>{d}d</button>)}
@@ -204,7 +223,7 @@ function PipelineFunnel() {
           </select>
         </div>
       </div>
-      {!data ? (err ? <div className="empty">Could not load pipeline funnel.</div> : <div className="skeleton" style={{ height: 180 }} />)
+      {!data ? (err ? <div className="empty" role="alert">Could not load pipeline funnel for this filter.</div> : <div className="skeleton" style={{ height: 180 }} />)
         : stages.every(s => s.count === 0) ? <div className="empty">No pipeline events recorded for this filter.</div>
           : (
             <div className="pf-rows" role="list" aria-label="Pipeline funnel stages">
@@ -215,7 +234,7 @@ function PipelineFunnel() {
                   <div key={s.key} role="listitem" className={'pf-row' + (isDrop ? ' drop' : '')}>
                     <div className="pf-label">
                       <span>{s.label}</span>
-                      {isDrop && <span className="badge bad">biggest drop −{s.drop} ({s.dropPct}%)</span>}
+                      {isDrop && <span className="badge bad" title="Largest drop by raw count between consecutive stages">largest count drop −{s.drop} ({s.dropPct}%)</span>}
                     </div>
                     <div className="pf-bar-wrap" aria-hidden="true">
                       <div className="pf-bar" style={{ width: `${w}%` }} />
@@ -227,8 +246,22 @@ function PipelineFunnel() {
               })}
             </div>
           )}
+      {data && err && (
+        <div className="funnel-cap" role="alert">Could not refresh pipeline funnel; showing the last loaded data for this filter.</div>
+      )}
+      {data && otherKinds.length > 0 && (
+        <div className="funnel-cap">
+          Excluded from issue funnel:{' '}
+          {otherKinds.map(([k, v], i) => (
+            <span key={k}>
+              {i > 0 ? ' · ' : ''}
+              {k} ({[v.approved && `${v.approved} approved`, v.pr && `${v.pr} PR${v.pr === 1 ? '' : 's'}`, v.merged && `${v.merged} merged`].filter(Boolean).join(', ')})
+            </span>
+          ))}
+        </div>
+      )}
       {data && (lang || cat) && (
-        <div className="funnel-cap">Events without language or category inherit from matching repo entries when available; unmatched events are excluded.</div>
+        <div className="funnel-cap">Events missing language or category inherit from matching issue entries for the same repo; explicit empty values and unmatched events are excluded.</div>
       )}
     </section>
   );

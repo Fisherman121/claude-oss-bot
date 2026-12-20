@@ -144,9 +144,15 @@ const parseIst = s => {
   return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(str) ? str : str + '+05:30');
 };
 
+const hasField = (obj, key) => obj[key] !== undefined && obj[key] !== null;
+const isIssueKind = e => {
+  const k = typeof e.kind === 'string' ? e.kind.trim().toLowerCase() : '';
+  return !k || k === 'issue';
+};
+
 function funnel(daysParam, langParam, catParam) {
   const d = Number(daysParam);
-  const days = Number.isFinite(d) && d > 0 ? Math.min(365, Math.floor(d)) : 7;
+  const days = Number.isFinite(d) && d >= 1 ? Math.min(365, Math.floor(d)) : 7;
   const langFilter = String(langParam || '').trim().toLowerCase();
   const catFilter = String(catParam || '').trim().toLowerCase();
   const cut = Date.now() - days * 864e5;
@@ -157,29 +163,46 @@ function funnel(daysParam, langParam, catParam) {
     let e;
     try { e = JSON.parse(l); } catch { continue; }
     if (!e || e.source === 'replay') continue;
+    const isIssue = isIssueKind(e);
     const rawLang = typeof e.lang === 'string' ? e.lang.trim() : '';
     const rawCat = typeof e.cat === 'string' ? e.cat.trim() : '';
     const lk = rawLang.toLowerCase(), ck = rawCat.toLowerCase();
-    if (e.repo && lk) repoLang.set(e.repo, lk);
-    if (e.repo && ck) repoCat.set(e.repo, ck);
-    if (lk && !langs.has(lk)) langs.set(lk, rawLang);
-    if (ck && !cats.has(ck)) cats.set(ck, rawCat);
+    if (isIssue) {
+      if (e.repo && lk) repoLang.set(e.repo, lk);
+      if (e.repo && ck) repoCat.set(e.repo, ck);
+      if (lk && !langs.has(lk)) langs.set(lk, rawLang);
+      if (ck && !cats.has(ck)) cats.set(ck, rawCat);
+    }
     const t = parseIst(e.at);
     if (!Number.isFinite(t) || t < cut) continue;
-    events.push({ e, lk, ck });
+    events.push({ e, isIssue, lk, ck });
   }
 
   let planned = 0, coded = 0, testsPassed = 0, approved = 0, prs = 0, merged = 0;
-  for (const { e, lk, ck } of events) {
-    const effLang = lk || (e.repo ? repoLang.get(e.repo) : '') || '';
-    const effCat = ck || (e.repo ? repoCat.get(e.repo) : '') || '';
+  const other = { approved: 0, pr: 0, merged: 0, byKind: {} };
+  const addOther = (kind, field) => {
+    other[field]++;
+    const entry = other.byKind[kind] ||= { approved: 0, pr: 0, merged: 0 };
+    entry[field]++;
+  };
+  for (const { e, isIssue, lk, ck } of events) {
+    const effLang = hasField(e, 'lang') ? lk : (e.repo ? repoLang.get(e.repo) || '' : '');
+    const effCat = hasField(e, 'cat') ? ck : (e.repo ? repoCat.get(e.repo) || '' : '');
     if (langFilter && effLang !== langFilter) continue;
     if (catFilter && effCat !== catFilter) continue;
+    const isApprovedReview = e.ev === 'review' && (e.status === 'ready' || e.approved === true);
+    if (!isIssue) {
+      const kind = String(e.kind).trim().toLowerCase();
+      if (isApprovedReview) addOther(kind, 'approved');
+      else if (e.ev === 'pr') addOther(kind, 'pr');
+      else if (e.ev === 'pr_merged') addOther(kind, 'merged');
+      continue;
+    }
     if (e.ev === 'plan') planned++;
     else if (e.ev === 'coder' && Number(e.commits) > 0) {
       coded++;
       if (e.ok === true) testsPassed++;
-    } else if (e.ev === 'review' && (e.status === 'ready' || e.approved === true)) approved++;
+    } else if (isApprovedReview) approved++;
     else if (e.ev === 'pr') prs++;
     else if (e.ev === 'pr_merged') merged++;
   }
@@ -206,7 +229,7 @@ function funnel(daysParam, langParam, catParam) {
   });
 
   const opts = m => [...m.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([value, label]) => ({ value, label }));
-  return { days, lang: langFilter, cat: catFilter, languages: opts(langs), categories: opts(cats), stages, biggestDrop };
+  return { days, lang: langFilter, cat: catFilter, languages: opts(langs), categories: opts(cats), stages, biggestDrop, biggestDropBy: 'count', other };
 }
 
 function quotaHistory() {
