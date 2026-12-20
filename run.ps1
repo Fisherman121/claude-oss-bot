@@ -781,6 +781,7 @@ function Read-Pool([string]$name) {
   return @()
 }
 function Save-Pool([string]$name, $items) { Write-FileAtomic (Join-Path $Bot "$name.json") (ConvertTo-Json @($items) -Depth 8) }
+function Test-PublishHold { [string]$cfg.publishMode -eq 'hold' }
 function Get-ReviewsLastHour {
   $cut = (Get-Ist).AddHours(-1); $n = 0
   foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -Tail 300 -ErrorAction SilentlyContinue)) {
@@ -1222,7 +1223,7 @@ try {
   }
   Save-State $state
 
-  $canPublish = $true
+  $canPublish = -not (Test-PublishHold)
   if ($openPrs.Count -ge $cfg.maxOpenBotPRs) { $canPublish = $false; Write-Log 'Open-PR cap reached; fixes will queue until some PRs are merged/closed.' }
   # daily ramp cap (account safety while the merge rate is unproven)
   $prsToday = @($state.prs | Where-Object { ([string]$_.at).StartsWith((Get-Ist).ToString('yyyy-MM-dd')) }).Count
@@ -1243,6 +1244,7 @@ try {
   function Publish-Ready {
     if ($DryRun) { return }
     $q = @(Read-Pool 'ready'); $keep = @(); $done = $false
+    if (Test-PublishHold) { Write-Log "Publishing on hold: $($q.Count) approved fix(es) waiting"; return }
     foreach ($it in $q) {
       # caps are re-counted per PR: the open-PR and daily limits are the only things that make a fix wait
       $st0 = Read-State; $todayIst = (Get-Ist).ToString('yyyy-MM-dd')

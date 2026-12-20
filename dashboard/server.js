@@ -1022,7 +1022,7 @@ const handler = async (req, res) => {
       const cfg = json(path.join(BOT, 'config.json'), {});
       const bench = json(path.join(BOT, 'bench', 'results.json'), []);
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      return res.end(JSON.stringify({ coders: cfg.coders || [], primary: cfg.primaryCoder || null, bench: Array.isArray(bench) ? bench : [bench] }));
+      return res.end(JSON.stringify({ coders: cfg.coders || [], primary: cfg.primaryCoder || null, publishMode: cfg.publishMode === 'hold' ? 'hold' : 'normal', bench: Array.isArray(bench) ? bench : [bench] }));
     }
     if (url.pathname === '/api/primary-coder' && req.method === 'POST') {
       // local dashboard only: same-origin, JSON body (forces a CORS preflight for other sites), value must be a configured coder
@@ -1037,6 +1037,19 @@ const handler = async (req, res) => {
       fs.writeFileSync(file, '\uFEFF' + JSON.stringify(cfg, null, 4), 'utf8');
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, primary: model }));
+    }
+    if (url.pathname === '/api/publish-mode' && req.method === 'POST') {
+      const origin = req.headers.origin;
+      if ((origin && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(origin)) || !String(req.headers['content-type'] || '').startsWith('application/json')) { res.writeHead(403); return res.end(); }
+      let body = ''; for await (const ch of req) { body += ch; if (body.length > 2000) break; }
+      let mode; try { mode = JSON.parse(body).mode; } catch { }
+      if (mode !== 'normal' && mode !== 'hold') { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: 'invalid mode' })); }
+      const file = path.join(BOT, 'config.json');
+      const cfg = JSON.parse(read(file, '{}'));
+      cfg.publishMode = mode;
+      fs.writeFileSync(file, '\uFEFF' + JSON.stringify(cfg, null, 4), 'utf8');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, mode }));
     }
     if (url.pathname === '/api/log') {
       const which = url.searchParams.get('f') === 'ollama' ? 'setup-ollama.log' : 'bot.log';
