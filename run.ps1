@@ -47,6 +47,14 @@ function Invoke-Gh {
   if ($LASTEXITCODE -ne 0) { return $null }
   return ($out -join "`n")
 }
+# Runs $sb (a Start-Process) with GitHub credentials hidden: an empty GH_CONFIG_DIR leaves gh logged out, and the
+# github.com git credential helper is gh, so coders, setup and test processes cannot push or call the API as the owner.
+function Invoke-NoCreds([scriptblock]$sb) {
+  $keep = @{}; foreach ($k in 'GH_CONFIG_DIR', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN') { $keep[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $null, 'Process') }
+  $d = Join-Path $env:TEMP 'claude-oss-bot-nogh'; if (-not (Test-Path $d)) { New-Item -ItemType Directory -Force $d | Out-Null }
+  $env:GH_CONFIG_DIR = $d
+  try { & $sb } finally { foreach ($k in $keep.Keys) { [Environment]::SetEnvironmentVariable($k, $keep[$k], 'Process') } }
+}
 # For gh commands that print their success line to stderr (pr close, pr merge): Invoke-Gh returns '' for those.
 function Invoke-GhOk {
   $ErrorActionPreference = 'Continue'
@@ -303,12 +311,18 @@ function Invoke-ClaudeSession([string]$promptFile, [string]$runDir, [double]$bud
     'Bash(gh pr edit:*)', 'Bash(gh issue comment:*)', 'Bash(gh issue close:*)', 'Bash(gh issue edit:*)', 'Bash(gh issue create:*)',
     'Bash(gh repo delete:*)', 'Bash(gh repo edit:*)', 'Bash(gh repo archive:*)', 'Bash(gh release:*)', 'Bash(gh secret:*)',
     'Bash(gh auth:*)', 'Bash(gh api -X:*)', 'Bash(gh api --method:*)', 'Bash(git push --force:*)', 'Bash(git push -f:*)',
-    'Bash(git push origin:*)', 'Bash(git push upstream:*)', 'Bash(git config --global:*)', 'WebSearch'
+    'Bash(git push origin:*)', 'Bash(git push upstream:*)', 'Bash(git config --global:*)', 'WebSearch', 'WebFetch',
+    'Bash(gh gist:*)', 'Bash(gh workflow:*)', 'Bash(gh variable:*)', 'Bash(gh ssh-key:*)', 'Bash(gh repo create:*)', 'Bash(gh pr ready:*)', 'Bash(git remote set-url:*)'
   # project/local settings only: keeps the RTK hook, drops user-level plugins and connectors (saves ~20k tokens/session)
   $argList = @('-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--max-budget-usd', ([string]$budget).Replace(',', '.'),
     '--setting-sources', 'project,local', '--strict-mcp-config',
     '--add-dir', "`"$WorkDir`"", '--allowedTools') + ($allowed | ForEach-Object { "`"$_`"" }) + @('--disallowedTools') + ($denied | ForEach-Object { "`"$_`"" })
   if ($model) { $argList += @('--model', $model) }
+  # the allow/deny lists match prefixes only; hooks/guard.js reads whole commands (gh api writes, pushes, remotes, key files)
+  $guard = Join-Path $runDir 'guard-settings.json'; $env:BOT_BRANCH_PREFIX = [string]$cfg.branchPrefix
+  $hookCmd = 'node "' + ((Join-Path $Bot 'hooks\guard.js') -replace '\\', '/') + '"'
+  [IO.File]::WriteAllText($guard, (@{ hooks = @{ PreToolUse = @(@{ matcher = 'Bash|Read|Edit|Write|Grep|Glob'; hooks = @(@{ type = 'command'; command = $hookCmd }) }) } } | ConvertTo-Json -Depth 8), $utf8)
+  $argList += @('--settings', "`"$guard`"")
 
   Write-Log 'Starting Claude session...'
   $claudeOut = Join-Path $runDir 'claude.json'; $claudeErr = Join-Path $runDir 'claude.err.txt'; $claudeStream = Join-Path $runDir 'claude.stream.jsonl'
@@ -346,8 +360,8 @@ function Invoke-AgyCoder([string]$model, [string]$promptFile, [string]$workPath,
   $stream = "$outFile.stream.jsonl"
   $qBefore = Get-AgyQuota -Fresh
   Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
-  $proc = Start-Process -FilePath 'agy' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
-    -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err"
+  $proc = Invoke-NoCreds { Start-Process -FilePath 'agy' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
+    -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err" }
   $null = Wait-CoderProcess $proc $workPath ([double]$cfg.agyTimeoutMinutes + 1) "agy ($model)"
   Complete-Stream $stream $outFile
   Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
@@ -499,8 +513,8 @@ function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPat
   $t0 = Get-Date; $stream = "$outFile.stream.jsonl"
   Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; started = (Get-Date).ToUniversalTime().ToString('o'); active = $true }
   try {
-    $proc = Start-Process -FilePath 'claude' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
-      -RedirectStandardInput $promptFile -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err"
+    $proc = Invoke-NoCreds { Start-Process -FilePath 'claude' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
+      -RedirectStandardInput $promptFile -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err" }
   } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') } }
   $null = Wait-CoderProcess $proc $workPath $(if ($timeoutMin -gt 0) { $timeoutMin } else { [double]$cfg.localCoderTimeoutMinutes }) "Local coder ($model)"
   Complete-Stream $stream $outFile
@@ -518,7 +532,7 @@ function Get-SafeTestCommand($rep) {
 }
 
 function Invoke-TestCommand([string]$cmd, [string]$path, [string]$outFile) {
-  $p = Start-Process cmd.exe -ArgumentList "/c $cmd > `"$outFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru
+  $p = Invoke-NoCreds { Start-Process cmd.exe -ArgumentList "/c $cmd > `"$outFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru }
   $null = $p.Handle
   if (-not $p.WaitForExit(10 * 60000)) { & taskkill /PID $p.Id /T /F | Out-Null; return [pscustomobject]@{ passed = $false; tail = '[tests timed out after 10 min]' } }
   $tail = (Get-Content $outFile -Tail 80 -ErrorAction SilentlyContinue) -join "`n"
@@ -753,10 +767,11 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
   switch -regex ($lang) {
     '^(JavaScript|TypeScript)$' {
       # packages come from the shared local cache when possible (--prefer-offline); a stale lockfile falls back to a normal install
-      $npmI = 'npm install --no-audit --no-fund --prefer-offline'
-      if (Test-Path "$path\package-lock.json") { $cmds += "npm ci --no-audit --no-fund --prefer-offline || $npmI" }
-      elseif (Test-Path "$path\pnpm-lock.yaml") { $cmds += 'npx --yes pnpm install --frozen-lockfile --prefer-offline || npx --yes pnpm install --no-frozen-lockfile --prefer-offline' }
-      elseif (Test-Path "$path\yarn.lock") { $cmds += 'npx --yes yarn install --frozen-lockfile || npx --yes yarn install' }
+      # no lifecycle scripts: a dependency's postinstall would run before any model has looked at the repo
+      $npmI = 'npm install --ignore-scripts --no-audit --no-fund --prefer-offline'
+      if (Test-Path "$path\package-lock.json") { $cmds += "npm ci --ignore-scripts --no-audit --no-fund --prefer-offline || $npmI" }
+      elseif (Test-Path "$path\pnpm-lock.yaml") { $cmds += 'npx --yes pnpm install --ignore-scripts --frozen-lockfile --prefer-offline || npx --yes pnpm install --ignore-scripts --no-frozen-lockfile --prefer-offline' }
+      elseif (Test-Path "$path\yarn.lock") { $cmds += 'npx --yes yarn install --ignore-scripts --frozen-lockfile || npx --yes yarn install --ignore-scripts' }
       elseif (Test-Path "$path\package.json") { $cmds += $npmI } }
     '^Go$' { if (Test-Path "$path\go.mod") { $cmds += 'go mod download' } }
     '^Rust$' { if (Test-Path "$path\Cargo.toml") { $cmds += 'cargo fetch' } }
@@ -779,7 +794,7 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
   $t0 = Get-Date; $done = @(); $failed = @()
   foreach ($c in $cmds) {
     $left = [int]$cfg.setupTimeoutMinutes * 60 - ((Get-Date) - $t0).TotalSeconds; if ($left -lt 20) { $failed += "$c (no time left)"; continue }
-    $p = Start-Process cmd.exe -ArgumentList "/c $c >> `"$logFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru; $null = $p.Handle
+    $p = Invoke-NoCreds { Start-Process cmd.exe -ArgumentList "/c $c >> `"$logFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru }; $null = $p.Handle
     if (-not $p.WaitForExit([int]($left * 1000))) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; $failed += "$c (timed out)"; continue }
     if ($p.ExitCode -eq 0) { $done += $c } else { $failed += $c }
   }
@@ -892,7 +907,7 @@ function Get-FixPlan($cand, [string]$body, [string]$path) {
 
 # Error-class static analysis per language (never style): Python ruff, Go vet, TypeScript tsc. Returns @{tool; finds=[{file,line,code,msg}]} or $null.
 function Invoke-Capture([string]$cmd, [string]$path, [string]$outFile, [int]$minutes) {
-  $p = Start-Process cmd.exe -ArgumentList "/c $cmd > `"$outFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru; $null = $p.Handle
+  $p = Invoke-NoCreds { Start-Process cmd.exe -ArgumentList "/c $cmd > `"$outFile`" 2>&1" -WorkingDirectory $path -WindowStyle Hidden -PassThru }; $null = $p.Handle
   if (-not $p.WaitForExit($minutes * 60000)) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; return $null }
   return @(Get-Content $outFile -ErrorAction SilentlyContinue)
 }
@@ -1131,7 +1146,7 @@ try {
   }
   function Open-Pr($res, [string]$kind, [string]$model) {
     $base = [string]$res.baseBranch
-    $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>This pull request was prepared with AI assistance and tested locally with ``$($res.testsRun)``. Happy to revise it, or feel free to close it if it is not wanted.</sub>" }
+    $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>Opened by an automated contributor pipeline run by @$ghUser: an AI model wrote this fix and a second AI model reviewed it; no human reviewed it before it was opened. Verified locally with ``$($res.testsRun)``. @$ghUser is responsible for it and will follow up on feedback. If it is not wanted, close it and the pipeline will not return to this repository.</sub>" }
     $bodyFile = Join-Path $RunDir "pr-body-$($res.issue).md"; [IO.File]::WriteAllText($bodyFile, ([string]$res.body + $footer), $utf8)
     $forkOwner = ([string]$res.fork).Split('/')[0]
     $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title (([string]$res.title).Replace('"', "'")) --body-file $bodyFile
@@ -1776,7 +1791,7 @@ try {
     $tbody = "Fixes $($localOk.count) spelling mistake$(if($localOk.count -ne 1){'s'}) in the documentation. Documentation only; no code is changed.`n`n| File | Fix |`n|---|---|`n$($localOk.table)"
     $resObj = [pscustomobject]@{ status = 'ready'; repo = $c.repo; issue = 0; branch = $localOk.branch; fork = "$ghUser/$($localOk.repoName)"; baseBranch = $c.defaultBranch
       title = 'docs: fix typos'; body = $tbody; testsRun = 'codespell (documentation-only change)'; testsPassed = $true; localPath = $localOk.path
-      footer = "`n`n---`n<sub>Typos found with codespell and each one double-checked with AI assistance. Happy to adjust, or feel free to close if not wanted.</sub>" }
+      footer = "`n`n---`n<sub>Opened by an automated contributor pipeline run by @$ghUser: typos found with codespell, each one checked by an AI model; no human reviewed this before it was opened. If it is not wanted, close it and the pipeline will not return to this repository.</sub>" }
     [IO.File]::WriteAllText($resultFile, ($resObj | ConvertTo-Json -Depth 4), $utf8)
   } elseif ($localOk -and $localOk.mode -eq 'proactive') {
     $c = $localOk.cand
