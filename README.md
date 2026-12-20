@@ -77,6 +77,7 @@ and opens the pull request from the owner's GitHub account. Fully unattended on 
 | `hooks/guard.js` | PreToolUse guard for Claude sessions |
 | `bench/` | Toy bench and real-issue replay (`bench\replay.ps1`); not production numbers |
 | `digest.ps1` | Morning digest: `logs/digest.json` + one ntfy alert (`ClaudeOssBotDigest`) |
+| `harvest-backlog.ps1` | Harvests recurring errors from the last 24h of `logs/bot.log` into `self-work` / `harvested` issues (`-DryRun`) |
 
 ## Scheduled tasks (`install-task.ps1` registers all, `uninstall.ps1 [-Purge]` removes all)
 | Task | When |
