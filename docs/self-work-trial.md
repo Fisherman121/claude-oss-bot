@@ -1,11 +1,12 @@
 # Self-work trial
 
-`self-work.ps1` is the bot's self-work mode: it turns the open `self-work` issues in this repository into small,
-self-contained pull requests on the owner's own `self/issue-N` branches and never merges them itself. It
-takes the issue backlog (oldest first, or a single `-Issue N`, or a `-Audit` bug hunt), codes each one with the
-configured coder in a detached worktree built from `origin/main`, then verifies the work — `tests/check.ps1` run by the
-bot itself, plus the task contract in the issue body (allowed files, max lines) — and only if that passes does it let
-Gemini Helium review the diff in a fresh session and comment the verdict on the PR. A failing review or a failed check
-goes back to the coder for one fix round, and a coder that makes nothing usable is replaced by the configured fallback
-coder. Only after Helium approves does the morning pass let Claude merge, so nothing in the trial mode is ever merged
-automatically: the PRs stay open on `self/issue-N` and are only merged by a human at 08:30.
+`self-work.ps1` is the bot's self-work mode (on hold): it works the open `self-work` issues in this repo into pull
+requests on the owner's own `self/issue-N` branches and never merges anything itself. Each issue is coded in its own
+`git worktree` created from `origin/main` (branch `self/issue-N`; only the `-Audit` and the morning worktrees are
+detached), then the bot itself runs `tests/check.ps1` and the issue's task contract (allowed files, max lines) and
+reports the result in the PR body. Helium reviews the diff in a fresh session and comments the verdict on the PR; a
+failed check or a breached contract is sent to the coder as feedback for the next fix round (`selfFixRounds`, 1 today)
+and the verdict is forced to "changes" if the checks failed. The coder may fall back to the configured fallback coder
+when nothing is committed or the checks fail. Only PRs Helium approved are seen by the `-Morning` pass, where Claude
+(the `ClaudeOssBotSelfMerge` task, 08:30) merges them with `gh pr merge`; `dummy` trial PRs are held out of that pass,
+and the `self/issue-N` branches stay open either way.
