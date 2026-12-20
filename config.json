@@ -160,7 +160,7 @@
     ],
     "generalPrior": 0.25,
     "categoryPriorStrength": 5,
-    "categoryScoreScale": 20,
+    "categoryScoreScale": 12,
     "continuous": true,
     "maxReviewsPerHour": 3,
     "reviewBatchSize": 3,
@@ -229,7 +229,7 @@
     "localCodersEnabled": true,
     "velocityCacheDays": 7,
     "maxMedianMergeDays": 14,
-    "velocityScoreScale": 15,
+    "velocityScoreScale": 25,
     "invitedBonus": 10,
     "friendlyBonus": 6,
     "gateSmall": {
