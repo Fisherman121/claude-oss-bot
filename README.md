@@ -99,7 +99,7 @@ still **uncommitted** (turn cap / timeout), after which the bot reset the tree a
 8. **Follow-ups**: bot accounts and boilerplate comments ignored; `maxFollowupsPerPr` 2; `followupBudgetUsd` 0.75.
 9. **Ledger**: `ledger.jsonl` records plans, coder attempts, review verdicts, PRs; `.\stats.ps1 [-Days 7]` summarises
    success by model/source/language and the merge rate. **Daily cap** `maxPrsPerDay` 4 (raise once merges prove out).
-- Gemini free tier can return 429: the bot then uses the local model for 10 min (`Invoke-Gemini` cool-off).
+- Gemini free tier can return 429. `gemini.key` may hold several AI Studio keys, one per line: on a 429 the bot switches to the next key, and only when every key is rate-limited does it use the local model for 10 min (`Invoke-Gemini` cool-off).
 
 - **Git identity**: each clone gets `user.name`/`user.email` set locally to the account's GitHub noreply address
   (there was no global identity, so coder commits could fail).
