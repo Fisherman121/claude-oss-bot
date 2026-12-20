@@ -9,6 +9,9 @@ if ($Prefetch) { $DryRun = [switch]$true }
 $ErrorActionPreference = 'Stop'
 $Bot = $PSScriptRoot
 $utf8 = New-Object System.Text.UTF8Encoding $false
+# toolchains installed after the scheduler started (Go, Rust GNU, JDK, Maven, corepack pnpm/yarn) must be visible to this run
+$env:Path = @((@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';').Split(';', [StringSplitOptions]::RemoveEmptyEntries) | Select-Object -Unique) -join ';'
+if (-not $env:COREPACK_ENABLE_DOWNLOAD_PROMPT) { $env:COREPACK_ENABLE_DOWNLOAD_PROMPT = '0' }   # corepack must never wait for a keypress
 [Console]::OutputEncoding = $utf8
 $OutputEncoding = $utf8
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
