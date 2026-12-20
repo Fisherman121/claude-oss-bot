@@ -138,6 +138,77 @@ function coderStatsFromLog(lines) {
   return out;
 }
 
+const parseIst = s => {
+  if (!s) return NaN;
+  const str = String(s);
+  return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(str) ? str : str + '+05:30');
+};
+
+function funnel(daysParam, langParam, catParam) {
+  const d = Number(daysParam);
+  const days = Number.isFinite(d) && d > 0 ? Math.min(365, Math.floor(d)) : 7;
+  const langFilter = String(langParam || '').trim().toLowerCase();
+  const catFilter = String(catParam || '').trim().toLowerCase();
+  const cut = Date.now() - days * 864e5;
+  const events = [], repoLang = new Map(), repoCat = new Map(), langs = new Map(), cats = new Map();
+
+  for (const l of read(path.join(BOT, 'ledger.jsonl'), '').split(/\r?\n/)) {
+    if (!l) continue;
+    let e;
+    try { e = JSON.parse(l); } catch { continue; }
+    if (!e || e.source === 'replay') continue;
+    const rawLang = typeof e.lang === 'string' ? e.lang.trim() : '';
+    const rawCat = typeof e.cat === 'string' ? e.cat.trim() : '';
+    const lk = rawLang.toLowerCase(), ck = rawCat.toLowerCase();
+    if (e.repo && lk) repoLang.set(e.repo, lk);
+    if (e.repo && ck) repoCat.set(e.repo, ck);
+    if (lk && !langs.has(lk)) langs.set(lk, rawLang);
+    if (ck && !cats.has(ck)) cats.set(ck, rawCat);
+    const t = parseIst(e.at);
+    if (!Number.isFinite(t) || t < cut) continue;
+    events.push({ e, lk, ck });
+  }
+
+  let planned = 0, coded = 0, testsPassed = 0, approved = 0, prs = 0, merged = 0;
+  for (const { e, lk, ck } of events) {
+    const effLang = lk || (e.repo ? repoLang.get(e.repo) : '') || '';
+    const effCat = ck || (e.repo ? repoCat.get(e.repo) : '') || '';
+    if (langFilter && effLang !== langFilter) continue;
+    if (catFilter && effCat !== catFilter) continue;
+    if (e.ev === 'plan') planned++;
+    else if (e.ev === 'coder' && Number(e.commits) > 0) {
+      coded++;
+      if (e.ok === true) testsPassed++;
+    } else if (e.ev === 'review' && (e.status === 'ready' || e.approved === true)) approved++;
+    else if (e.ev === 'pr') prs++;
+    else if (e.ev === 'pr_merged') merged++;
+  }
+
+  const raw = [
+    { key: 'planned', label: 'Candidates planned', count: planned },
+    { key: 'coded', label: 'Coded with commits', count: coded },
+    { key: 'tests_passed', label: 'Tests passed', count: testsPassed },
+    { key: 'approved', label: 'Claude approved', count: approved },
+    { key: 'pr', label: 'PR opened', count: prs },
+    { key: 'merged', label: 'Merged', count: merged },
+  ];
+  let biggestDrop = null, bestDrop = 0, bestPct = 0;
+  const stages = raw.map((s, i) => {
+    if (i === 0) return { ...s, convPct: null, drop: 0, dropPct: 0 };
+    const prev = raw[i - 1].count;
+    const convPct = prev > 0 ? Math.round((s.count / prev) * 100) : null;
+    const drop = prev > s.count ? prev - s.count : 0;
+    const dropPct = prev > 0 && drop > 0 ? Math.round((drop / prev) * 100) : 0;
+    if (drop > bestDrop || (drop > 0 && drop === bestDrop && dropPct > bestPct)) {
+      bestDrop = drop; bestPct = dropPct; biggestDrop = s.key;
+    }
+    return { ...s, convPct, drop, dropPct };
+  });
+
+  const opts = m => [...m.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([value, label]) => ({ value, label }));
+  return { days, lang: langFilter, cat: catFilter, languages: opts(langs), categories: opts(cats), stages, biggestDrop };
+}
+
 function quotaHistory() {
   const cut = Date.now() - 14 * 864e5;
   const history = [];
@@ -974,6 +1045,10 @@ const handler = async (req, res) => {
     if (url.pathname === '/api/quota-history' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(quotaHistory()));
+    }
+    if (url.pathname === '/api/funnel' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(funnel(url.searchParams.get('days'), url.searchParams.get('lang'), url.searchParams.get('cat'))));
     }
     if (url.pathname === '/api/live') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
