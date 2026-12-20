@@ -177,6 +177,8 @@
     "repoCacheHours": 72,
     "queueMaxAgeMinutes": 75,
     "coderRetry": true,
+    "coderRetryMinutes": 6,
+    "coderRetryMaxTurns": 25,
     "claudeFallbackBudgetUsd": 0.6,
     "claudeFallbackModel": "sonnet",
     "typoMode": true,

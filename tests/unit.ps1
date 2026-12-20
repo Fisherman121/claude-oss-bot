@@ -5,7 +5,8 @@ $Root = Split-Path $PSScriptRoot -Parent
 $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'run.ps1'), [ref]$null, [ref]$e)
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
-  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget'
+  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
+  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -91,6 +92,48 @@ try {
   $ErrorActionPreference = 'Continue'; & git -C $g rm -q package-lock.json 2>$null; Set-Content (Join-Path $g 'a.py') (1..200 | ForEach-Object { "v$_ = $_" }); & git -C $g add -A; & git -C $g commit -qm big 2>$null; $ErrorActionPreference = 'Stop'
   Assert 'gate rejects an oversized small fix' ((Test-FixGate $g 'main' 'small' $iss) -match 'changed lines')
   Assert 'gate allows the same size for a medium issue' (-not (Test-FixGate $g 'main' 'medium' $iss))
+
+  # --- located code context for the local coder ---
+  $tk = @(Get-IssueTokens 'Crash in `parse_widget` when WidgetError is raised, see https://example.com/x and widget.py')
+  Assert 'issue tokens: backticked, snake_case and *Error names are found' (($tk -contains 'parse_widget') -and ($tk -contains 'WidgetError')) ($tk -join ',')
+  Assert 'issue tokens: urls are ignored' (-not @($tk | Where-Object { $_ -match 'https?' }).Count)
+  $lc = Join-Path $Bot 'locrepo'; foreach ($d in 'src', 'tests', 'docs', 'node_modules\dep') { New-Item -ItemType Directory -Force (Join-Path $lc $d) | Out-Null }
+  $nl = [Environment]::NewLine
+  [IO.File]::WriteAllText((Join-Path $lc 'src\widgets.py'), ((1..30 | ForEach-Object { "# filler $_" }) + 'def parse_widget(text):', '    return text.split()', '', 'def other():', '    pass') -join $nl, $utf8)
+  [IO.File]::WriteAllText((Join-Path $lc 'src\plain.py'), ('class Plain:', '    def run(self):', '        return 1', 'def helper():', '    pass') -join $nl, $utf8)
+  [IO.File]::WriteAllText((Join-Path $lc 'tests\test_widgets.py'), ('from src.widgets import parse_widget', 'def test_it():', '    assert parse_widget("a b")') -join $nl, $utf8)
+  [IO.File]::WriteAllText((Join-Path $lc 'docs\CHANGELOG.md'), 'parse_widget was added', $utf8)
+  [IO.File]::WriteAllText((Join-Path $lc 'node_modules\dep\index.js'), 'function parse_widget() {}', $utf8)
+  if (Get-Command rg -ErrorAction SilentlyContinue) {
+    $ctx = Get-LocatedContext $lc @() 'Crash in `parse_widget` when parsing'
+    Assert 'located: finds the source file with exact line numbers' ($ctx -match '--- src/widgets\.py' -and $ctx -match '(?m)^\s*31\| def parse_widget') $ctx
+    Assert 'located: source is listed before tests' ($ctx.IndexOf('src/widgets.py') -ge 0 -and $ctx.IndexOf('src/widgets.py') -lt $ctx.IndexOf('tests/test_widgets.py'))
+    Assert 'located: docs and node_modules are left out' ($ctx -notmatch 'CHANGELOG' -and $ctx -notmatch 'node_modules')
+    $small = Get-LocatedContext $lc @() 'Crash in `parse_widget`' 600
+    Assert 'located: honours the size cap' ($small.Length -lt 1200) "len=$($small.Length)"
+    $pl = Get-LocatedContext $lc @('src/plain.py') 'Crash in `parse_widget`'
+    Assert 'located: planner file without a hit is given as an outline' ($pl -match '--- src/plain\.py.*outline only' -and $pl -match 'def helper')
+    Assert 'located: planner file comes first' ($pl.IndexOf('src/plain.py') -lt $pl.IndexOf('src/widgets.py'))
+    $esc = Get-LocatedContext $lc @('..\..\secret.txt', 'src/missing.py') 'nothing to find here'
+    Assert 'located: escaping or missing planner paths give nothing' ($esc -eq '') $esc
+  }
+  Assert 'located: no repo, no output' ((Get-LocatedContext (Join-Path $Bot 'nope') @() 'x_y_z') -eq '')
+  # --- retry after a run without any commit ---
+  $sv = Get-RetryNote 'salvage' @(' M src/a.py', '?? scratch.py') ' src/a.py | 4 ++--' 6
+  Assert 'retry note: salvage lists the changed files and forbids starting over' ($sv -match 'src/a\.py' -and $sv -match 'scratch\.py' -and $sv -match 'uncommitted' -and $sv -match 'about 6 minutes')
+  $nd = Get-RetryNote 'nudge' @() '' 5
+  Assert 'retry note: nudge asks for a first edit and allows ok=false' ($nd -match 'first edit' -and $nd -match 'ok=false')
+  $script:runStart = Get-Date
+  Assert 'retry minutes: full allowance at the start of a run' ((Get-RetryMinutes) -eq 6) "$(Get-RetryMinutes)"
+  $script:runStart = (Get-Date).AddMinutes(-[double]$cfg.localBudgetMinutes + 2)
+  Assert 'retry minutes: capped by what is left of the run budget' ((Get-RetryMinutes) -le 1) "$(Get-RetryMinutes)"
+  $script:runStart = $null
+  $gr = Join-Path $Bot 'dirtyrepo'; New-Item -ItemType Directory -Force $gr | Out-Null
+  $null = & git -C $gr init -q 2>&1; [IO.File]::WriteAllText((Join-Path $gr 'a.txt'), 'x', $utf8)
+  New-Item -ItemType Directory -Force (Join-Path $gr '.venv'), (Join-Path $gr 'node_modules') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $gr '.venv\v.txt'), 'x', $utf8); [IO.File]::WriteAllText((Join-Path $gr 'node_modules\n.txt'), 'x', $utf8); [IO.File]::WriteAllText((Join-Path $gr 'BOT_RESULT.json'), '{}', $utf8)
+  $df = @(Get-DirtyFiles $gr)
+  Assert 'dirty files: only real changes count, not setup artefacts or the result file' ($df.Count -eq 1 -and $df[0] -match 'a\.txt') ($df -join '|')
 
   # --- templates ---
   foreach ($t in 'LOCAL_CODER.md', 'REVIEW_BATCH.md', 'CI_FIX.md', 'SELF_CODER.md', 'SELF_REVIEW.md') {
