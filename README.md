@@ -47,6 +47,23 @@ Windows (IST): 19:00â€“00:00, 00:00â€“05:00, 05:00â€“10:00, 10:00
 - **Retry on failing tests** (`coderRetry`): if a coder commits but tests fail, the bot re-runs the coder's own test
   command (plain test runners only) and gives the same model one retry with the failure output.
 
+## Making the local coder (mimo) more effective (added 2026-12-20)
+Why: Gemini's weekly quota is the scarce resource, and in production mimo failed 2 of 2 issues that day with its edits
+still **uncommitted** (turn cap / timeout), after which the bot reset the tree and paid Gemini to start over.
+- **No-commit retry** (`coderRetry`, `coderRetryMinutes` 6, `coderRetryMaxTurns` 25): if a local coder ends with no commit, it gets
+  one short second run, capped by `localBudgetMinutes`. Edits in the tree -> "salvage" (review your diff, run the tests, commit);
+  clean tree -> "nudge" (first edit within 5 calls, or ok=false). Logged as `ev=coder_retry` in the ledger. Applies to the local
+  model only, never to `agy:`.
+- **Located code** (`Get-LocatedContext`): before the coder starts, the bot adds numbered code windows to the PLANNER NOTES: the
+  planner's files plus the files that mention the issue's identifiers or are named after them (source first, then tests, never docs;
+  ~20k chars). Deterministic, no LLM, about 0.5 s.
+- **Prompt rules** in `LOCAL_CODER.md`: edit within ~10 calls, Edit not whole-file rewrites, no scratch/docs files, commit as soon as the test passes.
+- Before a fallback coder starts, untracked files left by the first one are removed (`git clean`, keeping `.venv`/`node_modules`).
+- **Measuring**: `bench\replay.ps1 -Run -Prod -Tag <name> -Models mimo-v2.6:9b [-Limit N]` replays the 9 merged-fix cases through the
+  production flow (LOCAL_CODER.md prompt, located code, commit, retry; the maintainer's tests are removed and used only to judge).
+  Results: `bench\replay-prod-<name>-results.json`. The plain `-Run` (no `-Prod`) only measures raw model ability and over-states
+  production success (mimo 8/9 there). Run it while the bot is idle: it shares the GPU.
+
 ## PR-yield changes (added 2026-12-19 19:40)
 - **Easiness ranking**: labels like good-first/easy/docs/typo boost; feature/refactor/design titles, long bodies and
   busy threads penalise; triage "size" weighs heavily (small +6, large -8). Labels searched: `issueLabels`.

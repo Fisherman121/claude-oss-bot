@@ -3,11 +3,13 @@
 #                                                      pytest, JS/TS with jest/vitest); keep only cases where the test fails on
 #                                                      the old code and passes with the maintainer's fix. Prepared in bench\replay\.
 #   Models: Ollama names, agy:<name>, or lcpp:<name> for a llama-server on http://127.0.0.1:8090 (e.g. PrismML's fork).
+#   .\bench\replay.ps1 -Run -Prod -Tag baseline -Models mimo-v2.6:9b   same cases through the PRODUCTION flow (LOCAL_CODER.md, located-code context, commit,
+#                                                      retry/salvage; maintainer tests removed). Results: bench\replay-prod-<Tag>-results.json.
 #   .\bench\replay.ps1 -Run -Models qwen3.5:9b,...     each model gets the issue + the failing test and must make it pass without
 #                                                      editing the test, under the bot's own limits (Invoke-LocalCoder: same turns,
 #                                                      timeouts, tool permissions). Results: bench\replay-results.json.
 # Nothing here touches the bot's config, state or live view.
-param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 60, [double]$NoEditMinutes = 0, [switch]$SkipDone, [int]$Limit = 0, [double]$TimeoutMinutes = 0, [int]$MaxTurns = 0)
+param([switch]$Collect, [switch]$Run, [string[]]$Models = @(), [int]$Cases = 8, [int]$Scan = 60, [double]$NoEditMinutes = 0, [switch]$SkipDone, [int]$Limit = 0, [double]$TimeoutMinutes = 0, [int]$MaxTurns = 0, [switch]$Prod, [string]$Tag = 'prod')
 $ErrorActionPreference = 'Continue'
 $Bot = Split-Path $PSScriptRoot -Parent
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -23,7 +25,7 @@ function Set-Live($e) { }   # keep the dashboard's live view for the real bot
 
 $Root = Join-Path $PSScriptRoot 'replay'; $LogDir = Join-Path $Root 'logs'; $RunDir = $LogDir; $WorkDir = $Root
 foreach ($d in $Root, $LogDir) { if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null } }
-$CaseFile = Join-Path $Root 'cases.json'; $ResFile = Join-Path $PSScriptRoot 'replay-results.json'
+$CaseFile = Join-Path $Root 'cases.json'; $ResFile = Join-Path $PSScriptRoot $(if ($Prod) { "replay-prod-$Tag-results.json" } else { 'replay-results.json' })
 $script:agyCost = @{}
 function Say([string]$m) { $l = '{0:HH:mm:ss}  {1}' -f (Get-Date), $m; Write-Host $l; Add-Content (Join-Path $LogDir 'replay.log') $l -Encoding UTF8 }
 function G([string]$path) { $o = & git -C $path @args 2>&1; return (@($o) -join "`n") }
@@ -154,14 +156,27 @@ Run it with: $($c.cmd)
 Fix the source code so that the test passes. Keep the change minimal and in the project's style. Do NOT modify any test file.
 Run the test again to confirm it passes. You do not need to commit.
 "@, $utf8)
-      $script:curRepo = $c.repo
-      Say "Run: $m on $($c.id)"
+      $script:curRepo = $c.repo; $script:curLang = $c.lang; $script:curSource = 'replay'
+      Say "Run: $m on $($c.id)$(if ($Prod) { " [prod flow, tag $Tag]" })"
       $t0 = Get-Date
       $out = Join-Path $LogDir ("out-" + ($m -replace '[^\w]+', '_') + "-$($c.id).json")
-      $null = Invoke-LocalCoder $mName $pf $dir $out
+      $turns = $null; $att = $null
+      if ($Prod) {
+        # -Prod: the production flow. The tests the maintainer added are removed (the real bot has none), the model gets LOCAL_CODER.md plus the
+        # deterministic located-code context (no planner/Gemini), must commit, and goes through Invoke-CoderAttempt (retries/salvage). Judged by the hidden tests below.
+        foreach ($t in @($c.tests)) { Remove-Item (Join-Path $dir $t) -Force -ErrorAction SilentlyContinue }
+        $null = G $dir update-ref refs/remotes/origin/replay-base $head
+        $loc = ''; if (Get-Command Get-LocatedContext -ErrorAction SilentlyContinue) { $loc = [string](Get-LocatedContext $dir @() "$($c.title)`n$body") }
+        $plan = "PLANNER NOTES (an automated first look; verify against the code, it can be wrong):`n- Suggested test command: $($c.cmd)" + $(if ($loc) { "`n`n$loc" } else { '' })
+        $lrp = Join-Path $LogDir "result-$($c.id).json"; Remove-Item $lrp -ErrorAction SilentlyContinue
+        $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = 'The project is already set up in this folder (dependencies installed); do not reinstall.'; PLAN = $plan; PATH = $dir; BRANCH = 'replay-work'; ISSUE = $c.issue; REPO = $c.repo; TITLE = $c.title; BODY = $body; RESULT = $lrp }
+        [IO.File]::WriteAllText($pf, $lp, $utf8)
+        $att = Invoke-CoderAttempt $mName $pf $dir $lrp 'replay-base' $c.id $true
+        try { $turns = (Get-Content (Join-Path $RunDir 'local-coder.json') -Raw | ConvertFrom-Json).num_turns } catch {}
+      } else { $null = Invoke-LocalCoder $mName $pf $dir $out }
       $secs = [int]((Get-Date) - $t0).TotalSeconds
-      $null = G $dir add -A; $null = & git -C $dir -c user.name=r -c user.email=r@l commit -q -m attempt 2>&1
-      $tamper = [bool]((G $dir diff --name-only $head HEAD '--' @($c.tests)).Trim())
+      $null = G $dir add -A -- . ':!.venv' ':!node_modules' ':!BOT_RESULT.json'; $null = & git -C $dir -c user.name=r -c user.email=r@l commit -q -m attempt 2>&1
+      $tamper = (-not $Prod) -and [bool]((G $dir diff --name-only $head HEAD '--' @($c.tests)).Trim())
       $num = @((G $dir diff --numstat $head HEAD) -split "`n" | Where-Object { $_ -match '^\d+\s+\d+\s+' -and $_ -notmatch $testRx })
       $lines = 0; foreach ($l in $num) { $q = $l -split "`t"; $lines += [int]$q[0] + [int]$q[1] }
       $null = G $dir checkout $head '--' @($c.tests)    # judge against the original test, whatever the model did to it
@@ -170,15 +185,16 @@ Run the test again to confirm it passes. You do not need to commit.
       $ok = [bool]$r.passed
       if (@($c.targets).Count) { $fl = Get-FailedTests $tf; $ok = ($null -ne $fl) -and -not @($c.targets | Where-Object { $fl -contains $_ }).Count }
       $row = [pscustomobject]@{ model = $m; case = $c.id; lang = $c.lang; solved = $ok -and $lines -gt 0; testsTampered = $tamper
-        lines = $lines; refLines = $c.refLines; seconds = $secs; at = (Get-Date).ToString('s') }
+        lines = $lines; refLines = $c.refLines; seconds = $secs; turns = $turns; coderOk = $(if ($att) { [bool]$att.ok } else { $null }); commits = $(if ($att) { [int]$att.commits } else { $null }); mode = $(if ($Prod) { $Tag } else { 'direct' }); at = (Get-Date).ToString('s') }
       if ($row.solved) { $won++ }
-      Say "  -> solved=$($row.solved) lines=$lines (maintainer $($c.refLines)) tampered=$tamper ${secs}s"
+      Say "  -> solved=$($row.solved) lines=$lines (maintainer $($c.refLines)) tampered=$tamper ${secs}s turns=$turns"
       $res = @($res | Where-Object { -not ($_.model -eq $m -and $_.case -eq $c.id) }) + $row
       [IO.File]::WriteAllText($ResFile, (ConvertTo-Json @($res) -Depth 4), $utf8)
       $null = & git -C $dir reset -q --hard $head 2>&1
     }
   }
   Say 'Summary:'
-  $res | Group-Object model | ForEach-Object { $s = @($_.Group | Where-Object solved).Count
-    Say ("  {0,-28} solved {1}/{2}  tampered {3}  avg {4}s" -f $_.Name, $s, $_.Count, @($_.Group | Where-Object testsTampered).Count, [int](($_.Group | Measure-Object seconds -Average).Average)) }
+  $res | Group-Object model | ForEach-Object { $s = @($_.Group | Where-Object solved).Count; $tn = @($_.Group | Where-Object { $null -ne $_.turns })
+    $po = @($_.Group | Where-Object { $_.coderOk -eq $true }).Count
+    Say ("  {0,-28} solved {1}/{2}  production-ok {6}  tampered {3}  avg {4}s  avg turns {5}" -f $_.Name, $s, $_.Count, @($_.Group | Where-Object testsTampered).Count, [int](($_.Group | Measure-Object seconds -Average).Average), $(if ($tn.Count) { [int](($tn | Measure-Object turns -Average).Average) } else { 'n/a' }), $po) }
 }

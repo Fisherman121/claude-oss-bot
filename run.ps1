@@ -426,7 +426,7 @@ function Get-LlmTask([string]$p) {
   elseif ($p -match '(?i)typo|codespell|spelling') { 'typo vetting' } elseif ($p -match '(?i)lint|finding') { 'lint vetting' } else { 'small job' }
 }
 
-function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPath, [string]$outFile) {
+function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPath, [string]$outFile, [double]$timeoutMin = 0, [int]$maxTurns = 0) {
   if ($model -like 'agy:*') { return Invoke-AgyCoder $model.Substring(4) $promptFile $workPath $outFile }
   $allowed = 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git:*)', 'Bash(python:*)', 'Bash(pip:*)', 'Bash(.venv/Scripts/python:*)',
     'Bash(.venv/Scripts/python.exe:*)', 'Bash(.venv/Scripts/pip:*)', 'Bash(.venv/Scripts/pytest:*)', 'Bash(ls:*)', 'Bash(cat:*)',
@@ -441,7 +441,7 @@ function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPat
     'Bash(claude:*)', 'Bash(ollama:*)', 'Bash(curl:*)', 'Bash(pwsh:*)', 'Bash(cmd:*)', 'Bash(Remove-Item:*)', 'Bash(rm -rf:*)', 'Bash(xargs:*)', 'Bash(setx:*)', 'Bash(reg:*)',
     'Bash(schtasks:*)', 'Bash(winget:*)', 'WebFetch', 'WebSearch'
   # explicit --settings outranks ~/.claude/settings.json, so a global ANTHROPIC_BASE_URL cannot hijack local sessions
-  $argList = @('--bare', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', $model, '--max-turns', [string]$cfg.localMaxTurns,
+  $argList = @('--bare', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--model', $model, '--max-turns', [string]$(if ($maxTurns -gt 0) { $maxTurns } else { $cfg.localMaxTurns }),
     '--settings', "`"$(Join-Path $Bot 'local-coder-settings.json')`"", '--allowedTools') + ($allowed | ForEach-Object { "`"$_`"" }) +
     @('--disallowedTools') + ($denied | ForEach-Object { "`"$_`"" })
   $saved = @{}; foreach ($k in 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'MAX_THINKING_TOKENS') { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process') }
@@ -453,7 +453,7 @@ function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPat
     $proc = Start-Process -FilePath 'claude' -ArgumentList ($argList -join ' ') -WorkingDirectory $workPath -NoNewWindow -PassThru `
       -RedirectStandardInput $promptFile -RedirectStandardOutput $stream -RedirectStandardError "$outFile.err"
   } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') } }
-  $null = Wait-CoderProcess $proc $workPath ([double]$cfg.localCoderTimeoutMinutes) "Local coder ($model)"
+  $null = Wait-CoderProcess $proc $workPath $(if ($timeoutMin -gt 0) { $timeoutMin } else { [double]$cfg.localCoderTimeoutMinutes }) "Local coder ($model)"
   Complete-Stream $stream $outFile
   Set-Live @{ model = $model; role = $(if ($script:liveRole) { $script:liveRole } else { 'coder' }); repo = $script:curRepo; workPath = $workPath; stream = $stream; active = $false }
   $turns = $null; try { $turns = (Get-Content $outFile -Raw | ConvertFrom-Json).num_turns } catch {}
@@ -486,8 +486,27 @@ function Get-CoderOutcome([string]$path, [string]$lr, [string]$defBranch, [bool]
   return [pscustomobject]@{ ok = $ok; rep = $rep; commits = $commits }
 }
 
-# One coder model on one task, with a single retry that feeds back the failing test output.
+# Minutes a no-commit retry may use: coderRetryMinutes, but never past the run's localBudgetMinutes.
+function Get-RetryMinutes {
+  $m = if ($null -ne $cfg.coderRetryMinutes) { [double]$cfg.coderRetryMinutes } else { 6 }
+  if ($script:runStart) { $m = [Math]::Min($m, [double]$cfg.localBudgetMinutes - ((Get-Date) - $script:runStart).TotalMinutes - 1) }
+  return [Math]::Floor($m)
+}
+
+# Text appended to the prompt for the no-commit retry. salvage = edits exist uncommitted; nudge = nothing was edited.
+function Get-RetryNote([string]$kind, [string[]]$dirty, [string]$stat, [double]$minutes) {
+  if ($kind -eq 'salvage') {
+    return "PREVIOUS ATTEMPT: you ran out of time or turns before committing. Your edits are still in the working tree, uncommitted:`n``````n$((@($dirty) | Select-Object -First 20) -join "`n")`n$stat`n``````nDo NOT start over and do NOT explore the repository again. Run ``git diff`` to review your own edits, delete scratch or debug files you created that are not part of the fix, run the test command, fix only what still fails, then commit and write BOT_RESULT.json. You have about $([int]$minutes) minutes; if the edits cannot be made to work quickly, write BOT_RESULT.json with ok=false."
+  }
+  if ($kind -eq 'report') {
+    return "PREVIOUS ATTEMPT: your fix is already committed on this branch, but you ran out of turns before writing BOT_RESULT.json. Do NOT redo or explore anything. Run the test command once, then write BOT_RESULT.json (step 7) with the real result. Change code only if the test fails and the fix is obvious. You have about $([int]$minutes) minutes."
+  }
+  return "PREVIOUS ATTEMPT: you made no edits before the time limit because you kept searching. The planner notes and located code above say where to work. Make your first edit within your next 5 tool calls, then test, commit and write BOT_RESULT.json. You have about $([int]$minutes) minutes. If you really cannot tell how to fix it, write BOT_RESULT.json with ok=false instead of searching further."
+}
+
+# One coder model on one task, with one retry: failing tests after a commit -> feed back the test output; no commit at all -> finish the uncommitted edits (or force a first edit).
 function Invoke-CoderAttempt([string]$m, [string]$lpf, [string]$path, [string]$lr, [string]$defBranch, [string]$tag, [bool]$needTests) {
+  $ErrorActionPreference = 'Continue'   # git stderr must not turn into a terminating error here (the main loop runs under Stop)
   $base = Join-Path $RunDir "local-$tag-$($m -replace '[^\w]','_')"
   $script:agyCost = @{}
   $stat = Invoke-LocalCoder $m $lpf $path "$base.json"
@@ -511,6 +530,26 @@ function Invoke-CoderAttempt([string]$m, [string]$lpf, [string]$path, [string]$l
         $stat = [pscustomobject]@{ seconds = $stat.seconds + $stat2.seconds; turns = [int]$stat.turns + [int]$stat2.turns }
         Write-Log "Coder: $m retry done, commits=$($o.commits), ok=$($o.ok)"
       }
+    }
+  }
+  # No commit at all. Real mimo failures had edits sitting uncommitted when the turn cap or the timeout hit; starting over on Gemini threw that away.
+  # Also: committed but no BOT_RESULT.json (turn cap right after the commit): the work is fine, the bot just has no report to go on.
+  if (-not $o.ok -and $cfg.coderRetry -and $m -notlike 'agy:*' -and ($o.commits -eq 0 -or -not $o.rep)) {
+    $rm = Get-RetryMinutes
+    if ($o.commits -gt 0) { $rm = [Math]::Min($rm, 4) }
+    if ($rm -ge 2) {
+      $dirty = @(Get-DirtyFiles $path); $kind = if ($o.commits -gt 0) { 'report' } elseif ($dirty.Count) { 'salvage' } else { 'nudge' }
+      $dstat = (@(& git -C $path diff --stat HEAD 2>$null) | Select-Object -Last 25) -join "`n"
+      Write-Log "Coder: $m $(if ($kind -eq 'report') { 'committed but wrote no BOT_RESULT.json' } else { "made no commit" }) ($kind, $($dirty.Count) changed file(s)); retrying once for up to $rm min."
+      $retry = (Get-Content $lpf -Raw -Encoding UTF8) + "`n`n" + (Get-RetryNote $kind $dirty $dstat $rm)
+      $rpf = "$base.retry-prompt.md"; [IO.File]::WriteAllText($rpf, $retry, $utf8)
+      Remove-Item $lr -ErrorAction SilentlyContinue
+      $stat2 = Invoke-LocalCoder $m $rpf $path "$base.retry.json" $rm $(if ($kind -eq 'report') { 12 } elseif ($cfg.coderRetryMaxTurns) { [int]$cfg.coderRetryMaxTurns } else { 25 })
+      $o = Get-CoderOutcome $path $lr $defBranch $needTests
+      if ($o.ok) { $c2 = Get-SafeTestCommand $o.rep; if ($c2) { $t2 = Invoke-TestCommand $c2 $path "$base.tests2.txt"; if (-not $t2.passed) { $o.ok = $false } } }
+      $stat = [pscustomobject]@{ seconds = $stat.seconds + $stat2.seconds; turns = [int]$stat.turns + [int]$stat2.turns }
+      Write-Log "Coder: $m $kind retry done, commits=$($o.commits), ok=$($o.ok)"
+      Add-Ledger @{ ev = 'coder_retry'; run = $RunId; tag = $tag; model = $m; kind = $kind; ok = [bool]$o.ok; commits = $o.commits; files = $dirty.Count }
     }
   }
   [IO.File]::WriteAllText((Join-Path $RunDir 'local-coder.json'), (@{ model = $m; num_turns = $stat.turns; seconds = $stat.seconds; ok = [bool]$o.ok } | ConvertTo-Json), $utf8)
@@ -636,6 +675,11 @@ function Complete-Stream([string]$stream, [string]$outFile) {
   if ($res) { [IO.File]::WriteAllText($outFile, $res, $utf8) }
 }
 
+# Files the coder changed or added in the working tree (setup/build artefacts excluded).
+function Get-DirtyFiles([string]$path) {
+  return @(& git -C $path status --porcelain 2>$null | Where-Object { $_ -and $_ -notmatch '\.venv|node_modules|BOT_RESULT|__pycache__|\.pytest_cache|\.egg-info|target/|bin/|obj/' })
+}
+
 # Waits for a coder process; kills it on timeout, or early if it has not edited anything after noEditAbortMinutes.
 function Wait-CoderProcess($proc, [string]$workPath, [double]$timeoutMin, [string]$label) {
   $ErrorActionPreference = 'Continue'
@@ -644,7 +688,7 @@ function Wait-CoderProcess($proc, [string]$workPath, [double]$timeoutMin, [strin
     $el = ((Get-Date) - $t0).TotalMinutes
     if ($el -gt $timeoutMin) { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null; Write-Log "$label timed out after $timeoutMin min."; return 'timeout' }
     if ($noEdit -gt 0 -and $el -gt $noEdit) {
-      $dirty = @(& git -C $workPath status --porcelain 2>$null | Where-Object { $_ -and $_ -notmatch '\.venv|node_modules|BOT_RESULT|__pycache__|\.pytest_cache|\.egg-info|target/|bin/|obj/' })
+      $dirty = @(Get-DirtyFiles $workPath)
       $head = (& git -C $workPath rev-parse HEAD 2>$null)
       if ($dirty.Count -eq 0 -and $head -eq $head0) { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null; Write-Log "$label made no edits in $noEdit min; stopped early."; return 'noedit' }
       $noEdit = 0   # progress seen: stop checking
@@ -692,14 +736,81 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
   return $note
 }
 
+# Identifiers worth searching for in an issue text: `backticked` code, dotted names, snake_case, CamelCase, *Error/*Exception.
+function Get-IssueTokens([string]$text, [int]$max = 10) {
+  return @([regex]::Matches($text, '`([^`\n]{3,60})`|\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[a-z][a-z0-9]*_[a-z0-9_]+|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+|[A-Za-z]+(?:Error|Exception))\b') |
+      ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } } | Where-Object { $_.Length -ge 4 -and $_ -notmatch '^https?|\.(com|org|io)$' } | Select-Object -Unique -First $max)
+}
+
+# Deterministic "where to look" for the local coder (no LLM): the planner's files plus the files that mention most of the issue's identifiers,
+# as numbered code windows around the hits, capped at $maxChars (~5k tokens). The aim is that the model edits within its first few turns
+# instead of wandering (real mimo failures: 37 of 57 tool calls were exploration, then the turn cap hit before any commit).
+function Get-LocatedContext([string]$path, [string[]]$files, [string]$text, [int]$maxChars = 20000) {
+  $ErrorActionPreference = 'Continue'
+  if (-not $path -or -not (Test-Path -LiteralPath $path)) { return '' }
+  $root = (Resolve-Path -LiteralPath $path).Path.TrimEnd('\', '/')
+  $tokens = @(Get-IssueTokens $text)
+  $junk = '(^|/)(node_modules|vendor|dist|build|third_party|\.git|\.venv|venv|site-packages|\.github|__pycache__)/|\.(png|jpe?g|gif|svg|ico|lock|map|zip|pdf|min\.js)$|(package-lock|pnpm-lock)\.'
+  $isTest = '(^|/)(tests?|__tests__|spec)/|\.(test|spec)\.[jt]sx?$|(^|/)test_[^/]+\.py$|_test\.(py|go)$'
+  $cand = New-Object System.Collections.ArrayList
+  foreach ($f in @($files)) {
+    $rel = ([string]$f).Trim().Replace('\', '/').TrimStart('.', '/')
+    if (-not $rel -or $rel -match '\.\.' -or $rel -match $junk -or $cand -contains $rel) { continue }
+    if (Test-Path -LiteralPath (Join-Path $root $rel) -PathType Leaf) { [void]$cand.Add($rel) }
+  }
+  # other files, ranked by how many different identifiers they mention (code before tests)
+  if ($tokens.Count -and (Get-Command rg -ErrorAction SilentlyContinue)) {
+    $score = @{}
+    foreach ($t in $tokens) {
+      foreach ($l in @(& rg -l -F -g '!*.min.*' -g '!*lock*' -g '!*.svg' -g '!*.map' -- $t $root 2>$null | Select-Object -First 40)) {
+        $rel = ([string]$l).Replace($root, '').Replace('\', '/').TrimStart('/')
+        if ($rel -and $rel -notmatch $junk) { $score[$rel] = 1 + [int]$score[$rel] }
+      }
+    }
+    # a file whose NAME matches an identifier (a rule or module called like the issue says) is a strong hint even if its text never repeats the name
+    $names = @(& rg --files -g '!*.min.*' -g '!*lock*' $root 2>$null | ForEach-Object { ([string]$_).Replace($root, '').Replace('\', '/').TrimStart('/') } | Where-Object { $_ -notmatch $junk })
+    foreach ($t in ($tokens | Where-Object { $_.Length -ge 5 -and $_ -match '^[\w.-]+$' })) {
+      $tn = ($t -replace '[-_.]', '').ToLowerInvariant()
+      foreach ($rel in @($names | Where-Object { (([IO.Path]::GetFileNameWithoutExtension($_)) -replace '[-_.]', '').ToLowerInvariant() -eq $tn } | Select-Object -First 3)) { $score[$rel] = 2 + [int]$score[$rel] }
+    }
+    # source first, then tests; docs/config are only used when the planner names them
+    $rank = @($score.GetEnumerator() | Where-Object { $_.Key -notmatch '\.(md|txt|rst|json|ya?ml|toml|ini|cfg|csv)$' } |
+      Sort-Object @{ Expression = { [int]($_.Key -match $isTest) } }, @{ Expression = { $_.Value }; Descending = $true }, @{ Expression = { $_.Key } } | ForEach-Object { $_.Key })
+    foreach ($rel in ($rank | Select-Object -First 3)) { if (-not ($cand -contains $rel)) { [void]$cand.Add($rel) } }
+  }
+  if (-not $cand.Count) { return '' }
+  $perFile = [int]($maxChars / [Math]::Min(4, $cand.Count)); $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append("LOCATED CODE (found by the bot with a text search for names in the issue; line numbers are exact, so edit these spots directly and read more only if you must):`n")
+  foreach ($rel in ($cand | Select-Object -First 4)) {
+    $full = Join-Path $root $rel
+    if ((Get-Item -LiteralPath $full).Length -gt 400000) { continue }
+    $lines = @(Get-Content -LiteralPath $full -Encoding UTF8 -ErrorAction SilentlyContinue)
+    if (-not $lines.Count) { continue }
+    $hit = @(); for ($i = 0; $i -lt $lines.Count; $i++) { foreach ($t in $tokens) { if ($lines[$i].Contains($t)) { $hit += $i; break } } }
+    $keep = New-Object System.Collections.Generic.SortedSet[int]
+    if ($hit.Count) { foreach ($h in ($hit | Select-Object -First 4)) { for ($j = [Math]::Max(0, $h - 10); $j -le [Math]::Min($lines.Count - 1, $h + 14); $j++) { [void]$keep.Add($j) } } }
+    else { for ($i = 0; $i -lt $lines.Count -and $keep.Count -lt 60; $i++) { if ($lines[$i] -match '^\s*(def|class|function|func|fn|export|public|private|protected|interface|type|impl|async)\b') { [void]$keep.Add($i) } } }   # no hit: outline
+    if (-not $keep.Count) { continue }
+    $part = New-Object System.Text.StringBuilder; [void]$part.Append("--- $rel ($($lines.Count) lines)$(if (-not $hit.Count) { ' - outline only' })`n"); $prev = -2
+    foreach ($j in $keep) {
+      if ($j -gt $prev + 1 -and $prev -ge 0) { [void]$part.Append("      ...`n") }
+      $ln = [string]$lines[$j]; if ($ln.Length -gt 200) { $ln = $ln.Substring(0, 200) + ' [...]' }
+      [void]$part.Append(("{0,5}| {1}`n" -f ($j + 1), $ln)); $prev = $j
+      if ($part.Length -gt $perFile) { [void]$part.Append("      [...cut]`n"); break }
+    }
+    if ($sb.Length + $part.Length -gt $maxChars + 400) { break }
+    [void]$sb.Append($part.ToString())
+  }
+  if ($sb.Length -lt 220) { return '' }
+  return $sb.ToString().TrimEnd()
+}
+
 # Free planning pass (Gemini, Ollama fallback): repo tree + ripgrep hits for names in the issue -> where/what to change.
 function Get-FixPlan($cand, [string]$body, [string]$path) {
   $ErrorActionPreference = 'Continue'
   $files = @(& git -C $path ls-files 2>$null | Where-Object { $_ -notmatch '(^|/)(node_modules|vendor|dist|build|third_party|\.github)/|\.(png|jpg|gif|svg|ico|lock|min\.js)$' })
   $tree = ($files | Select-Object -First 700) -join "`n"
-  $txt = "$($cand.title)`n$body"
-  $tokens = @([regex]::Matches($txt, '`([^`\n]{3,60})`|\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[a-z][a-z0-9]*_[a-z0-9_]+|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+|[A-Za-z]+(?:Error|Exception))\b') |
-      ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } } | Where-Object { $_.Length -ge 4 -and $_ -notmatch '^https?|\.(com|org|io)$' } | Select-Object -Unique -First 10)
+  $tokens = @(Get-IssueTokens "$($cand.title)`n$body")
   $hits = @()
   foreach ($t in $tokens) { $hits += @(& rg -n -F --max-count 2 --max-columns 200 -g '!*.min.*' -g '!*lock*' -g '!*.svg' -- $t $path 2>$null | Select-Object -First 4 | ForEach-Object { $_.Replace("$path\", '').Replace("$path/", '') }) }
   $b = $body; if ($b.Length -gt 5000) { $b = $b.Substring(0, 5000) }
@@ -1334,6 +1445,9 @@ try {
       Write-Log "Planner: $((@($plan.targetFiles) | Select-Object -First 3) -join ', ') (~$($plan.estChangedLines) lines)."
     }
     $setupNote = Invoke-ProjectSetup $cand.language $path (Join-Path $RunDir "setup-$($cand.issue).log")
+    # deterministic code windows around the names in the issue (+ the planner's files), so the local model can edit in its first few turns
+    $loc = ''; try { $loc = [string](Get-LocatedContext $path @($plan.targetFiles) "$($cand.title)`n$body") } catch { Write-Log "Located context failed: $($_.Exception.Message)" }
+    if ($loc) { $planText = ($planText + "`n`n" + $loc).Trim(); Write-Log "Located code context: $($loc.Length) chars." }
     $lr = Join-Path $RunDir "local-result-$($cand.issue).json"
     $lp = Expand-Template 'LOCAL_CODER.md' @{ SETUP = (Get-SetupText $cand.language) + $setupNote; PLAN = $planText; PATH = $path; BRANCH = $branch; ISSUE = $cand.issue; REPO = $cand.repo; TITLE = $cand.title; BODY = $body; RESULT = $lr }
     $lpf = Join-Path $RunDir "local-prompt-$($cand.issue).md"; [IO.File]::WriteAllText($lpf, $lp, $utf8)
@@ -1345,7 +1459,7 @@ try {
       $o = Invoke-CoderAttempt $m $lpf $path $lr $cand.defaultBranch "$($cand.issue)" $true
       $ok = $o.ok; $rep = $o.rep
       if ($ok) { $usedModel = $m; break }
-      & git -C $path reset --quiet --hard "origin/$($cand.defaultBranch)" 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
+      & git -C $path reset --quiet --hard "origin/$($cand.defaultBranch)" 2>$null; & git -C $path clean -fdq -e .venv -e node_modules 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
     }
     $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
     if ($ok) {
@@ -1455,7 +1569,7 @@ try {
             cand = [pscustomobject]@{ repo = $r; issue = 0; defaultBranch = $defBranch } }
           break
         }
-        & git -C $path reset --quiet --hard "origin/$defBranch" 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
+        & git -C $path reset --quiet --hard "origin/$defBranch" 2>$null; & git -C $path clean -fdq -e .venv -e node_modules 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
       }
       if ($localOk) { break }
     }
