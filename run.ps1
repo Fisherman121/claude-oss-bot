@@ -347,6 +347,24 @@ function Get-AgyQuota([switch]$Fresh) {
   if ($paused -and -not $wasPaused) { Send-Alert 'OSS bot: Gemini quota low' "$why. Gemini coders paused until $($until.ToLocalTime().ToString('ddd HH:mm')); the local model codes meanwhile." '' 'default' 'hourglass' }
   $o = [pscustomobject]@{ at = (Get-Date).ToString('o'); buckets = $buckets; paused = $paused; until = $(if ($until) { $until.ToString('o') } else { $null }); why = $why }
   try { [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Depth 4), $utf8) } catch {}
+  $hf = Join-Path $LogDir 'agy-usage-history.jsonl'; $hfTmp = "$hf.tmp.$PID"
+  try {
+    $cut = [datetime]::UtcNow.AddDays(-14)
+    $keep = [Collections.Generic.List[string]]::new()
+    if (Test-Path $hf) {
+      foreach ($ln in [IO.File]::ReadAllLines($hf, $utf8)) {
+        if ($ln -match '"at"\s*:\s*"([^"]+)"') {
+          $dt = [datetimeoffset]::MinValue
+          if ([datetimeoffset]::TryParse($matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$dt) -and $dt.UtcDateTime -ge $cut) { $keep.Add($ln) }
+        }
+      }
+    }
+    foreach ($b in @($buckets)) { $keep.Add((([ordered]@{ at = $o.at; window = [string]$b.window; remaining = $b.remaining }) | ConvertTo-Json -Compress)) }
+    [IO.File]::WriteAllLines($hfTmp, $keep.ToArray(), $utf8)
+    if (Test-Path $hf) { [IO.File]::Replace($hfTmp, $hf, [NullString]::Value, $true) } else { [IO.File]::Move($hfTmp, $hf) }
+  } catch {} finally {
+    if (Test-Path $hfTmp) { Remove-Item $hfTmp -Force -ErrorAction SilentlyContinue }
+  }
   return $o
 }
 
