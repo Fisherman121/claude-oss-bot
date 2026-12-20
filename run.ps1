@@ -47,6 +47,35 @@ function Invoke-Gh {
   if ($LASTEXITCODE -ne 0) { return $null }
   return ($out -join "`n")
 }
+# For gh commands that print their success line to stderr (pr close, pr merge): Invoke-Gh returns '' for those.
+function Invoke-GhOk {
+  $ErrorActionPreference = 'Continue'
+  & gh @args 2>$null | Out-Null
+  return ($LASTEXITCODE -eq 0)
+}
+# Comment text that claims the issue ("I'll send a PR", "working on this"); questions and invitations are not claims.
+function Test-ClaimText([string]$body) {
+  if (-not $body -or (Test-InviteText $body)) { return $false }
+  $rx1 = '(?i)((i''?m|i am|we''re|we are|currently|already|been|started|now) (also |actively |already )?work(ing)? on (this|it|a fix)|take (this|it)( on| over)|(assign|assigned) (this |it )?(to )?me\b|can i (take|pick|work)|i''d like to (work|take|try|contribute)|i will (work|take|pick)|i''ll (work|take|pick|submit|open|send)|picking (this|it) up|i am interested in (working|taking)|let me (work on|take this|take it|fix)|^\s*on it\b|\btaking this\b|(pr|pull request|fix) (is )?(incoming|coming( soon)?|on (the|its) way)|i have a (fix|patch) (locally|ready))'
+  $rx2 = '(?i)(\bi ?(can|could|would|will|''ll|am happy to|''d be happy to|''m going to|am going to) (open|submit|send|make|create|raise) (a |the )?(pr|pull request|fix)|happy to (open|submit|send|make) (a |the )?(pr|pull request)|(opened|submitted|created) ((a |the )?(pr|pull request)|#\d+))'
+  $rx3 = '(?i)(我来|我可以.{0,6}(修|做|处理|提)|我想.{0,4}(修|做|处理|认领)|认领|可以(给|分配给)我|分配给我|修复分支|已.{0,6}(修复|提交|就绪)|提.{0,3}(PR|pr|合并请求)|対応します|担当します|私がやります|PRを(出|作成|送)|修正しました|제가.{0,6}(작업|수정|해볼)|PR.{0,4}(올리|보내|만들)|(puedo|voy a|me gustar[ií]a) (trabajar|tomar|hacer|arreglar)|(posso|vou) (trabalhar|pegar|corrigir|fazer))'
+  return [bool]($body -match $rx1 -or $body -match $rx2 -or $body -match $rx3)
+}
+function Test-InviteText([string]$body) {
+  return [bool]($body -match '(?i)(PRs?|pull requests?|contributions?|patch(es)?) (are |is )?(very |always )?welcome|happy to (accept|review|merge|take) (a |the |your )?(PR|pull request|patch|fix|contribution)|would (gladly |happily )?(accept|welcome|review|take) (a |the )?(PR|pull request|patch|fix)|feel free to (open|submit|send|make|take|pick) |open to (a |the )?(PR|pull request)')
+}
+# Size checks the direct path runs before gh pr create; the batch path needs them too.
+function Get-DiffProblems([string]$path, [string]$base) {
+  $ErrorActionPreference = 'Continue'
+  if (-not ($path -and (Test-Path $path))) { return ,@('local clone missing') }
+  $numstat = & git -C $path diff --numstat "origin/$base...HEAD" 2>$null
+  $files = @($numstat | Where-Object { $_ }); $lines = 0; $p = @()
+  foreach ($l in $files) { $x = $l -split "`t"; if ($x[0] -ne '-') { $lines += [int]$x[0] + [int]$x[1] } }
+  if ($files.Count -eq 0) { $p += 'empty diff' }
+  if ($files.Count -gt [int]$cfg.maxChangedFiles) { $p += "too many files ($($files.Count))" }
+  if ($lines -gt [int]$cfg.maxDiffLines) { $p += "diff too large ($lines lines)" }
+  return ,@($p)
+}
 # True if an open or merged PR is linked to / cross-references the issue.
 function Test-LinkedPr([string]$repo, [int]$num) {
   $q = 'query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){timelineItems(itemTypes:[CROSS_REFERENCED_EVENT,CONNECTED_EVENT],last:50){nodes{__typename ... on CrossReferencedEvent{source{__typename ... on PullRequest{state}}} ... on ConnectedEvent{subject{__typename ... on PullRequest{state}}}}}}}}'
@@ -62,15 +91,26 @@ function Test-LinkedPr([string]$repo, [int]$num) {
 function Invoke-GhJson { $t = Invoke-Gh @args; if ($t) { try { return ($t | ConvertFrom-Json) } catch { return $null } }; return $null }
 
 function Read-State {
-  if (Test-Path $StateFile) { $s = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json }
-  else { $s = [pscustomobject]@{} }
+  $s = $null
+  foreach ($f in $StateFile, "$StateFile.bak") {
+    if (-not $s -and (Test-Path $f)) { try { $s = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Write-Log "WARN: $f unreadable ($($_.Exception.Message)); trying the backup." } }
+  }
+  if (-not $s) {
+    if (Test-Path $StateFile) { Send-Alert 'Bot state unreadable' "state.json and its backup are both unreadable; the bot stopped instead of forgetting its open PRs." '' 'urgent' 'warning'; throw "state.json unreadable" }
+    $s = [pscustomobject]@{}
+  }
   foreach ($k in 'windows', 'prs', 'attemptedIssues', 'blockedRepos') {
     if (-not ($s.PSObject.Properties.Name -contains $k)) { $s | Add-Member $k @() }
     $s.$k = @($s.$k | Where-Object { $_ -ne $null })
   }
   return $s
 }
-function Save-State($s) { [IO.File]::WriteAllText($StateFile, ($s | ConvertTo-Json -Depth 8), $utf8) }
+function Save-State($s) { Write-FileAtomic $StateFile ($s | ConvertTo-Json -Depth 8) }
+# Write to a temp file, then swap it in, so a kill mid-write cannot leave a truncated state/pool file.
+function Write-FileAtomic([string]$path, [string]$text) {
+  $tmp = "$path.tmp"; [IO.File]::WriteAllText($tmp, $text, $utf8)
+  if (Test-Path $path) { [IO.File]::Replace($tmp, $path, "$path.bak") } else { [IO.File]::Move($tmp, $path) }
+}
 
 # Pacing (spam protection): at most maxOpenPerRepo open bot PRs per repo (maxOpenPerRepoAfterMerge once it merged one
 # of ours), repoCooldownHours between PRs to one repo, and a cap on open PRs across other repos of the same owner
@@ -661,7 +701,7 @@ function Read-Pool([string]$name) {
   if (Test-Path $f) { try { $d = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json; return @($d | ForEach-Object { $_ } | Where-Object { $_ }) } catch {} }
   return @()
 }
-function Save-Pool([string]$name, $items) { [IO.File]::WriteAllText((Join-Path $Bot "$name.json"), (ConvertTo-Json @($items) -Depth 8), $utf8) }
+function Save-Pool([string]$name, $items) { Write-FileAtomic (Join-Path $Bot "$name.json") (ConvertTo-Json @($items) -Depth 8) }
 function Get-ReviewsLastHour {
   $cut = (Get-Ist).AddHours(-1); $n = 0
   foreach ($l in @(Get-Content (Join-Path $Bot 'ledger.jsonl') -Tail 300 -ErrorAction SilentlyContinue)) {
@@ -1012,7 +1052,7 @@ try {
     $bf = Join-Path $RunDir 'followup-reply.md'; [IO.File]::WriteAllText($bf, [string]$fr.reply, $utf8)
     if ($fr.status -eq 'withdraw') {
       Invoke-Gh pr comment $needs.url --body-file $bf | Out-Null
-      Invoke-Gh pr close $needs.url | Out-Null
+      if (Invoke-GhOk pr close $needs.url) { $needs | Add-Member -Force selfClosed $true }
       $state.blockedRepos = @($state.blockedRepos) + $needs.repo
       Write-Log "Withdrew $($needs.url): $($fr.reply)"
       Send-Alert "OSS bot: PR withdrawn ($($needs.repo))" ([string]$fr.reply) $needs.url 'default' 'wastebasket'
@@ -1043,7 +1083,7 @@ try {
     if ($ageD -ge [double]$cfg.staleCloseDays) {
       $f = Join-Path $RunDir 'close.md'; [IO.File]::WriteAllText($f, [string]$cfg.staleCloseText, $utf8)
       Invoke-Gh pr comment $p.url --body-file $f | Out-Null
-      if (Invoke-Gh pr close $p.url) { $p | Add-Member -Force selfClosed $true; Write-Log "Closed stale PR $($p.url) after $([int]$ageD) days without a maintainer reply."; Send-Alert "Closed stale PR: $($p.repo)" "No maintainer reply in $([int]$ageD) days; closed to free a slot." $p.url 'low' 'broom' }
+      if (Invoke-GhOk pr close $p.url) { $p | Add-Member -Force selfClosed $true; Write-Log "Closed stale PR $($p.url) after $([int]$ageD) days without a maintainer reply."; Send-Alert "Closed stale PR: $($p.repo)" "No maintainer reply in $([int]$ageD) days; closed to free a slot." $p.url 'low' 'broom' }
     } elseif ($ageD -ge [double]$cfg.pingAfterDays -and -not $p.pinged -and -not $fails.Count -and [string]$v.mergeable -ne 'CONFLICTING' -and @('Saturday', 'Sunday') -notcontains [string](Get-Ist).DayOfWeek) {
       $f = Join-Path $RunDir 'ping.md'; [IO.File]::WriteAllText($f, [string]$cfg.pingText, $utf8)
       if (Invoke-Gh pr comment $p.url --body-file $f) { $p | Add-Member -Force pinged ((Get-Ist).ToString('s')); Write-Log "Pinged $($p.url) after $([int]$ageD) quiet days." }
@@ -1080,7 +1120,7 @@ try {
       $why = @()
       $iv = Invoke-GhJson issue view $it.issue -R $it.repo --json 'state,comments'
       if (-not $iv) { $why += 'issue unreadable' } elseif ($iv.state -ne 'OPEN') { $why += 'issue closed' }
-      elseif (@($iv.comments | Where-Object { [datetime]::Parse($_.createdAt.ToString()) -gt [datetime]::Parse([string]$it.at).ToUniversalTime() -and [string]$_.author.login -ne $ghUser -and $_.body -match '(?i)(work(ing)? on (this|it)|i''ll (work|take|open|submit)|(opened|submitted|created) (a |the )?(pr|pull request)|fix (branch|is) (is )?ready|github\.com/[\w.-]+/[\w.-]+/(pull|compare|commit)/|修复|提交|対応します)' }).Count -gt 0) { $why += 'claimed after review' }
+      elseif (@($iv.comments | Where-Object { [datetime]::Parse($_.createdAt.ToString()) -gt [datetime]::Parse([string]$it.at).ToUniversalTime() -and [string]$_.author.login -ne $ghUser -and ((Test-ClaimText ([string]$_.body)) -or $_.body -match '(?i)(fix (branch|is) (is )?ready|github\.com/[\w.-]+/[\w.-]+/(pull|compare|commit)/|修复|提交|対応します)') }).Count -gt 0) { $why += 'claimed after review' }
       if (Test-LinkedPr $it.repo ([int]$it.issue)) { $why += 'a PR is now linked' }
       if (-not (Invoke-Gh api "repos/$($it.fork)/branches/$($it.branch)" --jq .name)) { $why += 'branch missing on fork' }
       if ($why.Count) { Write-Log "Queued fix $($it.repo)#$($it.issue) dropped: $($why -join '; ')."; $state.attemptedIssues = @($state.attemptedIssues) + "$($it.repo)#$($it.issue)"; Save-State $state; continue }
@@ -1315,22 +1355,17 @@ try {
         if (@($i.comments).Count -gt $maxC -or $c -lt $minCreated -or $c -gt $maxCreated) { continue }
         if ($state.attemptedIssues -contains $key -or @($pre | Where-Object { $_.url -eq $i.url }).Count -gt 0) { continue }
         if ($found -ge 3) { continue }
-        $claimRx = '(?i)(work(ing)? on (this|it)|take (this|it)( on| over)?|assign (this |it )?(to )?me|can i (take|pick|work)|i''d like to (work|take|try|contribute)|i will (work|take|pick)|i''ll (work|take|pick|submit|open)|picking (this|it) up|i am interested in (working|taking)|let me (work|take))'
-        $claimRx2 = '(?i)(i (can|could|would|will|''ll|am happy to|''d be happy to) (open|submit|send|make|create|raise) (a |the )?(pr|pull request|fix)|happy to (open|submit|send|make) (a |the )?(pr|pull request)|(opened|submitted|created) (a |the )?(pr|pull request))'
-        # other languages: zh / ja / ko / es / pt
-        $claimRx3 = '(?i)(我来|我可以.{0,6}(修|做|处理|提)|我想.{0,4}(修|做|处理|认领)|认领|修复分支|已.{0,6}(修复|提交|就绪)|提.{0,3}(PR|pr|合并请求)|対応します|担当します|PRを(出|作成|送)|修正しました|제가.{0,6}(작업|수정|해볼)|PR.{0,4}(올리|보내|만들)|(puedo|voy a|me gustar[ií]a) (trabajar|tomar|hacer|arreglar)|(posso|vou) (trabalhar|pegar|corrigir|fazer))'
         # language-independent: a fix branch / commit / compare link, a fix/... branch name, or a posted patch / before-after code
         $fixRx = '(?is)(github\.com/[\w.-]+/[\w.-]+/(compare|commit|tree)/|`(fix|bugfix|hotfix|patch)/[\w./-]+`|```\s*(diff|patch)\b|^\s*[-+]{3} [ab]/|#[^\n]{0,24}\bbefore\b.{0,400}#[^\n]{0,24}\bafter\b)'
         $human = @($i.comments | Where-Object { [string]$_.author.login -notmatch '(?i)\[bot\]$|^(coderabbitai|github-actions|dependabot|codecov|sonarcloud|netlify|vercel|stale|copilot)' })
-        if (@($human | Where-Object { $_.body -match $claimRx -or $_.body -match $claimRx2 -or $_.body -match $claimRx3 }).Count -gt 0) { Add-Why 'issue claimed in comments'; continue }
+        if (@($human | Where-Object { Test-ClaimText ([string]$_.body) }).Count -gt 0) { Add-Why 'issue claimed in comments'; continue }
         if (@($human | Where-Object { $_.body -match $fixRx }).Count -gt 0) { Add-Why 'fix already posted in comments'; continue }
         $ilbl = (@($i.labels | ForEach-Object { $_.name }) -join ' | ')
         if ($ilbl -match '(?i)feedback|needs[- ]?(design|discussion|decision|info|triage|repro|confirmation)|question|blocked|wontfix|won''t fix|on[- ]hold|waiting|duplicate|invalid|stale|in progress|claimed|assigned') { Add-Why 'issue label needs decision'; continue }
         if (Test-LinkedPr $r $i.number) { Add-Why 'issue has linked PR'; continue }
         $maint = @($human | Where-Object { @('OWNER', 'MEMBER', 'COLLABORATOR') -contains [string]$_.authorAssociation })
-        $inviteRx = '(?i)(PRs?|pull requests?|contributions?|patch(es)?) (are |is )?(very |always )?welcome|happy to (accept|review|merge|take) (a |the |your )?(PR|pull request|patch|fix|contribution)|would (gladly |happily )?(accept|welcome|review|take) (a |the )?(PR|pull request|patch|fix)|feel free to (open|submit|send|make) (a |the )?(PR|pull request|fix|patch)|open to (a |the )?(PR|pull request)'
         $pre += [pscustomobject]@{ repository = [pscustomobject]@{ nameWithOwner = $r }; cat = [string]$repoPool[$r].cat; number = $i.number; title = $i.title; url = $i.url
-          source = $isrc; invited = (@($maint | Where-Object { [string]$_.body -match $inviteRx }).Count -gt 0); maintainerCommented = ($maint.Count -gt 0)
+          source = $isrc; invited = (@($maint | Where-Object { Test-InviteText ([string]$_.body) }).Count -gt 0); maintainerCommented = ($maint.Count -gt 0)
           createdAt = $i.createdAt; commentsCount = @($i.comments).Count; labels = $i.labels; body = $i.body
           recentComments = (@($human | Select-Object -Last 4 | ForEach-Object { $cb = [string]$_.body; if ($cb.Length -gt 600) { $cb = $cb.Substring(0, 600) }; "[$($_.author.login)] $cb" }) -join "`n---`n") }
         $found++
@@ -1540,10 +1575,27 @@ try {
       $okSession = Invoke-ClaudeSession $promptFile $RunDir $budget
       $script:progress = $true
       if (-not $okSession -and -not (Test-ClaudeAvailable)) { Write-Log 'Review interrupted by the Claude plan limit; fixes stay queued.'; $batch = @() }
-      $ready = @(Read-Pool 'ready')
+      $ready = @(Read-Pool 'ready'); $retry = @()
       foreach ($b in $batch) {
         $script:curCat = [string]$b.cat
         $r = $null; if (Test-Path $b.result) { try { $r = Get-Content $b.result -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+        # a timed-out or crashed session leaves later items unreviewed: keep them queued (one more try), not declined
+        if (-not $r -and -not $okSession -and [int]$b.reviewTries -lt 1) { $b | Add-Member -Force reviewTries ([int]$b.reviewTries + 1); $retry += $b; Write-Log "Review: $($b.repo)#$($b.issue) not reached (session failed); kept queued."; continue }
+        # the reviewer's result is untrusted: it must match the queued item, and the pushed fix must pass the size gate
+        if ($r -and [string]$r.status -eq 'ready') {
+          $gate = @()
+          if ([string]$r.repo -ne [string]$b.repo -or [int]$r.issue -ne [int]$b.issue) { $gate += "result names $($r.repo)#$($r.issue)" }
+          if ([string]$r.fork -ne "$ghUser/$(if ($b.repoName) { [string]$b.repoName } else { ([string]$b.repo).Split('/')[1] })") { $gate += "unexpected fork $($r.fork)" }
+          if ($r.baseBranch -and $b.base -and [string]$r.baseBranch -ne [string]$b.base) { $gate += "base $($r.baseBranch) != $($b.base)" }
+          if ($r.testsPassed -ne $true) { $gate += 'testsPassed is not true' }
+          $gate += @(Get-DiffProblems ([string]$b.path) ([string]$b.base))
+          if (-not $gate.Count) {
+            $fsha = Invoke-Gh api "repos/$($r.fork)/branches/$($r.branch)" --jq .commit.sha
+            $lsha = (& git -C ([string]$b.path) rev-parse HEAD 2>$null | Out-String).Trim()
+            if (-not $fsha -or $fsha.Trim() -ne $lsha) { $gate += 'fork branch does not match the reviewed commit' }
+          }
+          if ($gate.Count) { $r.status = 'gate'; $r | Add-Member -Force reason ("post-review gate: " + ($gate -join '; ')) }
+        }
         $st = if ($r) { [string]$r.status } else { 'missing' }
         Add-Ledger @{ ev = 'review'; run = $runId; kind = 'issue'; status = $st; repo = $b.repo; issue = $b.issue; reason = ([string]$r.reason).Substring(0, [Math]::Min(200, ([string]$r.reason).Length)) }
         if ($st -eq 'ready' -and $r.testsPassed -and ([string]$r.branch).StartsWith($cfg.branchPrefix) -and ([string]$r.fork).StartsWith("$ghUser/")) {
@@ -1555,7 +1607,7 @@ try {
         } else { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })" }
       }
       Save-Pool 'ready' $ready
-      $left = @(Read-Pool 'pending' | Where-Object { $k = "$($_.repo)#$($_.issue)"; @($batch | Where-Object { "$($_.repo)#$($_.issue)" -eq $k }).Count -eq 0 })
+      $left = @(Read-Pool 'pending' | Where-Object { $k = "$($_.repo)#$($_.issue)"; @($batch | Where-Object { "$($_.repo)#$($_.issue)" -eq $k }).Count -eq 0 }) + $retry
       Save-Pool 'pending' $left; $pending = $left
       Publish-Ready
     }

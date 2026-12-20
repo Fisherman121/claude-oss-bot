@@ -6,7 +6,8 @@ $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Jo
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
-  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported'
+  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
+  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -97,6 +98,19 @@ try {
   # candidates: primary language must be one we can build/test
   $lt = @{ 'Python' = $true; 'C#' = $true; 'TypeScript' = $true; 'Swift' = $false; 'CSS' = $false; '' = $false; 'C++' = $false }
   foreach ($k in $lt.Keys) { Assert "language supported: '$k' = $($lt[$k])" ((Test-LanguageSupported $k) -eq $lt[$k]) }
+  # claims: who is already on the issue (fixtures from real phrasings)
+  $claims = "I'll send a PR for this", "I'd be happy to submit a fix", 'PR incoming', 'PR coming soon', 'On it!', 'Taking this one.',
+    "I'm working on this", 'Started working on a fix', 'I have a fix locally', 'Can this be assigned to me?', 'Opened #456 to fix this',
+    "I'm going to open a PR tonight", '可以分配给我吗', '私がやります'
+  $notClaims = 'Is anyone working on this?', "I'm not working on this myself, PRs welcome", 'Nobody is working on it, feel free to take it',
+    'Let me take a look', 'This reproduces on 2.3 as well.', 'Feel free to pick this up!'
+  foreach ($c in $claims) { Assert "claim: '$c'" (Test-ClaimText $c) }
+  foreach ($c in $notClaims) { Assert "not a claim: '$c'" (-not (Test-ClaimText $c)) }
+  Assert 'invite: PRs welcome' (Test-InviteText 'Good catch - PRs welcome!')
+  Assert 'invite: plain comment is not one' (-not (Test-InviteText 'I see this too.'))
+  # atomic writes keep a backup of the previous file
+  $af = Join-Path $Bot 'atomic.json'; Write-FileAtomic $af '1'; Write-FileAtomic $af '2'
+  Assert 'atomic write: new content and .bak of the old' (((Get-Content $af -Raw) -eq '2') -and ((Get-Content "$af.bak" -Raw) -eq '1'))
   # Python setup: PEP 735 dependency groups
   $toml = "[project]`nname = `"x`"`ndependencies = [`n  `"httpx`",`n]`n[dependency-groups]`ndev = [`n  `"pytest>=8`",`n  `"pytest-asyncio`",`n]`ndocs = [`"mkdocs`"]`ntest = [`"pytest-xdist`"]`n[tool.pytest.ini_options]`naddopts = `"--dist worksteal`"`n"
   $g = @(Get-PyDependencyGroups $toml)

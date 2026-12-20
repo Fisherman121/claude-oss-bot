@@ -7,7 +7,7 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [En
 $fails = @()
 function Step([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "ok    $name" } else { Write-Host "FAIL  $name $detail"; $script:fails += $name } }
 
-$ps = Get-ChildItem $Root -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '\\(node_modules|bench\\run-[^\\]+|work|selfwork|runs|backups)\\' }
+$ps = Get-ChildItem $Root -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch '\\(node_modules|\.venv|bench\\run-[^\\]+|bench\\replay|work|selfwork|runs|backups)\\' }
 foreach ($f in $ps) { $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e); Step "parse $($f.FullName.Substring($Root.Length + 1))" ($e.Count -eq 0) "$($e.Count) error(s): $(@($e | Select-Object -First 2 | ForEach-Object { "$($_.Message) @$($_.Extent.StartLineNumber)" }) -join '; ')" }
 foreach ($j in 'config.json', 'local-coder-settings.json', 'dashboard\package.json') {
   $p = Join-Path $Root $j; if (Test-Path $p) { $ok = $true; try { $null = Get-Content $p -Raw | ConvertFrom-Json } catch { $ok = $false }; Step "json $j" $ok }
