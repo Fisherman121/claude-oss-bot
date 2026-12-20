@@ -126,14 +126,14 @@ function Test-InviteText([string]$body) {
 # Size checks the direct path runs before gh pr create; the batch path needs them too.
 function Get-DiffProblems([string]$path, [string]$base) {
   $ErrorActionPreference = 'Continue'
-  if (-not ($path -and (Test-Path $path))) { return ,@('local clone missing') }
+  if (-not ($path -and (Test-Path $path))) { return 'local clone missing' }
   $numstat = & git -C $path diff --numstat "origin/$base...HEAD" 2>$null
   $files = @($numstat | Where-Object { $_ }); $lines = 0; $p = @()
   foreach ($l in $files) { $x = $l -split "`t"; if ($x[0] -ne '-') { $lines += [int]$x[0] + [int]$x[1] } }
   if ($files.Count -eq 0) { $p += 'empty diff' }
   if ($files.Count -gt [int]$cfg.maxChangedFiles) { $p += "too many files ($($files.Count))" }
   if ($lines -gt [int]$cfg.maxDiffLines) { $p += "diff too large ($lines lines)" }
-  return ,@($p)
+  return $p   # emits each problem; callers wrap in @() (a ,@() return nested the array and made every gate fail)
 }
 # True if an open or merged PR is linked to / cross-references the issue.
 function Test-LinkedPr([string]$repo, [int]$num) {
