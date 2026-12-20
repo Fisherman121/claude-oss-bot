@@ -50,6 +50,39 @@ function Invoke-Gh {
   if ($LASTEXITCODE -ne 0) { return $null }
   return ($out -join "`n")
 }
+function Invoke-GhApi {
+  $ErrorActionPreference = 'Continue'
+  $raw = @(& gh api @args 2>&1); $code = $LASTEXITCODE
+  $out = (@($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) -join "`n")
+  $err = (@($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.ToString() }) -join "`n")
+  if ($code -eq 0) { return [pscustomobject]@{ status = 'ok'; text = $out; err = '' } }
+  return [pscustomobject]@{ status = $(if ($err -match '\bHTTP 404\b') { 'not_found' } else { 'error' }); text = $null; err = $err }
+}
+function Get-RepoPolicyDocs([string]$repo) {
+  $texts = @(); $docs = @(); $okCalls = 0; $hasContributing = $false
+  $cpRes = Invoke-GhApi "repos/$repo/community/profile"
+  if ($cpRes.status -eq 'error') { return [pscustomobject]@{ ok = $false; err = $cpRes.err; docs = @(); texts = @(); hasContributing = $false } }
+  $cp = $null
+  if ($cpRes.status -eq 'ok') {
+    $okCalls++
+    if ($cpRes.text) { try { $cp = $cpRes.text | ConvertFrom-Json } catch { return [pscustomobject]@{ ok = $false; err = 'invalid community/profile JSON'; docs = @(); texts = @(); hasContributing = $false } } }
+  }
+  $targets = @()
+  if ($cp -and $cp.files.contributing) { $targets += [pscustomobject]@{ path = 'CONTRIBUTING.md'; api = $cp.files.contributing.url; contrib = $true } }
+  foreach ($pth in 'AI_POLICY.md', '.github/AI_POLICY.md', 'AI.md', 'docs/AI_POLICY.md', 'AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md', 'CODE_OF_CONDUCT.md', 'README.md', '.github/PULL_REQUEST_TEMPLATE.md') {
+    $targets += [pscustomobject]@{ path = $pth; api = "repos/$repo/contents/$pth"; contrib = $false }
+  }
+  foreach ($tgt in $targets) {
+    $fr = Invoke-GhApi $tgt.api -H 'Accept: application/vnd.github.raw'
+    if ($fr.status -eq 'error') { return [pscustomobject]@{ ok = $false; err = $fr.err; docs = @(); texts = @(); hasContributing = $hasContributing } }
+    if ($fr.status -eq 'ok') {
+      $okCalls++; if ($tgt.contrib) { $hasContributing = $true }
+      if ($fr.text) { $texts += $fr.text; $docs += [pscustomobject]@{ path = $tgt.path; text = $fr.text } }
+    }
+  }
+  if ($okCalls -eq 0) { return [pscustomobject]@{ ok = $false; err = 'no policy endpoint returned 200'; docs = @(); texts = @(); hasContributing = $false } }
+  return [pscustomobject]@{ ok = $true; err = ''; docs = $docs; texts = $texts; hasContributing = $hasContributing }
+}
 # Runs $sb (a Start-Process) with GitHub credentials hidden: an empty GH_CONFIG_DIR leaves gh logged out, and the
 # github.com git credential helper is gh, so coders, setup and test processes cannot push or call the API as the owner.
 function Invoke-NoCreds([scriptblock]$sb) {
@@ -1515,16 +1548,10 @@ try {
     } else {
       $fetched++
       # 2) contribution policy: CONTRIBUTING optional (README is checked instead); any AI-restricting language excludes the repo
-      $cp = Invoke-GhJson api "repos/$r/community/profile"
-      $texts = @(); $docs = @()
-      if ($cp -and $cp.files.contributing) {
-        $t = Invoke-Gh api $cp.files.contributing.url -H 'Accept: application/vnd.github.raw'
-        if ($t) { $texts += $t; $docs += [pscustomobject]@{ path = 'CONTRIBUTING.md'; text = $t } }
-      } else { Add-Why 'no CONTRIBUTING (allowed)' }
-      foreach ($pth in 'AI_POLICY.md', '.github/AI_POLICY.md', 'AI.md', 'docs/AI_POLICY.md', 'AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md', 'CODE_OF_CONDUCT.md', 'README.md', '.github/PULL_REQUEST_TEMPLATE.md') {
-        $t = Invoke-Gh api "repos/$r/contents/$pth" -H 'Accept: application/vnd.github.raw'
-        if ($t) { $texts += $t; $docs += [pscustomobject]@{ path = $pth; text = $t } }
-      }
+      $pf = Get-RepoPolicyDocs $r
+      if (-not $pf.ok) { Add-Why 'policy fetch error'; Write-Log "Skip $r : policy fetch failed ($($pf.err -replace '\s+', ' ')); not caching."; continue }
+      if (-not $pf.hasContributing) { Add-Why 'no CONTRIBUTING (allowed)' }
+      $texts = @($pf.texts); $docs = @($pf.docs)
       $pol = Get-AiPolicy $docs; $snips = @($pol.snips); $banned = $pol.banned
       # CLA / DCO: signing is a legal statement by the owner; skip unless the owner has signed for that org (claSignedOwners)
       if (($texts -join "`n") -match '(?i)contributor license agreement|\bCLA\b|cla-assistant|easycla|developer certificate of origin|\bDCO\b|signed-off-by|sign[- ]off (on |all )?(your|each|every) commit|git commit -s\b' -and @($cfg.claSignedOwners) -notcontains $r.Split('/')[0]) {
