@@ -205,8 +205,11 @@ export function PrecinctProps({ roomId, data, onSelectStation }) {
                   title={`${p.repo}#${p.issue} — ${p.state}${p.ci ? ` · CI ${p.ci}` : ''}${p.fb ? ` · ${p.fb}` : ''}`}
                   onClick={e => e.stopPropagation()}
                 >
+                  {p.ci === 'failing' && (
+                    <img className="pc-pin-ci-icon" src="/office/sprites/effects/build-failed.webp" alt="CI fail" draggable={false} />
+                  )}
                   {String(p.repo || '').split('/').pop()}#{p.issue || 'PR'}
-                  {p.state === 'MERGED' && <span className="pc-stamp">CLOSED</span>}
+                  {p.state === 'MERGED' && <span className="pc-stamp">CASE CLOSED</span>}
                 </a>
               );
             })}

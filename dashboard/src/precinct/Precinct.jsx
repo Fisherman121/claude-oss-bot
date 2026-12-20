@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink } from 'lucide-react';
 import {
   ROOM_ORDER,
@@ -12,6 +12,25 @@ import {
 import { PrecinctBadgeSvg, PrecinctProps } from './PrecinctProps.jsx';
 import { ActorCard, StationCard } from './PrecinctCards.jsx';
 import { Minimap } from './Minimap.jsx';
+import {
+  MAX_FPS_MS,
+  preloadWalkSet,
+  stepWalker,
+  walkFrame,
+} from './walk.js';
+import {
+  DESK_STATION_MAP,
+  DeskScreensSvg,
+  LiveDeskHud,
+  deskGeomForSrc,
+} from './DeskMonitors.jsx';
+import {
+  EffectBursts,
+  IncidentOverlay,
+  formatCountdown,
+  incidentPropForRole,
+  usePrecinctEffects,
+} from './EffectsLayer.jsx';
 import './precinct.css';
 
 const PRIORITY = { error: 4, warn: 3, active: 2, waiting: 1, idle: 0 };
@@ -75,20 +94,77 @@ function useOfficePoll(ms = 2000) {
   return [data, err];
 }
 
+// 1 Hz UI clock for live pause countdowns; pauses when tab is hidden
+function useSecondClock() {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    let timer = null;
+    const start = () => {
+      if (timer) clearInterval(timer);
+      setNowMs(Date.now());
+      timer = setInterval(() => {
+        if (!document.hidden) setNowMs(Date.now());
+      }, 1000);
+    };
+    const onVis = () => {
+      if (document.hidden) {
+        if (timer) { clearInterval(timer); timer = null; }
+      } else {
+        start();
+      }
+    };
+    start();
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      if (timer) clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+  return nowMs;
+}
+
 function effectIconForActor(actor) {
   if (actor.mood === 'sleeping') return '/office/sprites/effects/sleeping.webp';
+  if (actor.id === 'captain' && actor.mood === 'alarm') return '/office/sprites/culture/bell.webp';
   if (actor.mood === 'alarm') return '/office/sprites/effects/fire.webp';
   if (actor.mood === 'celebrate') return '/office/sprites/effects/party.webp';
   if (actor.mood === 'working' && (actor.id === 'mimo' || actor.id === 'helium')) return '/office/sprites/effects/typing.webp';
+  if (actor.inBreakCorner) return '/office/sprites/effects/need-coffee.webp';
   return null;
 }
 
+// Determine which animated monitor pair a desk should show
+function deskScreensFor(furnId, stMap, live, incidentActive) {
+  const info = DESK_STATION_MAP[furnId];
+  if (!info) return null;
+  const st = stMap[info.station];
+  if (!st) return ['off', 'off'];
+  if (st.state === 'error') return ['bug', 'bug'];
+  if (incidentActive && (info.station === 'front-desk' || info.station === 'forensics')) return ['bug', 'bug'];
+  const isCoderDesk = info.station === 'desk-mimo' || info.station === 'desk-helium';
+  const liveIsHelium = /helium|hydrogen|agy/i.test(live?.model || '');
+  const matchesLive =
+    isCoderDesk &&
+    live?.active &&
+    ((info.station === 'desk-helium' && liveIsHelium) || (info.station === 'desk-mimo' && !liveIsHelium));
+
+  if (matchesLive) return ['diff', 'code'];
+  if (st.state === 'active') return info.pair;
+  if (st.state === 'warn') return info.station === 'briefing' ? ['off', 'off'] : [info.pair[0], 'security'];
+  if (st.state === 'waiting') return ['idle', 'idle'];
+  return ['off', 'idle'];
+}
+
+const BREAK_ROTATE_IDS = ['dispatcher', 'triage', 'records', 'tech'];
+
 export function Precinct() {
   const [data, err] = useOfficePoll(2000);
+  const nowMs = useSecondClock();
   const [roomId, setRoomId] = useState('office-day');
   const [selection, setSelection] = useState(null); // { kind: 'actor' | 'station', id: string }
+  const [breakCycle, setBreakCycle] = useState(0);
 
-  // Preload room backdrops for crisp switching
+  // Preload room backdrops once
   useEffect(() => {
     for (const id of ROOM_ORDER) {
       const img = new Image();
@@ -96,10 +172,27 @@ export function Precinct() {
     }
   }, []);
 
+  // Preload character walk-cycle frames once cast arrives
+  const castKey = (data?.actors || []).map(a => a.sprite).join(',');
+  useEffect(() => {
+    for (const a of data?.actors || []) preloadWalkSet(a.sprite);
+  }, [castKey]);
+
+  // Subtle idle drift cycle: every 26s while idle, shift who visits the break corner
+  useEffect(() => {
+    if (data?.run?.running) return;
+    const t = setInterval(() => {
+      if (!document.hidden) setBreakCycle(c => (c + 1) % 1000);
+    }, 26000);
+    return () => clearInterval(t);
+  }, [data?.run?.running]);
+
   const room = ROOMS[roomId] || ROOMS['office-day'];
   const stations = data?.stations || [];
   const actors = data?.actors || [];
   const stMap = useMemo(() => Object.fromEntries(stations.map(s => [s.id, s])), [stations]);
+  const incidentActive = !!data?.run?.error;
+  const bursts = usePrecinctEffects(data);
 
   // Room status dot = highest severity among stations inside that room
   const roomStatus = useMemo(() => {
@@ -112,37 +205,132 @@ export function Precinct() {
     return out;
   }, [stations]);
 
-  // Position actors for Phase A: active/waiting/sleeping/warn/error stand at their station;
-  // when the bot is idle, a couple of support officers take a coffee/water break in Captain's Area.
-  const placedActors = useMemo(() => {
-    let breakIdx = 0;
+  // Compute target spot for every actor
+  const targetActors = useMemo(() => {
     const isRunning = !!data?.run?.running;
+    const driftingA = BREAK_ROTATE_IDS[breakCycle % BREAK_ROTATE_IDS.length];
+    const driftingB = BREAK_ROTATE_IDS[(breakCycle + 1) % BREAK_ROTATE_IDS.length];
+    let breakIdx = 0;
+
     return actors.map(actor => {
       const pos = STATION_POS[actor.station];
       const st = stMap[actor.station];
-      const goBreak =
+      const canBreak =
         !isRunning &&
         actor.mood === 'idle' &&
         !actor.task &&
+        !actor.pausedUntil &&
         st?.state === 'idle' &&
-        (actor.id === 'dispatcher' || actor.id === 'triage') &&
+        (actor.id === driftingA || actor.id === driftingB) &&
         breakIdx < BREAK_SPOTS.length;
 
-      if (goBreak) {
-        const spot = BREAK_SPOTS[breakIdx++];
-        return { ...actor, room: 'lunch-room-day', x: spot.x, y: spot.y, facing: spot.facing, z: spot.z, inBreakCorner: true };
+      if (canBreak) {
+        const spot = BREAK_SPOTS[(breakIdx++ + breakCycle) % BREAK_SPOTS.length];
+        return {
+          ...actor,
+          targetRoom: 'lunch-room-day',
+          targetX: spot.x,
+          targetY: spot.y,
+          targetFacing: spot.facing,
+          targetZ: spot.z,
+          inBreakCorner: true,
+        };
       }
       return {
         ...actor,
-        room: pos?.room || 'office-day',
-        x: pos?.x ?? 50,
-        y: pos?.y ?? 65,
-        facing: pos?.facing || 'front-left',
-        z: pos?.z ?? 60,
+        targetRoom: pos?.room || 'office-day',
+        targetX: pos?.x ?? 50,
+        targetY: pos?.y ?? 65,
+        targetFacing: pos?.facing || 'front-left',
+        targetZ: pos?.z ?? 60,
         inBreakCorner: false,
       };
     });
-  }, [actors, stMap, data?.run?.running]);
+  }, [actors, stMap, data?.run?.running, breakCycle]);
+
+  // Walking animation engine (single <=30 fps rAF loop, pauses when hidden)
+  const walkersRef = useRef(new Map());
+  const [animTick, setAnimTick] = useState(0);
+  const frameNowRef = useRef(Date.now());
+
+  useEffect(() => {
+    const map = walkersRef.current;
+    for (const a of targetActors) {
+      const target = {
+        room: a.targetRoom,
+        x: a.targetX,
+        y: a.targetY,
+        facing: a.targetFacing,
+        z: a.targetZ,
+      };
+      const existing = map.get(a.id);
+      if (!existing) {
+        // Initialize directly at destination so initial load never stampedes
+        map.set(a.id, {
+          room: target.room,
+          x: target.x,
+          y: target.y,
+          facing: target.facing,
+          z: target.z,
+          stepping: false,
+          path: [],
+          _pathFor: null,
+          target,
+        });
+      } else {
+        existing.target = target;
+      }
+    }
+  }, [targetActors]);
+
+  useEffect(() => {
+    let rafId = null;
+    let lastTs = 0;
+    let stopped = false;
+
+    const loop = ts => {
+      if (stopped) return;
+      if (!document.hidden) {
+        if (!lastTs) lastTs = ts;
+        const delta = ts - lastTs;
+        if (delta >= MAX_FPS_MS) {
+          const dtSec = Math.min(0.12, delta / 1000);
+          lastTs = ts;
+          frameNowRef.current = Date.now();
+          let anyChanged = false;
+          for (const st of walkersRef.current.values()) {
+            if (stepWalker(st, dtSec)) anyChanged = true;
+          }
+          if (anyChanged) setAnimTick(n => (n + 1) & 0x3fffffff);
+        }
+      } else {
+        lastTs = 0;
+      }
+      rafId = requestAnimationFrame(loop);
+    };
+
+    rafId = requestAnimationFrame(loop);
+    return () => {
+      stopped = true;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  // Merge live walker coordinates with actor metadata
+  const placedActors = useMemo(() => {
+    return targetActors.map(a => {
+      const w = walkersRef.current.get(a.id);
+      return {
+        ...a,
+        room: w ? w.room : a.targetRoom,
+        x: w ? w.x : a.targetX,
+        y: w ? w.y : a.targetY,
+        facing: w ? w.facing : a.targetFacing,
+        z: w ? w.z : a.targetZ,
+        stepping: w ? w.stepping : false,
+      };
+    });
+  }, [targetActors, animTick]);
 
   const roomStations = stations.filter(s => s.room === roomId);
   const roomActors = placedActors.filter(a => a.room === roomId);
@@ -151,9 +339,16 @@ export function Precinct() {
   const selectedActor = selection?.kind === 'actor' ? placedActors.find(a => a.id === selection.id) : null;
   const selectedStation = selection?.kind === 'station' ? stMap[selection.id] : null;
   const meters = data?.meters || {};
+  const live = data?.live || null;
 
   const selectStation = id => setSelection({ kind: 'station', id });
   const selectActor = id => setSelection({ kind: 'actor', id });
+
+  // Active detective live diff HUD placement (Bullpen only)
+  const liveIsHelium = /helium|hydrogen|agy/i.test(live?.model || '');
+  const liveCoderActive = !!live?.active && live?.role !== 'reviewer' && !/claude/i.test(live?.model || '');
+  const liveHudStation = liveCoderActive ? (liveIsHelium ? 'desk-helium' : 'desk-mimo') : null;
+  const liveHudActorId = liveIsHelium ? 'helium' : 'mimo';
 
   const nextRunLabel = useMemo(() => {
     if (!data?.run?.next) return null;
@@ -187,10 +382,10 @@ export function Precinct() {
         </nav>
 
         <div className="pc-meters">
-          {data?.run?.running ? (
+          {incidentActive ? (
+            <span className="pc-chip bad">● Incident active</span>
+          ) : data?.run?.running ? (
             <span className="pc-chip good">● Shift active</span>
-          ) : data?.run?.error ? (
-            <span className="pc-chip bad">● Error</span>
           ) : (
             <span className="pc-chip">
               Idle{nextRunLabel ? ` · next ${nextRunLabel}` : ''}
@@ -220,7 +415,11 @@ export function Precinct() {
               {err ? <><b>Can&apos;t reach /api/office.</b> Make sure <code>server.js</code> is running.</> : 'Loading Precinct 7777…'}
             </div>
           ) : (
-            <div className="pc-stage" role="region" aria-label={`${room.name} room view`}>
+            <div
+              className={`pc-stage ${incidentActive ? 'incident' : ''}`}
+              role="region"
+              aria-label={`${room.name} room view`}
+            >
               <img className="pc-bg" src={room.bg} alt={`${room.name} backdrop`} draggable={false} />
 
               <div className="pc-room-banner">
@@ -241,20 +440,50 @@ export function Precinct() {
                 </button>
               ))}
 
-              {/* Room furniture sprites */}
-              {room.furniture.map(f => (
-                <img
-                  key={f.id}
-                  className="pc-furn"
-                  src={f.src}
-                  alt=""
-                  draggable={false}
-                  style={{ left: `${f.x}%`, top: `${f.y}%`, width: `${f.w}%`, zIndex: f.z }}
-                />
-              ))}
+              {/* Room furniture sprites (standing desks get live SVG monitor overlays) */}
+              {room.furniture.map(f => {
+                const geom = roomId === 'office-day' ? deskGeomForSrc(f.src) : null;
+                if (!geom) {
+                  return (
+                    <img
+                      key={f.id}
+                      className="pc-furn"
+                      src={f.src}
+                      alt=""
+                      draggable={false}
+                      style={{ left: `${f.x}%`, top: `${f.y}%`, width: `${f.w}%`, zIndex: f.z }}
+                    />
+                  );
+                }
+                const screens = deskScreensFor(f.id, stMap, live, incidentActive) || ['idle', 'idle'];
+                return (
+                  <div
+                    key={f.id}
+                    className="pc-desk-wrap"
+                    style={{ left: `${f.x}%`, top: `${f.y}%`, width: `${f.w}%`, zIndex: f.z }}
+                  >
+                    <DeskScreensSvg geometry={geom} screens={screens} layer="back" diff={live?.diff} />
+                    <img src={f.src} alt="" draggable={false} />
+                    <DeskScreensSvg geometry={geom} screens={screens} layer="front" diff={live?.diff} />
+                  </div>
+                );
+              })}
 
               {/* Precinct code/CSS/SVG dressing props */}
               <PrecinctProps roomId={roomId} data={data} onSelectStation={selectStation} />
+
+              {/* Real live diff + changed-file papers HUD on active detective desk */}
+              {roomId === 'office-day' && liveHudStation && (
+                <LiveDeskHud
+                  x={liveHudStation === 'desk-helium' ? 79.0 : 42.0}
+                  y={liveHudStation === 'desk-helium' ? 60.0 : 81.5}
+                  model={live?.model}
+                  repo={live?.repo}
+                  files={live?.files}
+                  diff={live?.diff}
+                  onInspect={() => selectActor(liveHudActorId)}
+                />
+              )}
 
               {/* Station nameplates (15 across all rooms) */}
               {roomStations.map(st => {
@@ -275,10 +504,16 @@ export function Precinct() {
                 );
               })}
 
-              {/* Standing cast members (Phase A: static at stations or break corner) */}
+              {/* Animated cast members with walk cycle, moods, countdowns, Captain's raised hand & bell */}
               {roomActors.map(actor => {
                 const isSel = selection?.kind === 'actor' && selection.id === actor.id;
                 const eff = effectIconForActor(actor);
+                const standing = spriteUrl(actor.sprite, actor.facing);
+                const src = walkFrame(standing, actor.stepping, frameNowRef.current);
+                const countdown = actor.mood === 'sleeping' ? formatCountdown(actor.pausedUntil, nowMs) : null;
+                const bubbleText = countdown
+                  ? `Zzz · ${countdown}`
+                  : actor.bubble;
                 const bubbleCls = actor.mood === 'alarm'
                   ? 'alarm'
                   : actor.mood === 'sleeping'
@@ -286,26 +521,67 @@ export function Precinct() {
                     : actor.mood === 'celebrate'
                       ? 'celebrate'
                       : '';
+                const propSrc = incidentActive ? incidentPropForRole(actor.role) : null;
+                const captainNeedsHand = actor.id === 'captain' && actor.mood === 'alarm';
+
                 return (
                   <button
                     key={actor.id}
-                    className={`pc-actor ${isSel ? 'selected' : ''}`}
+                    className={`pc-actor mood-${actor.mood} ${actor.stepping ? 'walking' : ''} ${isSel ? 'selected' : ''}`}
                     style={{ left: `${actor.x}%`, top: `${actor.y}%`, zIndex: actor.z }}
                     onClick={() => selectActor(actor.id)}
                     aria-label={`${actor.name} (${actor.role})`}
                   >
-                    {eff && <img className="pc-actor-effect" src={eff} alt="" draggable={false} />}
-                    {actor.bubble && <span className={`pc-actor-bubble ${bubbleCls}`}>{actor.bubble}</span>}
+                    {eff && (
+                      <img
+                        className={`pc-actor-effect ${captainNeedsHand ? 'bell-ring' : ''}`}
+                        src={eff}
+                        alt=""
+                        draggable={false}
+                      />
+                    )}
+                    {captainNeedsHand && (
+                      <span className="pc-hand-up" title="Needs your attention">✋ Needs you!</span>
+                    )}
+                    {bubbleText && !captainNeedsHand && (
+                      <span className={`pc-actor-bubble ${bubbleCls}`}>{bubbleText}</span>
+                    )}
                     <span className="pc-actor-tag">{actor.name}</span>
-                    <img
-                      className="sprite"
-                      src={spriteUrl(actor.sprite, actor.facing)}
-                      alt={actor.name}
-                      draggable={false}
-                    />
+                    <div className="pc-actor-body">
+                      <img
+                        className="sprite"
+                        src={src}
+                        alt={actor.name}
+                        draggable={false}
+                      />
+                      {propSrc && !actor.stepping && (
+                        <img
+                          className={`pc-actor-prop ${actor.facing.endsWith('right') ? 'mirrored' : ''}`}
+                          src={propSrc}
+                          alt=""
+                          draggable={false}
+                        />
+                      )}
+                    </div>
                   </button>
                 );
               })}
+
+              {/* Event bursts & paper transfer animation */}
+              <EffectBursts
+                roomId={roomId}
+                bursts={bursts}
+                stations={stations}
+                stationPos={STATION_POS}
+              />
+
+              {/* Incident mode overlay (red tint, spinning beacon, status screen, incident board, days sign) */}
+              <IncidentOverlay
+                roomId={roomId}
+                active={incidentActive}
+                run={data?.run}
+                onSelectStation={selectStation}
+              />
             </div>
           )}
         </div>
@@ -323,9 +599,10 @@ export function Precinct() {
           {selectedActor ? (
             <ActorCard
               actor={selectedActor}
-              station={selectedActor.inBreakCorner ? { name: 'Break Corner (Captain\'s Area)' } : stMap[selectedActor.station]}
-              live={data?.live}
+              station={selectedActor.inBreakCorner ? { name: "Break Corner (Captain's Area)" } : stMap[selectedActor.station]}
+              live={live}
               events={data?.events}
+              nowMs={nowMs}
               onClose={() => setSelection(null)}
             />
           ) : selectedStation ? (

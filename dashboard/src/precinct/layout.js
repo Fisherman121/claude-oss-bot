@@ -195,6 +195,7 @@ export const EVENT_TONE = {
   setup_fail: 'bad',
   coding: 'info',
   coder_done: 'good',
+  queued: 'info',
   retry: 'warn',
   test_pass: 'good',
   test_fail: 'warn',

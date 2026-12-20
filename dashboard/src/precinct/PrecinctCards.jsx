@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { X, AlertTriangle, FileCode2, ExternalLink } from 'lucide-react';
 import { STATE_META, ROOMS } from './layout.js';
+import { formatCountdown } from './EffectsLayer.jsx';
 
 const fmtTime = iso => {
   if (!iso) return '—';
@@ -39,7 +40,7 @@ function DiffLines({ diff }) {
   );
 }
 
-export function ActorCard({ actor, station, live, events, onClose }) {
+export function ActorCard({ actor, station, live, events, nowMs, onClose }) {
   const [showDiff, setShowDiff] = useState(false);
   const isCoder = actor.id === 'mimo' || actor.id === 'helium';
   const liveMatches =
@@ -51,6 +52,7 @@ export function ActorCard({ actor, station, live, events, onClose }) {
   const files = liveMatches ? (live?.files || []) : [];
   const stEvents = (events || []).filter(e => e.station === actor.station).slice(-6).reverse();
   const timeOnTask = fmtDur(actor.since);
+  const countdown = formatCountdown(actor.pausedUntil, nowMs || Date.now());
 
   return (
     <div className="pc-card">
@@ -64,7 +66,15 @@ export function ActorCard({ actor, station, live, events, onClose }) {
         <dt>Station</dt><dd>{station?.name || actor.station}</dd>
         {actor.task && <><dt>Task</dt><dd className="mono">{actor.task}</dd></>}
         {timeOnTask && <><dt>Since</dt><dd>{timeOnTask} ago ({fmtTime(actor.since)} IST)</dd></>}
-        {actor.pausedUntil && <><dt>Paused</dt><dd>until {fmtTime(actor.pausedUntil)} IST</dd></>}
+        {actor.pausedUntil && (
+          <>
+            <dt>Paused</dt>
+            <dd>
+              until {fmtTime(actor.pausedUntil)} IST
+              {countdown && <span className="badge warn" style={{ marginLeft: 6, fontSize: 10 }}>{countdown} left</span>}
+            </dd>
+          </>
+        )}
       </dl>
 
       {isCoder && liveMatches && files.length > 0 && (

@@ -360,14 +360,14 @@ function parseBotEvent(line) {
   if (/^Review: declined |^Declined:/.test(text)) return mk('decline', 'review');
   if (/^Reviewer: Claude reviewing|^Claude fallback:/.test(text)) return mk('review_start', 'review');
   if (/^Pre-review check rejected |^Validation failed, PR not opened:/.test(text)) return mk('gate_reject', 'sergeant');
-  if (/^Coder: tests actually pass|^Coder:.*ok=True/.test(text)) return mk('test_pass', 'forensics');
-  if (/^Coder: tests fail/.test(text)) return mk('test_fail', 'forensics');
-  if (/retry done|retrying once/.test(text)) return mk('retry', /mimo|qwen|local/i.test(text) && !/agy|Helium/i.test(text) ? 'desk-mimo' : /agy|Helium/i.test(text) ? 'desk-helium' : 'forensics');
   if (/^Coder: .+ finished in /.test(text)) {
     const ok = /ok=True/.test(text);
     const st = /agy:|Helium/i.test(text) ? 'desk-helium' : 'desk-mimo';
     return mk('coder_done', st, { ok });
   }
+  if (/^Coder: tests (actually )?pass/.test(text)) return mk('test_pass', 'forensics');
+  if (/^Coder: tests fail/.test(text)) return mk('test_fail', 'forensics');
+  if (/retry done|retrying once|retrying .+ with/.test(text)) return mk('retry', /mimo|qwen|local/i.test(text) && !/agy|Helium/i.test(text) ? 'desk-mimo' : /agy|Helium/i.test(text) ? 'desk-helium' : 'forensics');
   if (/working on |^Proactive: .+ fixing /.test(text)) {
     const st = /agy:|Helium/i.test(text) ? 'desk-helium' : 'desk-mimo';
     return mk('coding', st);
@@ -383,7 +383,8 @@ function parseBotEvent(line) {
   if (/^Local triage:|^Triage:/.test(text)) return mk('triage', 'triage');
   if (/^Skip |^Vetted |^Repo pool:|^Queued fix .* dropped/.test(text)) return mk('vet_reject', 'records');
   if (/^Global issue search:|^Repo-first fallback|^Issue sources:|^Category |^Repo pool by category|^Proactive: scanning|^Typo scan:|^Typo:|^Using prefetched queue|^Prefetch saved:|^No candidates/.test(text)) return mk('discovery', 'dispatch');
-  if (/^Queued for review:|^Queues:|^Backlog full|^Daily PR cap|^Open-PR cap/.test(text)) return mk('log', /Daily PR cap|Open-PR cap/.test(text) ? 'mailroom' : 'evidence');
+  if (/^Queued for review:/.test(text)) return mk('queued', 'evidence');
+  if (/^Queues:|^Backlog full|^Daily PR cap|^Open-PR cap/.test(text)) return mk('log', /Daily PR cap|Open-PR cap/.test(text) ? 'mailroom' : 'evidence');
   if (/^Gemini quota/.test(text)) return mk('log', 'server-closet');
   if (/^Open bot PRs:|^Pinged /.test(text)) return mk('log', 'case-board');
   return mk('log', 'front-desk');
@@ -618,7 +619,18 @@ async function office() {
 
   const newestEv = parsedLog.at(-1);
   const activeStation = running && newestEv && isRecent(newestEv.at, 8 * 60e3) ? newestEv.station : null;
-  const hasActiveError = lastErrEv && isRecent(lastErrEv.at, 12 * 60e3) && (!newestEv || newestEv.at === lastErrEv.at || lastErrEv.type === 'error' && !parsedLog.slice(parsedLog.indexOf(lastErrEv) + 1).some(e => ['approve', 'pr_opened', 'pr_merged', 'setup_ok', 'test_pass', 'coder_done'].includes(e.type)));
+  const lastErrIdx = lastErrEv ? parsedLog.lastIndexOf(lastErrEv) : -1;
+  const errorCleared = lastErrIdx >= 0 && parsedLog.slice(lastErrIdx + 1).some(e =>
+    ['approve', 'pr_opened', 'pr_merged', 'setup_ok', 'test_pass', 'coder_done', 'queued'].includes(e.type) &&
+    (e.type !== 'coder_done' || e.ok !== false)
+  );
+  const hasActiveError = !!(lastErrEv && isRecent(lastErrEv.at, 12 * 60e3) && !errorCleared);
+  const recentErrors = parsedLog.filter(e => e.type === 'error' || e.type === 'setup_fail' || e.type === 'ci_fail').slice(-6).reverse();
+  const lastCoderDoneEv = lastOf('coder_done');
+  const lastQueuedEv = lastOf('queued');
+  const lastPrOpenedEv = lastOf('pr_opened');
+  const lastPrMergedEv = lastOf('pr_merged');
+  const lastDeclineEv = lastOf('decline', 'gate_reject');
 
   const stDetail = (ev, fb) => ev ? ev.text.slice(0, 180) : fb;
   const stations = [
@@ -848,6 +860,15 @@ async function office() {
       next: t?.next || null,
       chain: !!chainLine,
       error: !!hasActiveError,
+      errorText: hasActiveError ? lastErrEv.text : null,
+      errorAt: hasActiveError ? lastErrEv.at : null,
+      errorStation: hasActiveError ? lastErrEv.station : null,
+      recentErrors: recentErrors.map(e => ({ at: e.at, type: e.type, station: e.station, text: e.text.slice(0, 140) })),
+      lastCoderDone: lastCoderDoneEv ? { at: lastCoderDoneEv.at, station: lastCoderDoneEv.station, ok: !!lastCoderDoneEv.ok, repo: lastCoderDoneEv.repo || null, issue: lastCoderDoneEv.issue || null } : null,
+      lastQueuedAt: lastQueuedEv?.at || null,
+      lastPrOpenedAt: lastPrOpenedEv?.at || null,
+      lastPrMergedAt: lastPrMergedEv?.at || null,
+      lastDeclineAt: lastDeclineEv?.at || null,
     },
   };
 }
