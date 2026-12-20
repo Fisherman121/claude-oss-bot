@@ -496,16 +496,15 @@ function Get-AgyQuota([switch]$Fresh) {
 
 # Gemini API (AI Studio key in gemini.key). Returns text or $null. Free tier: use for cheap text jobs only.
 function Invoke-Gemini([string]$prompt, [switch]$Json) {
-  # gemini.key: one AI Studio key per line. On a 429 the next key is tried; only when every key is rate-limited does the bot go local for 10 min.
+  # gemini.key: the owner's single AI Studio key (first non-comment line). No key rotation: on a 429 the bot waits once,
+  # then uses the local model for 10 min (spreading load over several people's keys would circumvent Google's quotas).
   $kf = Join-Path $Bot 'gemini.key'; if (-not (Test-Path $kf) -or -not $cfg.geminiModel) { return $null }
-  $keys = @(Get-Content $kf -Encoding UTF8 | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $_ -notmatch '^#' }); if (-not $keys.Count) { return $null }
-  if ($null -eq $script:geminiKeyIdx) { $script:geminiKeyIdx = 0 }
+  $key = @(Get-Content $kf -Encoding UTF8 | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })[0]; if (-not $key) { return $null }
   $gen = @{ temperature = 0 }; if ($Json) { $gen.responseMimeType = 'application/json' }
   $body = @{ contents = @(@{ parts = @(@{ text = $prompt }) }); generationConfig = $gen } | ConvertTo-Json -Depth 8
   if ($script:geminiCoolUntil -and (Get-Date) -lt $script:geminiCoolUntil) { return $null }   # recently rate-limited: go local
-  $limited = 0
-  for ($try = 0; $try -lt (2 * $keys.Count); $try++) {
-    $tg = Get-Date; $key = $keys[$script:geminiKeyIdx % $keys.Count]
+  for ($try = 0; $try -lt 2; $try++) {
+    $tg = Get-Date
     try {
       $r = Invoke-RestMethod "https://generativelanguage.googleapis.com/v1beta/models/$($cfg.geminiModel):generateContent" -Method Post `
         -Headers @{ 'x-goog-api-key' = $key } -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json' -TimeoutSec 120
@@ -514,10 +513,8 @@ function Invoke-Gemini([string]$prompt, [switch]$Json) {
       return $txt
     } catch {
       if ([string]$_.Exception.Message -match '429') {
-        $limited++
-        if ($keys.Count -gt 1 -and $limited -lt $keys.Count) { $script:geminiKeyIdx++; Write-Log "Gemini key $(($script:geminiKeyIdx - 1) % $keys.Count + 1) rate-limited (429); switching to key $($script:geminiKeyIdx % $keys.Count + 1) of $($keys.Count)."; continue }
-        if ($try -lt $keys.Count) { $limited = 0; Start-Sleep 15; continue }
-        $script:geminiCoolUntil = (Get-Date).AddMinutes(10); Write-Log 'Gemini rate-limited (429) on every key; using the local model for 10 min.'
+        if ($try -eq 0) { Start-Sleep 15; continue }
+        $script:geminiCoolUntil = (Get-Date).AddMinutes(10); Write-Log 'Gemini rate-limited (429); using the local model for 10 min.'
       }
       return $null
     }
