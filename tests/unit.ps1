@@ -7,7 +7,8 @@ if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
   'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
-  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty'
+  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty',
+  'Get-RepoConventions', 'Format-ConventionalTitle'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -20,6 +21,12 @@ $cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
 function Get-OwnerType([string]$o) { if ($o -eq 'org') { 'Organization' } else { 'User' } }
 function Get-AgyQuota { [pscustomobject]@{ paused = $false } }
 function Invoke-SmallLlm { '{"match": true}' }
+function Invoke-GhJson {
+  if (($args -join ' ') -match 'pr list .*--state merged') {
+    return @('fix: a', 'feat: b', 'docs: c', 'test: d', 'chore: e', 'fix: sixth' | ForEach-Object { [pscustomobject]@{ title = $_ } })
+  }
+  return $null
+}
 
 $script:fails = 0
 function Assert([string]$name, [bool]$ok, [string]$detail = '') { if ($ok) { Write-Host "PASS $name" } else { Write-Host "FAIL $name $detail"; $script:fails++ } }
@@ -223,10 +230,59 @@ try {
   $df = @(Get-DirtyFiles $gr)
   Assert 'dirty files: only real changes count, not setup artefacts or the result file' ($df.Count -eq 1 -and $df[0] -match 'a\.txt') ($df -join '|')
 
+  # --- repo conventions sniffer ---
+  $cr = Join-Path $Bot 'convrepo'; New-Item -ItemType Directory -Force (Join-Path $cr '.changeset'), (Join-Path $cr 'changelog.d'), (Join-Path $cr 'src') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $cr 'CONTRIBUTING.md'), 'Please open PRs against the `develop` branch.', $utf8)
+  [IO.File]::WriteAllText((Join-Path $cr 'pyproject.toml'), "[tool.towncrier]`ndirectory = `"changelog.d`"`n", $utf8)
+  [IO.File]::WriteAllText((Join-Path $cr 'CHANGELOG.md'), "# Changelog`n## [Unreleased]`n- note`n", $utf8)
+  [IO.File]::WriteAllText((Join-Path $cr 'src\a.test.js'), 'test()', $utf8)
+  [IO.File]::WriteAllText((Join-Path $cr 'src\b.test.ts'), 'test()', $utf8)
+  [IO.File]::WriteAllText((Join-Path $cr 'src\c.spec.js'), 'spec()', $utf8)
+  [IO.File]::WriteAllText((Join-Path $cr 'src\test_d.py'), 'def test_d(): pass', $utf8)
+  $ErrorActionPreference = 'Continue'
+  & git -C $cr init -q 2>$null; & git -C $cr config user.email t@t; & git -C $cr config user.name t
+  & git -C $cr add -A
+  & git -C $cr commit -qm 'feat(core): add widget' -m 'Signed-off-by: Alice <a@example.com>' 2>$null
+  & git -C $cr branch -q -M main 2>$null; & git -C $cr update-ref refs/remotes/origin/main HEAD; & git -C $cr symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  & git -C $cr commit --allow-empty -qm 'fix: handle null' -m 'Signed-off-by: Bob <b@example.com>' 2>$null
+  & git -C $cr commit --allow-empty -qm 'refactor!: drop legacy api' 2>$null
+  & git -C $cr commit --allow-empty -qm 'Update README' 2>$null
+  $ErrorActionPreference = 'Stop'
+  $card = Get-RepoConventions $cr 'org/demo'
+  $clines = @($card -split "`n")
+  Assert 'conventions: at most 10 lines' ($clines.Count -le 10) "lines=$($clines.Count)"
+  Assert 'conventions: detects default branch and non-default target branch' ($card -match 'Default branch: main; CONTRIBUTING targets non-default branch: develop') $clines[0]
+  Assert 'conventions: counts conventional commits (3/4 = 75%)' ($card -match 'Conventional Commits: 3/4 \(75%\) - follow style') $card
+  Assert 'conventions: detects DCO Signed-off-by' ($card -match 'DCO: Signed-off-by in 2/4 recent commit\(s\)') $card
+  Assert 'conventions: detects changeset, towncrier and Unreleased changelog' ($card -match '\.changeset/' -and $card -match 'changelog\.d/' -and $card -match '\[tool\.towncrier\]' -and $card -match 'CHANGELOG\.md \(Unreleased\)') $card
+  Assert 'conventions: counts test file naming' ($card -match 'Tests: \*\.test\.\* \(2\)') $card
+  Assert 'conventions: includes merged PR titles up to 5 (total <= 10 lines)' ($card -match 'Recent PR: fix: a' -and $card -match 'Recent PR: chore: e' -and $card -notmatch 'sixth') $card
+  $cardDev = Get-RepoConventions $cr 'org/demo' 'develop'
+  Assert 'conventions: same target branch as default is not flagged' ($cardDev -match 'Default branch: develop$' -or $cardDev -match '(?m)^Default branch: develop\r?$') ($cardDev -split "`n")[0]
+  [IO.File]::WriteAllText((Join-Path $cr 'CONTRIBUTING.md'), 'We develop features locally and explain the next step for canary builds.', $utf8)
+  $cardProse = Get-RepoConventions $cr 'org/demo' 'main'
+  Assert 'conventions: prose words develop/next/canary are not flagged' ($cardProse -notmatch 'non-default branch') ($cardProse -split "`n")[0]
+  $cr2 = Join-Path $Bot 'convplain'; New-Item -ItemType Directory -Force (Join-Path $cr2 'newsfragments') | Out-Null
+  $ErrorActionPreference = 'Continue'
+  & git -C $cr2 init -q 2>$null; & git -C $cr2 config user.email t@t; & git -C $cr2 config user.name t
+  [IO.File]::WriteAllText((Join-Path $cr2 'newsfragments\1.bugfix'), 'x', $utf8); & git -C $cr2 add -A
+  & git -C $cr2 commit -qm 'Initial commit' 2>$null; & git -C $cr2 branch -q -M main 2>$null
+  & git -C $cr2 commit --allow-empty -qm 'Another plain commit' 2>$null
+  & git -C $cr2 commit --allow-empty -qm 'fix: one conventional commit' 2>$null
+  $ErrorActionPreference = 'Stop'
+  $card2 = Get-RepoConventions $cr2 ''
+  Assert 'conventions: plain repo reports no DCO, towncrier newsfragments, and 1/3 conventional' ($card2 -match 'Conventional Commits: 1/3 \(33%\)' -and $card2 -match 'DCO: no Signed-off-by' -and $card2 -match 'newsfragments/' -and $card2 -match 'Recent merged PRs: none') $card2
+  Assert 'title: prefixes conventional repo PR title' ((Format-ConventionalTitle 'Fix crash on empty list (#12)' $card) -eq 'fix: crash on empty list (#12)')
+  Assert 'title: keeps already conventional title' ((Format-ConventionalTitle 'fix(cli): keep me' $card) -eq 'fix(cli): keep me')
+  Assert 'title: uses feat for Add title and docs for typo' (((Format-ConventionalTitle 'Add retry flag' $card) -eq 'feat: add retry flag') -and ((Format-ConventionalTitle 'Spelling fixes' $card 'typo') -eq 'docs: spelling fixes'))
+  Assert 'title: leaves non-conventional repo title unchanged' ((Format-ConventionalTitle 'Fix crash on empty list (#12)' $card2) -eq 'Fix crash on empty list (#12)')
+
   # --- templates ---
   foreach ($t in 'LOCAL_CODER.md', 'REVIEW_BATCH.md', 'CI_FIX.md', 'SELF_CODER.md', 'SELF_REVIEW.md') {
     if (Test-Path (Join-Path $Bot $t)) { $x = Expand-Template $t @{ ISSUE = 1 }; Assert "template $t loads" ($x.Length -gt 100) }
   }
+  Assert 'template LOCAL_CODER.md injects CONVENTIONS' ((Expand-Template 'LOCAL_CODER.md' @{ CONVENTIONS = 'MARKER_CARD' }) -match 'MARKER_CARD')
+  Assert 'template REVIEW_BATCH.md injects CONVENTIONS' ((Expand-Template 'REVIEW_BATCH.md' @{ CONVENTIONS = 'MARKER_CARD' }) -match 'MARKER_CARD')
   # --- pools ---
   Save-Pool 'pending' @([pscustomobject]@{ repo = 'a/b'; issue = 1 }, [pscustomobject]@{ repo = 'c/d'; issue = 2 })
   Assert 'pool round-trips two items' (@(Read-Pool 'pending').Count -eq 2)
