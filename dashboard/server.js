@@ -24,7 +24,7 @@ async function cached(key, ttlMs, fn) {
 
 const task = () => cached('task', 30000, async () => {
   const out = await run('powershell.exe', ['-NoProfile', '-Command',
-    "$i=Get-ScheduledTaskInfo ClaudeOssBot; $t=Get-ScheduledTask ClaudeOssBot; @{state=[string]$t.State; last=$i.LastRunTime.ToString('o'); next=$i.NextRunTime.ToString('o'); result=$i.LastTaskResult} | ConvertTo-Json"]);
+    "$i=Get-ScheduledTaskInfo ClaudeOssBot; $t=Get-ScheduledTask ClaudeOssBot; $r=@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -match 'run\\.ps1' -and $_.CommandLine -notmatch '-Prefetch|-DryRun' }).Count; @{state=$(if ($r) { 'Running' } else { [string]$t.State }); last=$i.LastRunTime.ToString('o'); next=$i.NextRunTime.ToString('o'); result=$i.LastTaskResult} | ConvertTo-Json"]);
   return out ? JSON.parse(out) : null;
 });
 const gpu = () => cached('gpu', 5000, async () => {
@@ -111,7 +111,7 @@ function pipeline() {
   const gem = [...lines].reverse().find(l => /Gemini rate-limited/.test(l));
   const coders = {};
   for (const l of read(path.join(BOT, 'ledger.jsonl'), '').split(/\r?\n/)) {
-    try { const e = JSON.parse(l); if (e.ev !== 'coder') continue; const c = coders[e.model] ||= { tries: 0, ok: 0, seconds: 0 }; c.tries++; if (e.ok) c.ok++; c.seconds += e.seconds || 0; } catch { }
+    try { const e = JSON.parse(l); if (e.ev !== 'coder' || e.source === 'replay') continue; const c = coders[e.model] ||= { tries: 0, ok: 0, seconds: 0 }; c.tries++; if (e.ok) c.ok++; c.seconds += e.seconds || 0; } catch { }
   }
   const pool = n => { const v = json(path.join(BOT, n + '.json'), []); return (Array.isArray(v) ? v : [v]).filter(Boolean).map(x => ({ repo: x.repo, issue: x.issue, title: x.title, model: x.model, at: x.at })); };
   let reviewsHour = 0;

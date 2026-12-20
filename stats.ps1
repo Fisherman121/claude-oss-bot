@@ -3,7 +3,7 @@ param([int]$Days = 7)
 $Bot = $PSScriptRoot
 $cut = (Get-Date).AddDays(-$Days)
 $ev = @(Get-Content (Join-Path $Bot 'ledger.jsonl') -ErrorAction SilentlyContinue | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } |
-    Where-Object { $_ -and [datetime]$_.at -gt $cut })
+    Where-Object { $_ -and [datetime]$_.at -gt $cut -and [string]$_.source -ne 'replay' })   # replay-benchmark rows are not production
 $st = Get-Content (Join-Path $Bot 'state.json') -Raw | ConvertFrom-Json
 
 "=== Last $Days days ==="
@@ -26,5 +26,5 @@ $ev | ? ev -eq 'review' | Group-Object kind | ForEach-Object { "  {0,-12} ready=
   $g = $_.Group
   "  {0,-12} total={1,3}  open={2,3}  merged={3,3}  closed={4,3}" -f $_.Name, $g.Count, @($g | ? state -eq 'OPEN').Count, @($g | ? state -eq 'MERGED').Count, @($g | ? state -eq 'CLOSED').Count
 }
-$closed = @($st.prs | ? { $_.state -in 'MERGED', 'CLOSED' })
+$closed = @($st.prs | ? { $_.state -eq 'MERGED' -or ($_.state -eq 'CLOSED' -and -not $_.selfClosed) })   # the bot's own stale-closes are not maintainer decisions
 if ($closed.Count) { "Merge rate of decided PRs: {0:P0} ({1}/{2})" -f (@($closed | ? state -eq 'MERGED').Count / $closed.Count), @($closed | ? state -eq 'MERGED').Count, $closed.Count }
