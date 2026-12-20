@@ -240,6 +240,23 @@ try {
   Assert 'publish mode unset is not held' (-not (Test-PublishHold))
   $cfg | Add-Member -Force publishMode 'hold'
   Assert 'publish mode hold is held' (Test-PublishHold)
+
+  # --- proactive linter findings (run.ps1) ---
+  # PS 5.1 unrolls an if-expression whose single branch is an array into one
+  # [PSCustomObject], whose .Count is $null, so a 1-finding repo was skipped.
+  # Wrapping the whole conditional in @( ... ) keeps a 1-element array either way.
+  $f = @(if ($lint) { $lint.finds })
+  $lint = [pscustomobject]@{ tool = 'ruff'; finds = @([pscustomobject]@{ file = 'a.py'; line = 3; code = 'E501'; msg = 'line too long' }) }
+  $finds = @(if ($lint) { $lint.finds })
+  Assert 'proactive: one finding stays a 1-element array' ($finds.Count -eq 1) "count=$($finds.Count)"
+  $lint.finds = @(
+      [pscustomobject]@{ file = 'a.py'; line = 3; code = 'E501'; msg = 'line too long' },
+      [pscustomobject]@{ file = 'b.py'; line = 4; code = 'E129'; msg = 'missing blank line' })
+  $finds = @(if ($lint) { $lint.finds })
+  Assert 'proactive: several findings stay a multi-element array' ($finds.Count -eq 2) "count=$($finds.Count)"
+  $lint = $null
+  $finds = @(if ($lint) { $lint.finds })
+  Assert 'proactive: no findings is an empty array' ($finds.Count -eq 0) "count=$($finds.Count)"
 } catch { Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $script:fails++ }
 finally { Set-Location $env:TEMP; Remove-Item -Recurse -Force $Bot -ErrorAction SilentlyContinue }
 Write-Host "unit tests: $script:fails failure(s)"

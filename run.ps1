@@ -1803,7 +1803,7 @@ try {
       $ErrorActionPreference = 'Stop'
       $state.attemptedIssues = @($state.attemptedIssues) + "$r#proactive"; Save-State $state
       $lint = Get-LintFindings $plang $path (Join-Path $RunDir "lint-$repoName")
-      $finds = if ($lint) { @($lint.finds) } else { @() }
+      $finds = @(if ($lint) { $lint.finds })
       $tool = if ($lint) { $lint.tool } else { 'n/a' }
       if ($finds.Count -lt 1 -or $finds.Count -gt [int]$cfg.proactiveMaxFindings) {
         Write-Log "Proactive: $r ($tool) -> $($finds.Count) findings (want 1-$($cfg.proactiveMaxFindings)); skip."
