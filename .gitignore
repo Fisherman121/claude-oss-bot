@@ -14,6 +14,7 @@ work/
 selfwork/
 backups/
 bench/run-*/
+bench/replay/
 
 # local tool settings
 .claude/settings.local.json
@@ -36,3 +37,7 @@ pending.json
 ready.json
 ntfy.topic
 velocity-cache.json
+
+# atomic-write backups of runtime state
+*.json.bak
+*.json.tmp

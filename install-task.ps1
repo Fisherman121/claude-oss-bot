@@ -1,6 +1,6 @@
 ﻿# Registers the "ClaudeOssBot" scheduled task.
-# Fires at each IST window start (19:00, 00:00, 05:00, 10:00, 15:00) plus a retry 2 h later.
-# The retry only does work if the first attempt errored or the PC was off; run.ps1 enforces 1 PR/window.
+# Fires hourly at :00 (continuous mode chains runs that made progress); caps live in config.json.
+# Also registers the prefetch, dashboard and self-work tasks; uninstall.ps1 removes all of them.
 $ErrorActionPreference = 'Stop'
 $bot = $PSScriptRoot
 $taskName = 'ClaudeOssBot'
@@ -24,10 +24,19 @@ $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances 
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Settings $settings -Principal $principal `
-  -Description 'Claude OSS contribution bot: at most one vetted PR per 2-hour IST window. See C:\Users\admin\claude-oss-bot\README.md' -Force | Out-Null
+  -Description "Claude OSS contribution bot (hourly). See $bot\README.md" -Force | Out-Null
 
 $t = Get-ScheduledTask -TaskName $taskName
 "Registered '$taskName' (state: $($t.State)). Next run: $((Get-ScheduledTaskInfo -TaskName $taskName).NextRunTime)"
+
+# Prefetch at :35 each hour: a dry run (discovery + triage, no coding, no PR) so the :00 run starts from a warm queue.
+$pAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" `
+  -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$bot\run.ps1`" -Prefetch" -WorkingDirectory $bot
+$pTriggers = 0..23 | ForEach-Object { New-ScheduledTaskTrigger -Daily -At ('{0:00}:35' -f $_) }
+$pSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'ClaudeOssBotPrefetch' -Action $pAction -Trigger $pTriggers -Settings $pSettings -Principal $principal `
+  -Description 'OSS bot prefetch: discovery and triage at :35 (dry run)' -Force | Out-Null
+"Registered 'ClaudeOssBotPrefetch' (hourly at :35)."
 
 
 # Dashboard (http://localhost:7777): starts at logon; a 5-minute trigger restarts it if it ever stops.
@@ -53,3 +62,11 @@ $mAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" `
 Register-ScheduledTask -TaskName 'ClaudeOssBotSelfMerge' -Action $mAction -Trigger (New-ScheduledTaskTrigger -Daily -At '08:30') -Settings $sSettings -Principal $principal `
   -Description 'OSS bot self-work: Claude merges the Helium-approved PRs each morning' -Force | Out-Null
 "Registered 'ClaudeOssBotSelfWork' (on demand) and 'ClaudeOssBotSelfMerge' (daily 08:30)."
+
+# Morning digest: sends one short ntfy summary and updates the dashboard card daily at 08:45.
+$digAction = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" `
+  -Argument "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$bot\digest.ps1`"" -WorkingDirectory $bot
+$digSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'ClaudeOssBotDigest' -Action $digAction -Trigger (New-ScheduledTaskTrigger -Daily -At '08:45') -Settings $digSettings -Principal $principal `
+  -Description 'OSS bot morning digest: ntfy summary and dashboard card daily at 08:45' -Force | Out-Null
+"Registered 'ClaudeOssBotDigest' (daily 08:45)."

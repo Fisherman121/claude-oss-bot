@@ -6,8 +6,10 @@
 #   -Morning    one short Claude pass over the PRs Helium approved: merges the good ones (branches are kept),
 #               comments on the rest, syncs the live folder and rebuilds the dashboard if it changed.
 #   -Issue N    only that issue (ignores selfMaxTasks).
+#   -Audit      first hunt for bugs in one area of the code (areas rotate), file them as self-work issues, then fix them.
+#               A normal run that empties the backlog starts an audit run by itself (selfAuditWhenIdle, selfAuditPerDay).
 # Started from the dashboard ("Work on the bot"), by the ClaudeOssBotSelfWork / ClaudeOssBotSelfMerge tasks, or from chat.
-param([switch]$Morning, [int]$Issue = 0, [int]$Max = 0)
+param([switch]$Morning, [int]$Issue = 0, [int]$Max = 0, [switch]$Audit, [int]$WaitMinutes = 0)
 $ErrorActionPreference = 'Stop'
 $Bot = $PSScriptRoot
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -17,6 +19,9 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [En
 $env:GH_PROMPT_DISABLED = '1'
 $env:GIT_TERMINAL_PROMPT = '0'
 $cfg = Get-Content (Join-Path $Bot 'config.json') -Raw | ConvertFrom-Json
+# temporary boost (config selfAuditBoost {until, maxIssues, perDay}): bigger bug hunts until the given time
+if ($cfg.selfAuditBoost -and (Get-Date) -lt [datetime]::Parse([string]$cfg.selfAuditBoost.until)) {
+  $cfg.selfAuditMaxIssues = [int]$cfg.selfAuditBoost.maxIssues; $cfg.selfAuditPerDay = [int]$cfg.selfAuditBoost.perDay }
 $LogDir = Join-Path $Bot 'logs'; $WorkDir = Join-Path $Bot 'work'; $RunsDir = Join-Path $Bot 'runs'; $SelfDir = Join-Path $Bot 'selfwork'
 $StateFile = Join-Path $Bot 'state.json'
 foreach ($d in $LogDir, $WorkDir, $RunsDir, $SelfDir) { if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null } }
@@ -70,11 +75,52 @@ function Test-Contract([string]$path, [string]$body) {
   return ($bad -join '; ')
 }
 
+# Bug hunt: one area per audit (rotating), findings become self-work issues with a tight contract. Returns their numbers.
+function Invoke-Audit {
+  $areas = @($cfg.selfAuditAreas); $sf = Join-Path $LogDir 'audit-state.json'
+  $as = if (Test-Path $sf) { Get-Content $sf -Raw | ConvertFrom-Json } else { [pscustomobject]@{ next = 0; runs = @() } }
+  $area = [string]$areas[[int]$as.next % $areas.Count]
+  $q = Get-AgyQuota -Fresh
+  if ($q -and $q.paused) { Set-Phase "bug hunt skipped: $($q.why)"; Write-Log "Self-work: bug hunt skipped ($($q.why))."; return ,@() }
+  Set-Phase "bug hunt: $($cfg.selfAuditor) is auditing $area"
+  $wt = Join-Path $SelfDir 'audit'; Remove-Worktree $wt
+  $null = Invoke-Git $Bot worktree add -q --detach $wt origin/main
+  Copy-Item (Join-Path $LogDir 'bot.log') (Join-Path $wt 'logs-bot.log') -ErrorAction SilentlyContinue
+  $all = @(Invoke-GhJson issue list -R $Repo --state all --limit 300 --json 'number,title,author') | Where-Object { $_ }
+  # public repo: only the owner's own issue titles go into a prompt
+  $known = (@($all | Where-Object { $_.title -match '^Bug' -and [string]$_.author.login -eq $ghUser } | ForEach-Object { "- $($_.title)" }) | Select-Object -First 60) -join "`n"
+  $pf = Join-Path $RunDir 'audit.md'
+  [IO.File]::WriteAllText($pf, ((Expand-Template 'SELF_AUDIT.md' @{ AREA = $area; KNOWN = $(if ($known) { $known } else { '(none yet)' }); MAX = [int]$cfg.selfAuditMaxIssues }) -replace 'logs/bot.log', 'logs-bot.log'), $utf8)
+  $script:liveRole = 'auditor'
+  $null = Invoke-LocalCoder ([string]$cfg.selfAuditor) $pf $wt (Join-Path $RunDir 'audit.json')
+  $script:liveRole = $null
+  $res = $null; $af = Join-Path $wt 'AUDIT.json'; if (Test-Path $af) { try { $res = Get-Content $af -Raw -Encoding UTF8 | ConvertFrom-Json } catch {} }
+  Remove-Worktree $wt
+  $as.next = [int]$as.next + 1; $as.runs = @(@($as.runs) + @((Get-Ist).ToString('s')) | Select-Object -Last 20)
+  [IO.File]::WriteAllText($sf, ($as | ConvertTo-Json -Depth 4), $utf8)
+  $new = @()
+  $norm = { param($t) ([string]$t).ToLower() -replace '[^a-z0-9 ]', '' -replace '\s+', ' ' }
+  $have = @($all | ForEach-Object { & $norm ($_.title -replace '^Bug:\s*', '') })
+  foreach ($f in @($res.findings | Where-Object { $_ -and $_.title -and $_.file -and [string]$_.confidence -eq 'high' -and [string]$_.severity -ne 'low' } | Select-Object -First ([int]$cfg.selfAuditMaxIssues))) {
+    $t = "Bug: $($f.title)"; if ($t.Length -gt 120) { $t = $t.Substring(0, 120) }
+    if ($have -contains (& $norm $f.title)) { continue }
+    $allowed = @([string]$f.file) + @($(if ($f.file -like '*.ps1') { 'tests/unit.ps1' })) | Where-Object { $_ }
+    $body = "Found by the bot's bug hunt ($area, $($cfg.selfAuditor), severity $($f.severity)).`n`n**Where:** ``$($f.file)``$(if ($f.line) { " line $($f.line)" })`n`n**Evidence:** $($f.evidence)`n`n**Suggested fix:** $($f.fix)`n`nFirst confirm the bug is real by reading the code. If it is not, change nothing and say so in BOT_RESULT.json. Otherwise fix it minimally; add a unit test when the logic can be tested without the network.`n`nAllowed files: $($allowed -join ', ')`nMax lines: $([int]$cfg.selfAuditMaxLines)"
+    $bf = Join-Path $RunDir "audit-issue-$($new.Count).md"; [IO.File]::WriteAllText($bf, $body, $utf8)
+    $u = Invoke-Gh issue create -R $Repo --title $t --body-file $bf --label 'self-work,found-by-bot,coder:helium'
+    if ($u) { $new += [int](($u -split "`n")[-1] -split '/')[-1]; $have += (& $norm $f.title); Write-Log "Self-work: bug hunt filed $(($u -split "`n")[-1]) $t" }
+  }
+  Add-Ledger @{ ev = 'self_audit'; area = $area; findings = @($res.findings).Count; filed = $new.Count }
+  Set-Phase "bug hunt: $(@($res.findings).Count) finding(s) in $area, $($new.Count) new issue(s) filed"
+  return $new
+}
+
 # one bot at a time: wait for a running OSS run to finish (shared Gemini quota and live view)
 $mutex = New-Object System.Threading.Mutex($false, 'Global\ClaudeOssBot')
 Set-Phase 'waiting for the current bot run to finish'
-$got = $false; try { $got = $mutex.WaitOne(45 * 60000) } catch [System.Threading.AbandonedMutexException] { $got = $true }
-if (-not $got) { $status.active = $false; Set-Phase 'gave up: another bot run held the lock for 45 minutes'; exit 0 }
+if (-not $WaitMinutes) { $WaitMinutes = $(if ($Morning) { 180 } else { 45 }) }
+$got = $false; try { $got = $mutex.WaitOne($WaitMinutes * 60000) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+if (-not $got) { $status.active = $false; Set-Phase "gave up: another bot run held the lock for $WaitMinutes minutes"; exit 0 }
 
 try {
   $ghUser = Invoke-Gh api user --jq .login
@@ -82,126 +128,20 @@ try {
   foreach ($l in @(@('self-work', '0e8a16', 'Backlog for the self-work mode'), @('dummy', 'cccccc', 'Trial task; never merged automatically'),
       @('coder:local', 'c5def5', 'Self-work: code with the local model'), @('coder:helium', 'c5def5', 'Self-work: code with Gemini Helium'),
       @('helium-approved', '0e8a16', 'Helium review: approve'), @('helium-changes', 'd93f0b', 'Helium review: changes requested'),
-      @('needs-claude', 'fbca04', 'Touches protected parts: Claude must look closely'), @('claude-held', 'b60205', 'Claude did not merge it'))) {
+      @('found-by-bot', '5319e7', 'Filed by the bug hunt'), @('needs-claude', 'fbca04', 'Touches protected parts: Claude must look closely'), @('claude-held', 'b60205', 'Claude did not merge it'))) {
     $null = Invoke-Gh label create $l[0] --color $l[1] --description $l[2] --force -R $Repo }
   $null = Invoke-Git $Bot fetch -q origin
   $null = Invoke-Git $Bot worktree prune
 
-  if (-not $Morning) {
-    # ---------------- coding ----------------
-    Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }   # last run's worktrees
-    $j = Invoke-GhJson issue list -R $Repo --label self-work --state open --limit 50 --json 'number,title,body,labels'
-    $issues = @($j) | Where-Object { $_ } | Sort-Object number
-    if ($Issue) { $issues = @($issues | Where-Object { $_.number -eq $Issue }) }
-    $openJ = Invoke-GhJson pr list -R $Repo --state open --limit 100 --json 'headRefName'
-    $openHeads = @(@($openJ) | ForEach-Object { [string]$_.headRefName })
-    $issues = @($issues | Where-Object { $openHeads -notcontains "self/issue-$($_.number)" })
-    $limit = if ($Issue) { 1 } elseif ($Max) { $Max } else { [int]$cfg.selfMaxTasks }
-    $issues = @($issues | Select-Object -First $limit)
-    foreach ($iss in $issues) {
-      $labels = @($iss.labels | ForEach-Object { [string]$_.name })
-      $coder = if ($labels -contains 'coder:local') { [string]$cfg.selfLocalCoder } else { [string]$cfg.selfCoder }
-      $status.tasks += [ordered]@{ issue = $iss.number; title = [string]$iss.title; coder = $coder; dummy = ($labels -contains 'dummy'); state = 'queued' }
-    }
-    Save-Status
-    if (-not $issues.Count) { Set-Phase 'nothing to do: no open self-work issues without a PR' }
-
-    $i = 0
-    foreach ($iss in $issues) {
-      $t = $status.tasks[$i]; $i++
-      $n = [int]$iss.number; $branch = "self/issue-$n"; $wt = Join-Path $SelfDir "issue-$n"; $coder = [string]$t.coder
-      if ($coder -like 'agy:*' -or [string]$cfg.selfReviewer -like 'agy:*') {
-        $q = Get-AgyQuota -Fresh
-        if ($q -and $q.paused -and [string]$q.why -notmatch 'week' -and $q.until -and [datetime]::Parse([string]$q.until) -lt (Get-Date).AddHours([double]$cfg.selfQuotaWaitHours)) {
-          Set-Phase "waiting for the Gemini 5-hour quota to reset ($(([datetime]::Parse([string]$q.until)).ToString('HH:mm')))"
-          Start-Sleep -Seconds ([int]([datetime]::Parse([string]$q.until) - (Get-Date)).TotalSeconds + 120); $q = Get-AgyQuota -Fresh }
-        if ($q -and $q.paused) { Set-Task $t @{ state = 'skipped'; note = "Gemini quota reserve reached: $($q.why)" }; continue } }
-      Set-Phase "#$n $($iss.title): $coder is coding"
-      Set-Task $t @{ state = 'coding'; branch = $branch; startedAt = (Get-Date).ToUniversalTime().ToString('o') }
-      Remove-Worktree $wt
-      $null = Invoke-Git $Bot worktree add -q -B $branch $wt origin/main
-      if (-not (Test-Path (Join-Path $wt 'run.ps1'))) { Set-Task $t @{ state = 'failed'; note = 'could not create a worktree' }; continue }
-
-      $feedback = ''; $pr = $null; $review = $null; $chk = $null; $round = 0; $summary = ''
-      while ($true) {
-        # --- code ---
-        $script:liveRole = 'self-coder'
-        $pf = Join-Path $RunDir "coder-$n-$round.md"
-        [IO.File]::WriteAllText($pf, (Expand-Template 'SELF_CODER.md' @{ ISSUE = $n; TITLE = $iss.title; BODY = $iss.body; BRANCH = $branch; FEEDBACK = $feedback }), $utf8)
-        $head0 = (Invoke-Git $wt rev-parse HEAD).Trim()
-        $null = Invoke-LocalCoder $coder $pf $wt (Join-Path $RunDir "coder-$n-$round.json")
-        $res = $null; $rf = Join-Path $wt 'BOT_RESULT.json'
-        if (Test-Path $rf) { try { $res = Get-Content $rf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}; Remove-Item $rf -Force }
-        if ($res.summary) { $summary = [string]$res.summary }
-        if ((Invoke-Git $wt status --porcelain).Trim()) {   # small models often forget to commit
-          $null = Invoke-Git $wt add -A; $null = Invoke-Git $wt commit -q -m "$(if ($round) { 'fix: address review' } else { "feat: $($iss.title)" }) (#$n)" }
-        $newC = [int](Invoke-Git $wt rev-list --count "$head0..HEAD").Trim()
-        if ($newC -eq 0) { Set-Task $t @{ state = $(if ($pr) { 'reviewed' } else { 'failed' }); note = 'the coder made no changes' }; break }
-
-        # --- verify (the bot runs the checks itself; the coder's word is not enough) ---
-        Set-Task $t @{ state = 'checking' }; Set-Phase "#${n}: running tests/check.ps1"
-        $chk = Invoke-Checks $wt
-        $viol = Test-Contract $wt ([string]$iss.body)
-        if ($viol) { $chk = [pscustomobject]@{ ok = $false; text = "TASK CONTRACT VIOLATED: $viol`n`n$($chk.text)" } }
-        Set-Task $t @{ checks = $(if ($chk.ok) { 'pass' } else { 'fail' }) }
-
-        # --- push + PR ---
-        $null = Invoke-Git $wt push -q -f -u origin $branch
-        $title = (Invoke-Git $wt log --reverse --format=%s origin/main..HEAD) -split "`n" | Select-Object -First 1
-        $prot = Test-Protected $wt 'origin/main...HEAD'
-        if (-not $pr) {
-          $bf = Join-Path $RunDir "pr-$n.md"
-          $body = "Closes #$n`n`n$(if ($summary) { $summary } else { [string]$iss.title })`n`n- **Coder:** $coder`n- **Checks** (``tests/check.ps1``, run by the bot): $(if ($chk.ok) { 'pass' } else { '**fail**' })$(if ($prot) { "`n- **Protected:** $prot" })`n`n<details><summary>Check output</summary>`n`n``````n$(Get-Tail $chk.text 40)`n```````n</details>`n`n---`n<sub>Opened by the bot's self-work mode. Helium reviews it below; Claude decides about merging in the morning.</sub>"
-          [IO.File]::WriteAllText($bf, $body, $utf8)
-          $lbl = @('self-work') + @($(if ($t.dummy) { 'dummy' })) + @($(if ($prot) { 'needs-claude' })) | Where-Object { $_ }
-          $url = Invoke-Gh pr create -R $Repo --base main --head $branch --title $title --body-file $bf --label ($lbl -join ',')
-          if (-not $url) { Set-Task $t @{ state = 'failed'; note = 'gh pr create failed' }; break }
-          $pr = ($url -split "`n")[-1].Trim()
-          Set-Task $t @{ pr = $pr; title = $title }
-          Write-Log "Self-work: opened $pr"
-        } elseif ($prot) { $null = Invoke-Gh pr edit $pr --add-label needs-claude }
-
-        # --- review (Helium, fresh session, read-only) ---
-        Set-Task $t @{ state = 'reviewing' }; Set-Phase "#${n}: $($cfg.selfReviewer) is reviewing $pr"
-        $script:liveRole = 'self-reviewer'
-        $diff = Invoke-Git $wt diff origin/main...HEAD
-        if ($diff.Length -gt 40000) { $diff = $diff.Substring(0, 40000) + "`n... (diff cut at 40k characters; read the files for the rest)" }
-        $rpf = Join-Path $RunDir "review-$n-$round.md"
-        [IO.File]::WriteAllText($rpf, (Expand-Template 'SELF_REVIEW.md' @{ PR = ($pr -split '/')[-1]; ISSUE = $n; TITLE = $iss.title; BODY = $iss.body; CHECKS = (Get-Tail $chk.text 40); DIFF = $diff }), $utf8)
-        $headR = (Invoke-Git $wt rev-parse HEAD).Trim()
-        $null = Invoke-LocalCoder ([string]$cfg.selfReviewer) $rpf $wt (Join-Path $RunDir "review-$n-$round.json")
-        $review = $null; $vf = Join-Path $wt 'REVIEW.json'
-        if (Test-Path $vf) { try { $review = Get-Content $vf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}; Remove-Item $vf -Force }
-        $null = Invoke-Git $wt reset -q --hard $headR; $null = Invoke-Git $wt clean -fdq   # reviewers must not change the branch
-        $verdict = if ($review -and [string]$review.verdict -eq 'approve' -and $chk.ok) { 'approve' } elseif ($review) { 'changes' } else { 'none' }
-        $issuesTxt = @($review.issues | Where-Object { $_ } | ForEach-Object { "- $_" }) -join "`n"
-        $cf = Join-Path $RunDir "review-comment-$n-$round.md"
-        [IO.File]::WriteAllText($cf, "**Helium review$(if ($round) { " (round $($round + 1))" }): $(if ($verdict -eq 'approve') { 'approve' } elseif ($verdict -eq 'changes') { 'changes requested' } else { 'no verdict' })**$(if ($review.risk) { " · risk $($review.risk)" }) · checks $(if ($chk.ok) { 'pass' } else { 'fail' })`n`n$([string]$review.summary)`n`n$issuesTxt$(if ($prot) { "`n`n:warning: $prot" })", $utf8)
-        $null = Invoke-Gh pr comment $pr --body-file $cf
-        Add-Ledger @{ ev = 'self_task'; issue = $n; pr = $pr; coder = $coder; reviewer = [string]$cfg.selfReviewer; round = $round; checks = [bool]$chk.ok; verdict = $verdict; risk = [string]$review.risk; q5h = $script:agyCost['5h']; qWeek = $script:agyCost['weekly'] }
-        Set-Task $t @{ verdict = $verdict; risk = [string]$review.risk; review = [string]$review.summary; round = $round; protected = $prot }
-
-        if ($verdict -eq 'approve' -or $round -ge [int]$cfg.selfFixRounds) { break }
-        $round++
-        $feedback = "## Feedback on your previous attempt (fix this, keep what was right)`n$(if (-not $chk.ok) { "The checks FAILED:`n``````n$(Get-Tail $chk.text 30)`n``````n" })$(if ($review) { "Reviewer: $($review.summary)`n$issuesTxt" })"
-        Set-Task $t @{ state = 'fixing' }; Set-Phase "#${n}: $coder is addressing the review"
-      }
-      $lab = if ($status.tasks[$i - 1].verdict -eq 'approve') { 'helium-approved' } else { 'helium-changes' }
-      if ($pr) { $null = Invoke-Gh pr edit $pr --add-label $lab --remove-label $(if ($lab -eq 'helium-approved') { 'helium-changes' } else { 'helium-approved' }) }
-      if ($t.state -notin @('failed', 'skipped')) { Set-Task $t @{ state = 'done' } }
-    }
-    $done = @($status.tasks | Where-Object { $_.pr })
-    $ok = @($done | Where-Object { $_.verdict -eq 'approve' })
-    Set-Phase "finished: $($done.Count) PR(s), $($ok.Count) approved by Helium"
-    if ($done.Count) { Send-Alert 'Self-work finished' "$($done.Count) PR(s) on the bot itself, $($ok.Count) approved by Helium. Claude looks at them in the morning." "https://github.com/$Repo/pulls" 'low' 'hammer_and_wrench' }
-  } else {
-    # ---------------- morning: Claude decides what to merge ----------------
-    Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }
-    if (-not (Test-ClaudeAvailable)) { $status.active = $false; Set-Phase 'Claude plan limit reached; merge pass postponed'; exit 0 }
-    $j = Invoke-GhJson pr list -R $Repo --state open --label self-work --limit 30 --json 'number,title,body,labels,headRefName,url'
-    $cands = @(@($j) | Where-Object { $_ -and (@($_.labels.name) -contains 'helium-approved') -and (@($_.labels.name) -notcontains 'dummy') -and (@($_.labels.name) -notcontains 'claude-held') } | Sort-Object number)
+  # Claude's merge pass over Helium-approved self/issue-N PRs. Dot-sourced: from -Morning, and (config selfMergeImmediately,
+  # owner 2026-12-20) right after each PR Helium approves in a work run, so approved work is not left for the morning batch.
+  $mergePass = {
+    if (-not (Test-ClaudeAvailable)) { Set-Phase 'Claude plan limit reached; merge pass postponed'; return }
+    $j = Invoke-GhJson pr list -R $Repo --state open --label self-work --limit 30 --json 'number,title,body,labels,headRefName,url,author,isCrossRepository'
+    # public repo: only the bot's own self/issue-N branches in this repo, opened from the owner's account
+    $cands = @(@($j) | Where-Object { $_ -and [string]$_.author.login -eq $ghUser -and -not $_.isCrossRepository -and [string]$_.headRefName -like 'self/issue-*' -and (@($_.labels.name) -contains 'helium-approved') -and (@($_.labels.name) -notcontains 'dummy') -and (@($_.labels.name) -notcontains 'claude-held') } | Sort-Object number)
     $cands = @($cands | Select-Object -First ([int]$cfg.selfMergeMax))
-    if (-not $cands.Count) { $status.active = $false; Set-Phase 'morning: no Helium-approved self-work PRs to look at'; exit 0 }
+    if (-not $cands.Count) { Set-Phase 'morning: no Helium-approved self-work PRs to look at'; return }
     $sections = @(); $byNum = @{}
     foreach ($p in $cands) {
       $num = [int]$p.number; $wt = Join-Path $SelfDir "merge-$num"
@@ -278,6 +218,161 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
       Send-Alert 'Self-work: morning merge' "Merged $($merged.Count) PR(s) to the bot, held $($held.Count)." "https://github.com/$Repo/pulls" 'low' 'white_check_mark'
     }
   }
+  if (-not $Morning) {
+    # ---------------- coding ----------------
+    Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }   # last run's worktrees
+    $auditIssues = @(); if ($Audit) { $auditIssues = @(Invoke-Audit) }
+    $j = Invoke-GhJson issue list -R $Repo --label self-work --state open --limit 50 --json 'number,title,body,labels,author'
+    # public repo: only issues the owner (or this bot, same account) wrote are ever worked on
+    $issues = @($j) | Where-Object { $_ -and [string]$_.author.login -eq $ghUser } | Sort-Object number
+    if ($Issue) { $issues = @($issues | Where-Object { $_.number -eq $Issue }) }
+    if ($Audit) { $issues = @($issues | Where-Object { $auditIssues -contains [int]$_.number }) }
+    $openJ = Invoke-GhJson pr list -R $Repo --state open --limit 100 --json 'headRefName'
+    $openHeads = @(@($openJ) | ForEach-Object { [string]$_.headRefName })
+    $issues = @($issues | Where-Object { $openHeads -notcontains "self/issue-$($_.number)" })
+    # issues whose task failed (no PR) in the last 24 h are skipped, so a loop over the backlog (selfLoopUntilEmpty) always ends
+    $skipF = Join-Path $LogDir 'self-skip.json'; $skip = @{}
+    if (Test-Path $skipF) { try { (Get-Content $skipF -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { if ([datetime]::Parse([string]$_.Value) -gt (Get-Date).AddHours(-24)) { $skip[$_.Name] = [string]$_.Value } } } catch {} }
+    if (-not $Issue) { $issues = @($issues | Where-Object { -not $skip.ContainsKey([string]$_.number) }) }
+    $remaining = $issues.Count
+    $limit = if ($Issue) { 1 } elseif ($Audit) { [int]$cfg.selfAuditMaxIssues } elseif ($Max) { $Max } else { [int]$cfg.selfMaxTasks }
+    $issues = @($issues | Select-Object -First $limit)
+    foreach ($iss in $issues) {
+      $labels = @($iss.labels | ForEach-Object { [string]$_.name })
+      $coder = if ($labels -contains 'coder:local') { [string]$cfg.selfLocalCoder } else { [string]$cfg.selfCoder }
+      $status.tasks += [ordered]@{ issue = $iss.number; title = [string]$iss.title; coder = $coder; dummy = ($labels -contains 'dummy'); state = 'queued' }
+    }
+    Save-Status
+    if (-not $issues.Count) { Set-Phase 'nothing to do: no open self-work issues without a PR' }
+
+    $i = 0
+    foreach ($iss in $issues) {
+      $t = $status.tasks[$i]; $i++
+      $n = [int]$iss.number; $branch = "self/issue-$n"; $wt = Join-Path $SelfDir "issue-$n"; $coder = [string]$t.coder
+      if ($coder -like 'agy:*' -or [string]$cfg.selfReviewer -like 'agy:*') {
+        $q = Get-AgyQuota -Fresh
+        if ($q -and $q.paused -and [string]$q.why -notmatch 'week' -and $q.until -and [datetime]::Parse([string]$q.until) -lt (Get-Date).AddHours([double]$cfg.selfQuotaWaitHours)) {
+          Set-Phase "waiting for the Gemini 5-hour quota to reset ($(([datetime]::Parse([string]$q.until)).ToString('HH:mm')))"
+          Start-Sleep -Seconds ([int]([datetime]::Parse([string]$q.until) - (Get-Date)).TotalSeconds + 120); $q = Get-AgyQuota -Fresh }
+        if ($q -and $q.paused) { Set-Task $t @{ state = 'skipped'; note = "Gemini quota reserve reached: $($q.why)" }; continue } }
+      Set-Phase "#$n $($iss.title): $coder is coding"
+      Set-Task $t @{ state = 'coding'; branch = $branch; startedAt = (Get-Date).ToUniversalTime().ToString('o') }
+      Remove-Worktree $wt
+      $null = Invoke-Git $Bot worktree add -q -B $branch $wt origin/main
+      if (-not (Test-Path (Join-Path $wt 'run.ps1'))) { Set-Task $t @{ state = 'failed'; note = 'could not create a worktree' }; continue }
+
+      $feedback = ''; $pr = $null; $review = $null; $chk = $null; $round = 0; $summary = ''; $fellBack = $false
+      while ($true) {
+        # --- code ---
+        $script:liveRole = 'self-coder'
+        $pf = Join-Path $RunDir "coder-$n-$round.md"
+        [IO.File]::WriteAllText($pf, (Expand-Template 'SELF_CODER.md' @{ ISSUE = $n; TITLE = $iss.title; BODY = $iss.body; BRANCH = $branch; FEEDBACK = $feedback }), $utf8)
+        $head0 = (Invoke-Git $wt rev-parse HEAD).Trim()
+        $null = Invoke-LocalCoder $coder $pf $wt (Join-Path $RunDir "coder-$n-$round.json")
+        $res = $null; $rf = Join-Path $wt 'BOT_RESULT.json'
+        if (Test-Path $rf) { try { $res = Get-Content $rf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}; Remove-Item $rf -Force }
+        if ($res.summary) { $summary = [string]$res.summary }
+        if ((Invoke-Git $wt status --porcelain).Trim()) {   # small models often forget to commit
+          $null = Invoke-Git $wt add -A; $null = Invoke-Git $wt commit -q -m "$(if ($round) { 'fix: address review' } else { "feat: $($iss.title)" }) (#$n)" }
+        $newC = [int](Invoke-Git $wt rev-list --count "$head0..HEAD").Trim()
+        # the local coder's first attempt made nothing usable: Helium (selfFallbackCoder) codes it from scratch, once
+        $canFall = (-not $pr -and -not $fellBack -and $cfg.selfFallbackCoder -and $coder -ne [string]$cfg.selfFallbackCoder)
+        if ($newC -gt 0) {
+          # --- verify (the bot runs the checks itself; the coder's word is not enough) ---
+          Set-Task $t @{ state = 'checking' }; Set-Phase "#${n}: running tests/check.ps1"
+          $chk = Invoke-Checks $wt
+          $viol = Test-Contract $wt ([string]$iss.body)
+          if ($viol) { $chk = [pscustomobject]@{ ok = $false; text = "TASK CONTRACT VIOLATED: $viol`n`n$($chk.text)" } }
+          Set-Task $t @{ checks = $(if ($chk.ok) { 'pass' } else { 'fail' }) }
+        }
+        if ($canFall -and ($newC -eq 0 -or -not $chk.ok)) {
+          $qf = Get-AgyQuota -Fresh
+          if (-not ($qf -and $qf.paused)) {
+            Write-Log "Self-work: #$n $coder $(if ($newC) { 'failed the checks' } else { 'made no changes' }); $($cfg.selfFallbackCoder) codes it instead."
+            $null = Invoke-Git $wt reset -q --hard $head0; $null = Invoke-Git $wt clean -qfd
+            $coder = [string]$cfg.selfFallbackCoder; $fellBack = $true; $summary = ''
+            Set-Task $t @{ coder = $coder; state = 'coding' }; Set-Phase "#$n $($iss.title): $coder is coding (fallback)"; continue } }
+        if ($newC -eq 0) { Set-Task $t @{ state = $(if ($pr) { 'reviewed' } else { 'failed' }); note = 'the coder made no changes' }; break }
+
+        # --- push + PR ---
+        $null = Invoke-Git $wt push -q -f -u origin $branch
+        $title = (Invoke-Git $wt log --reverse --format=%s origin/main..HEAD) -split "`n" | Select-Object -First 1
+        $prot = Test-Protected $wt 'origin/main...HEAD'
+        if (-not $pr) {
+          $bf = Join-Path $RunDir "pr-$n.md"
+          $body = "Closes #$n`n`n$(if ($summary) { $summary } else { [string]$iss.title })`n`n- **Coder:** $coder`n- **Checks** (``tests/check.ps1``, run by the bot): $(if ($chk.ok) { 'pass' } else { '**fail**' })$(if ($prot) { "`n- **Protected:** $prot" })`n`n<details><summary>Check output</summary>`n`n``````n$(Get-Tail $chk.text 40)`n```````n</details>`n`n---`n<sub>Opened by the bot's self-work mode. Helium reviews it below; Claude decides about merging in the morning.</sub>"
+          [IO.File]::WriteAllText($bf, $body, $utf8)
+          $lbl = @('self-work') + @($(if ($t.dummy) { 'dummy' })) + @($(if ($prot) { 'needs-claude' })) | Where-Object { $_ }
+          $url = Invoke-Gh pr create -R $Repo --base main --head $branch --title $title --body-file $bf --label ($lbl -join ',')
+          if (-not $url) { Set-Task $t @{ state = 'failed'; note = 'gh pr create failed' }; break }
+          $pr = ($url -split "`n")[-1].Trim()
+          Set-Task $t @{ pr = $pr; title = $title }
+          Write-Log "Self-work: opened $pr"
+        } elseif ($prot) { $null = Invoke-Gh pr edit $pr --add-label needs-claude }
+
+        # --- review (Helium, fresh session, read-only) ---
+        Set-Task $t @{ state = 'reviewing' }; Set-Phase "#${n}: $($cfg.selfReviewer) is reviewing $pr"
+        $script:liveRole = 'self-reviewer'
+        $diff = Invoke-Git $wt diff origin/main...HEAD
+        if ($diff.Length -gt 40000) { $diff = $diff.Substring(0, 40000) + "`n... (diff cut at 40k characters; read the files for the rest)" }
+        $rpf = Join-Path $RunDir "review-$n-$round.md"
+        [IO.File]::WriteAllText($rpf, (Expand-Template 'SELF_REVIEW.md' @{ PR = ($pr -split '/')[-1]; ISSUE = $n; TITLE = $iss.title; BODY = $iss.body; CHECKS = (Get-Tail $chk.text 40); DIFF = $diff }), $utf8)
+        $headR = (Invoke-Git $wt rev-parse HEAD).Trim()
+        $null = Invoke-LocalCoder ([string]$cfg.selfReviewer) $rpf $wt (Join-Path $RunDir "review-$n-$round.json")
+        $review = $null; $vf = Join-Path $wt 'REVIEW.json'
+        if (Test-Path $vf) { try { $review = Get-Content $vf -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}; Remove-Item $vf -Force }
+        $null = Invoke-Git $wt reset -q --hard $headR; $null = Invoke-Git $wt clean -fdq   # reviewers must not change the branch
+        $verdict = if ($review -and [string]$review.verdict -eq 'approve' -and $chk.ok) { 'approve' } elseif ($review) { 'changes' } else { 'none' }
+        $issuesTxt = @($review.issues | Where-Object { $_ } | ForEach-Object { "- $_" }) -join "`n"
+        $cf = Join-Path $RunDir "review-comment-$n-$round.md"
+        [IO.File]::WriteAllText($cf, "**Helium review$(if ($round) { " (round $($round + 1))" }): $(if ($verdict -eq 'approve') { 'approve' } elseif ($verdict -eq 'changes') { 'changes requested' } else { 'no verdict' })**$(if ($review.risk) { " · risk $($review.risk)" }) · checks $(if ($chk.ok) { 'pass' } else { 'fail' })`n`n$([string]$review.summary)`n`n$issuesTxt$(if ($prot) { "`n`n:warning: $prot" })", $utf8)
+        $null = Invoke-Gh pr comment $pr --body-file $cf
+        Add-Ledger @{ ev = 'self_task'; issue = $n; pr = $pr; coder = $coder; reviewer = [string]$cfg.selfReviewer; round = $round; checks = [bool]$chk.ok; verdict = $verdict; risk = [string]$review.risk; q5h = $script:agyCost['5h']; qWeek = $script:agyCost['weekly'] }
+        Set-Task $t @{ verdict = $verdict; risk = [string]$review.risk; review = [string]$review.summary; round = $round; protected = $prot }
+
+        if ($verdict -eq 'approve' -or $round -ge [int]$cfg.selfFixRounds) { break }
+        $round++
+        $feedback = "## Feedback on your previous attempt (fix this, keep what was right)`n$(if (-not $chk.ok) { "The checks FAILED:`n``````n$(Get-Tail $chk.text 30)`n``````n" })$(if ($review) { "Reviewer: $($review.summary)`n$issuesTxt" })"
+        Set-Task $t @{ state = 'fixing' }; Set-Phase "#${n}: $coder is addressing the review"
+      }
+      $lab = if ($status.tasks[$i - 1].verdict -eq 'approve') { 'helium-approved' } else { 'helium-changes' }
+      if ($pr) { $null = Invoke-Gh pr edit $pr --add-label $lab --remove-label $(if ($lab -eq 'helium-approved') { 'helium-changes' } else { 'helium-approved' }) }
+      if ($t.state -notin @('failed', 'skipped')) { Set-Task $t @{ state = 'done' } }
+      if ($pr -and $lab -eq 'helium-approved' -and $cfg.selfMergeImmediately -and -not $t.dummy) { Set-Phase "#${n}: Claude is reviewing the approved PR now"; . $mergePass }
+    }
+    $done = @($status.tasks | Where-Object { $_.pr -and $_.coder })   # merge-pass rows have no coder
+    $ok = @($done | Where-Object { $_.verdict -eq 'approve' })
+    Set-Phase "finished: $($done.Count) PR(s), $($ok.Count) approved by Helium"
+    foreach ($ft in @($status.tasks | Where-Object { $_.coder -and -not $_.pr -and $_.state -eq 'failed' })) { $skip[[string]$ft.issue] = (Get-Date).ToString('o') }
+    [IO.File]::WriteAllText($skipF, ($skip | ConvertTo-Json), $utf8)
+    # loop (config selfLoopUntilEmpty, owner 2026-12-21): the next work run starts while issues without a PR are left. A Gemini-quota
+    # skip stops the loop (the backlog would only spin). Each run removes its issues from the set (PR opened or skipped 24 h), so it ends.
+    $looping = [bool]$cfg.selfLoopUntilEmpty -and -not $Issue -and -not $Audit
+    if ($looping) {
+      $quotaStop = @($status.tasks | Where-Object { $_.coder -and $_.state -eq 'skipped' }).Count -gt 0
+      if ($quotaStop) { Write-Log 'Self-work: loop stopped: Gemini quota reserve reached.'; $script:startOss = $true }
+      elseif ($remaining -gt $issues.Count) {
+        $psx = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+        Start-Process -FilePath "$env:WINDIR\System32\conhost.exe" -ArgumentList "--headless `"$psx`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Bot 'self-work.ps1')`" -WaitMinutes 120" -WorkingDirectory $Bot
+        Write-Log "Self-work: $($remaining - $issues.Count) backlog issue(s) left; the next run starts when this one ends." }
+      else { Write-Log 'Self-work: loop done: no backlog issue without a PR is left.'; $script:startOss = $true }
+    }
+    # backlog empty: hunt for bugs next (a new process that waits for this one to release the lock)
+    $qa = if (-not $Issue -and $cfg.selfAuditWhenIdle) { Get-AgyQuota } else { $null }
+    if (-not $looping -and -not $Issue -and $cfg.selfAuditWhenIdle -and ($Audit -or $remaining -le $limit) -and -not ($qa -and $qa.paused)) {
+      $today = (Get-Ist).ToString('yyyy-MM-dd'); $sf = Join-Path $LogDir 'audit-state.json'
+      $runsToday = 0; if (Test-Path $sf) { $runsToday = @((Get-Content $sf -Raw | ConvertFrom-Json).runs | Where-Object { "$_" -like "$today*" }).Count }
+      if ($runsToday -lt [int]$cfg.selfAuditPerDay) {
+        $psx = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+        Start-Process -FilePath "$env:WINDIR\System32\conhost.exe" -ArgumentList "--headless `"$psx`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Bot 'self-work.ps1')`" -Audit -WaitMinutes 30" -WorkingDirectory $Bot
+        Write-Log 'Self-work: backlog done; a bug hunt starts next.' }
+    }
+    if ($done.Count) { Send-Alert 'Self-work finished' "$($done.Count) PR(s) on the bot itself, $($ok.Count) approved by Helium. $(if ($cfg.selfMergeImmediately) { 'Claude reviewed each approved one right away.' } else { 'Claude looks at them in the morning.' })" "https://github.com/$Repo/pulls" 'low' 'hammer_and_wrench' }
+  } else {
+    # ---------------- morning: Claude decides what to merge ----------------
+    Get-ChildItem $SelfDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Worktree $_.FullName }
+    . $mergePass
+  }
 } catch {
   Write-Log "Self-work ERROR: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
   $status.error = $_.Exception.Message
@@ -286,4 +381,6 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
   $script:liveRole = $null
   $status.active = $false; Save-Status
   $mutex.ReleaseMutex()
+  # the loop is over: start an OSS run now instead of waiting up to an hour for its next scheduled start
+  if ($script:startOss) { try { Start-ScheduledTask -TaskName ClaudeOssBot; Write-Log 'Self-work: OSS run started.' } catch { Write-Log "Self-work: could not start the OSS run: $($_.Exception.Message)" } }
 }

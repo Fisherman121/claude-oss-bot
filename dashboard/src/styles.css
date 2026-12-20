@@ -148,6 +148,12 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .chart svg { width: 100%; height: auto; display: block; }
 .chart .grid-line { stroke: var(--rule); stroke-width: 1; }
 .chart .axis { fill: var(--ink-3); font-size: 11px; font-family: var(--font); }
+.quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+@media (max-width: 900px) { .quota-grid { grid-template-columns: 1fr; } }
+.quota-card { border: 1px solid var(--rule); border-radius: 8px; padding: 12px 14px; background: #fbfaf7; min-width: 0; }
+.quota-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13.5px; margin-bottom: 4px; }
+.quota-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; color: var(--ink-2); margin-bottom: 8px; }
+.quota-claude { font-size: 12.5px; margin: -6px 0 12px; }
 
 /* change log */
 details.changes summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 8px; }
