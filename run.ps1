@@ -181,6 +181,12 @@ function Get-OwnerType([string]$owner) {
   if (-not $script:ownerTypes.ContainsKey($owner)) { $t = Invoke-Gh api "users/$owner" --jq .type; $script:ownerTypes[$owner] = $(if ($t) { ([string]$t).Trim() } else { 'User' }) }
   return $script:ownerTypes[$owner]
 }
+# PRs opened in the last 2 hours (rolling), for the maxPrsPer2h cap
+function Get-RecentPrCount($prs = $null) {
+  if ($null -eq $prs) { $prs = @((Read-State).prs) }
+  $since = (Get-Ist).AddHours(-2)
+  return @($prs | Where-Object { $_.at -and [datetime]::Parse([string]$_.at) -gt $since }).Count
+}
 function Get-PacingBlock([string]$repo, [string[]]$queued = @(), $prs = $null) {
   if ($null -eq $prs) { $prs = @((Read-State).prs) }
   $mine = @($prs | Where-Object { $_.repo -eq $repo })
@@ -1201,6 +1207,7 @@ try {
       $st0 = Read-State; $todayIst = (Get-Ist).ToString('yyyy-MM-dd')
       $openNow = @($st0.prs | Where-Object { $_.state -eq 'OPEN' }).Count; $todayNow = @($st0.prs | Where-Object { ([string]$_.at).StartsWith($todayIst) }).Count
       if ($openNow -ge [int]$cfg.maxOpenBotPRs -or $todayNow -ge [int]$cfg.maxPrsPerDay) { $done = $true }
+      if (-not $done -and $cfg.maxPrsPer2h -and (Get-RecentPrCount @($st0.prs)) -ge [int]$cfg.maxPrsPer2h) { Write-Log "2-hour PR cap reached ($($cfg.maxPrsPer2h)); approved fixes wait for the next slot."; $done = $true }
       if ($done) { $keep += $it; continue }
       $pb = Get-PacingBlock ([string]$it.repo) @() @($st0.prs)
       if ($pb) { Write-Log "Approved fix $($it.repo)#$($it.issue) waits: $pb."; $keep += $it; continue }
@@ -1935,6 +1942,7 @@ try {
   if ($pbNow) { $problems += "pacing: $pbNow" }
   $openNow2 = @($state.prs | Where-Object { $_.state -eq 'OPEN' }).Count; $todayNow2 = @($state.prs | Where-Object { ([string]$_.at).StartsWith((Get-Ist).ToString('yyyy-MM-dd')) }).Count
   if ($openNow2 -ge [int]$cfg.maxOpenBotPRs -or $todayNow2 -ge [int]$cfg.maxPrsPerDay) { $canPublish = $false }
+  if ($cfg.maxPrsPer2h -and (Get-RecentPrCount @($state.prs)) -ge [int]$cfg.maxPrsPer2h) { $canPublish = $false }
 
   if ($problems.Count -gt 0) {
     Write-Log "Validation failed, PR not opened: $($problems -join '; ')"
