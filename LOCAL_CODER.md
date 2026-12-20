@@ -9,6 +9,8 @@ ISSUE #{{ISSUE}} in {{REPO}}: {{TITLE}}
 
 {{PLAN}}
 
+{{HISTORY}}
+
 Steps:
 1. Skim CONTRIBUTING / README only for how to test and the code style. Do not read the whole repo; start from the planner's files if given.
 2. Set up the project: {{SETUP}}
