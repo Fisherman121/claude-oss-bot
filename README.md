@@ -68,8 +68,8 @@ Windows (IST): 19:00â€“00:00, 00:00â€“05:00, 05:00â€“10:00, 10:00
    `Invoke-SmallLlm`) gets repo tree + ripgrep hits -> {feasible, targetFiles, rootCause, editPlan, testCmd}.
    Infeasible issues are skipped without spending coder time. `Invoke-ProjectSetup` installs deps itself
    (venv+pip / npm ci / go mod download / cargo fetch; `setupTimeoutMinutes`).
-3. **Watchdog**: `Wait-CoderProcess` kills a coder with no edits after `noEditAbortMinutes`; qwen capped at
-   `localMaxTurns`; timeouts `localCoderTimeoutMinutes` (qwen) / `agyTimeoutMinutes`; 4 candidates per run.
+3. **Watchdog**: `Wait-CoderProcess` kills a coder with no edits after `noEditAbortMinutes`; the local model (mimo) capped at
+   `localMaxTurns`; timeouts `localCoderTimeoutMinutes` (local) / `agyTimeoutMinutes`; 4 candidates per run.
 4. **Linters for more languages** (`proactiveLanguages`): ruff (Python), `go vet` (Go), `tsc --noEmit` (TypeScript,
    environment-type error codes filtered out). Error classes only, never style.
 5. **Typo mode limits**: `maxTypoPrsPerDay` 2, `typoMinFixes` 2; hits inside code fences/indented code/inline code/
@@ -126,7 +126,7 @@ The backlog is the open issues labelled `self-work` in this repo (add one from t
 
 - **Start:** dashboard → Self-work → *Work on the bot*, or `Start-ScheduledTask ClaudeOssBotSelfWork`
   (or `.\self-work.ps1 [-Issue N] [-Max N]`). It waits for a running OSS run to finish (same lock).
-- **Per issue:** Helium (`selfCoder`) codes on branch `self/issue-N` in `selfwork\issue-N` (a git worktree, never the live
+- **Per issue:** the self coder (`selfCoder`, mimo by default) codes on branch `self/issue-N` in `selfwork\issue-N` (a git worktree, never the live
   folder) → the bot runs `tests\check.ps1` → PR → a fresh Helium session (`selfReviewer`) reviews it and comments →
   one fix round if the checks fail or the review asks for changes. Labels: `helium-approved` / `helium-changes`;
   `needs-claude` when the diff touches protected parts (`selfProtectedPaths`, `selfProtectedRx`).

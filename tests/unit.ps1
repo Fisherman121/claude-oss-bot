@@ -60,7 +60,8 @@ try {
 
   # --- coder order ---
   $o = Get-CoderOrder 'small'
-  Assert 'coder order starts with an agy model' ($o.Count -ge 1 -and $o[0] -like 'agy:*') ($o -join ',')
+  Assert 'coder order starts with the primary coder' ($o.Count -ge 1 -and ($o[0] -eq $cfg.primaryCoder -or @($cfg.coderAbVariants) -contains $o[0])) ($o -join ',')
+  Assert 'coder order keeps an agy fallback after a local primary' ($cfg.primaryCoder -like 'agy:*' -or @($o | Where-Object { $_ -like 'agy:*' }).Count -ge 1) ($o -join ',')
   Assert 'local coders excluded while disabled' (@($o | Where-Object { $_ -notlike 'agy:*' }).Count -eq 0 -or $cfg.localCodersEnabled)
 
   # --- pre-review gate ---
