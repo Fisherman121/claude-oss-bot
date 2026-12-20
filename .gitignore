@@ -37,3 +37,7 @@ pending.json
 ready.json
 ntfy.topic
 velocity-cache.json
+
+# atomic-write backups of runtime state
+*.json.bak
+*.json.tmp
