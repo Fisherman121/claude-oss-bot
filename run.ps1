@@ -75,6 +75,27 @@ function Test-ForkOk([string]$repo, [string]$name) {
   $parent = Invoke-Gh api "repos/$ghUser/$name" --jq .parent.full_name
   return ([string]$parent).Trim() -eq $repo
 }
+# AI-contribution policy, judged per sentence (hard-wrapped lines are joined first). A sentence bans when it names AI
+# and a ban/human-in-the-loop rule; outside dedicated policy files it must also be about contributions, so
+# "LLM responses cannot be cached" or "move the cursor" in a README do not reject the repo.
+function Get-AiPolicy($docs) {
+  $ai = '(?i)(\bAI\b|\bLLMs?\b|chatgpt|copilot|\bclaude\b|\bgemini\b|language models?|machine[- ]generated|(coding|autonomous|AI) agents?|automated (pull requests|PRs|contributions|submissions)|vibe[- ]cod|generated (by|with) (AI|LLMs?|tools?|a model))'
+  $ban = '(?i)(not (be )?(accept|welcome|merged|considered|reviewed)|do not accept|don''t accept|prohibit|\bban(ned)?\b|forbid|not allowed|not permitted|do not (submit|use|open|send)|don''t (submit|use|open|send)|(will|are|get|may) (be )?(closed|rejected|ignored)|close[sd]? (them |it |such PRs )?without|must not|may not|cannot|can not|can''t|should not|\breject|disallow|refrain|\bno (AI|LLM)\b|fully automated|without (a )?human|human (oversight|review|sign[- ]?off|in the loop)|human must|requires? (a )?human|(reviewed|approved|signed)( off)? by (a )?human|must be (written|authored|understood|reviewed) by|zero[- ]tolerance|low[- ]effort)'
+  $noun = '(?i)(pull requests?|\bPRs?\b|contribution|submission|patch|\bcode\b|changes|commits?\b|issues?\b)'
+  $snips = @(); $banned = $false; $why = ''
+  foreach ($d in @($docs)) {
+    $policyDoc = [string]$d.path -match '(?i)(AI_POLICY|AI\.md|AGENTS\.md|CLAUDE\.md|copilot-instructions|CONTRIBUTING)'
+    $flat = ([string]$d.text -replace '\r', '') -split '\n\s*\n|\n(?=\s*([-*+]|\d+\.|#{1,6})\s)'
+    foreach ($para in $flat) {
+      foreach ($s in ((($para -replace '\s*\n\s*', ' ').Trim()) -split '(?<=[.!?])\s+(?=[A-Z`*_"])')) {
+        if ($s -notmatch $ai) { continue }
+        if ($snips.Count -lt 8) { $snips += $s.Substring(0, [Math]::Min(300, $s.Length)) }
+        if ($s -match $ban -and ($policyDoc -or $s -match $noun) -and -not $banned) { $banned = $true; $why = "$($d.path): $($s.Substring(0, [Math]::Min(160, $s.Length)))" }
+      }
+    }
+  }
+  return [pscustomobject]@{ banned = $banned; snips = $snips; why = $why }
+}
 # For gh commands that print their success line to stderr (pr close, pr merge): Invoke-Gh returns '' for those.
 function Invoke-GhOk {
   $ErrorActionPreference = 'Continue'
@@ -713,7 +734,7 @@ function Get-CategoryWeights {
     $x.weight = [math]::Round($a / ($a + $b), 3); $x.draw = [math]::Round((Get-BetaSample $a $b), 3); $w[$cid] = $x.draw }
   if ((Get-Random -Minimum 0.0 -Maximum 1.0) -lt [double]$cfg.categoryExploreShare) {
     $least = @($stats.Keys | Sort-Object { $stats[$_].tried }, { Get-Random })[0]
-    $w[$least] = 1.0; $stats[$least].draw = 1.0; $stats[$least].explore = $true }
+    $w[$least] = [math]::Min(1.0, [double]$w[$least] + 0.4); $stats[$least].draw = $w[$least]; $stats[$least].explore = $true }
   try { [IO.File]::WriteAllText((Join-Path $LogDir 'categories.json'), ($stats | ConvertTo-Json -Depth 4), $utf8) } catch {}
   return $w
 }
@@ -799,6 +820,7 @@ function Invoke-ProjectSetup([string]$lang, [string]$path, [string]$logFile) {
       $npmI = 'npm install --ignore-scripts --no-audit --no-fund --prefer-offline'
       if (Test-Path "$path\package-lock.json") { $cmds += "npm ci --ignore-scripts --no-audit --no-fund --prefer-offline || $npmI" }
       elseif (Test-Path "$path\pnpm-lock.yaml") { $cmds += 'npx --yes pnpm install --ignore-scripts --frozen-lockfile --prefer-offline || npx --yes pnpm install --ignore-scripts --no-frozen-lockfile --prefer-offline' }
+      elseif ((Test-Path "$path\yarn.lock") -and ((Test-Path "$path\.yarnrc.yml") -or ((Get-Content "$path\package.json" -Raw -ErrorAction SilentlyContinue) -match '"packageManager"\s*:\s*"yarn@[2-9]'))) { $cmds += 'corepack yarn install --immutable --mode=skip-build || corepack yarn install --mode=skip-build' }
       elseif (Test-Path "$path\yarn.lock") { $cmds += 'npx --yes yarn install --ignore-scripts --frozen-lockfile || npx --yes yarn install --ignore-scripts' }
       elseif (Test-Path "$path\package.json") { $cmds += $npmI } }
     '^Go$' { if (Test-Path "$path\go.mod") { $cmds += 'go mod download' } }
@@ -852,7 +874,9 @@ function Get-PyDependencyGroups([string]$toml) {
 # Identifiers worth searching for in an issue text: `backticked` code, dotted names, snake_case, CamelCase, *Error/*Exception.
 function Get-IssueTokens([string]$text, [int]$max = 10) {
   return @([regex]::Matches($text, '`([^`\n]{3,60})`|\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[a-z][a-z0-9]*_[a-z0-9_]+|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+|[A-Za-z]+(?:Error|Exception))\b') |
-      ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } } | Where-Object { $_.Length -ge 4 -and $_ -notmatch '^https?|\.(com|org|io)$' } | Select-Object -Unique -First $max)
+      ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } } |
+      Where-Object { $_.Length -ge 4 -and $_ -notmatch '^https?|\.(com|org|io)$' -and $_ -notmatch '(?i)^(GitHub|GitLab|TypeScript|JavaScript|VSCode|VS ?Code|PowerShell|MacOS|iOS|Node\.js|Next\.js|Vue\.js|README\.md|CHANGELOG\.md|CONTRIBUTING\.md|e\.g|i\.e|YouTube|LinkedIn|OpenAI|ChatGPT)$' } |
+      Select-Object -Unique | Sort-Object { if ($_ -match '_|Error$|Exception$|\(') { 0 } elseif ($_ -match '\.') { 1 } else { 2 } } | Select-Object -First $max)
 }
 
 # Deterministic "where to look" for the local coder (no LLM): the planner's files plus the files that mention most of the issue's identifiers,
@@ -875,7 +899,7 @@ function Get-LocatedContext([string]$path, [string[]]$files, [string]$text, [int
   if ($tokens.Count -and (Get-Command rg -ErrorAction SilentlyContinue)) {
     $score = @{}
     foreach ($t in $tokens) {
-      foreach ($l in @(& rg -l -F -g '!*.min.*' -g '!*lock*' -g '!*.svg' -g '!*.map' -- $t $root 2>$null | Select-Object -First 40)) {
+      foreach ($l in @(& rg -l -F -g '!*.min.*' -g '!*lock*' -g '!*.svg' -g '!*.map' -g '!.venv' -g '!venv' -g '!node_modules' -g '!**/site-packages/**' -g '!vendor' -- $t $root 2>$null | Select-Object -First 40)) {
         $rel = ([string]$l).Replace($root, '').Replace('\', '/').TrimStart('/')
         if ($rel -and $rel -notmatch $junk) { $score[$rel] = 1 + [int]$score[$rel] }
       }
@@ -922,10 +946,13 @@ function Get-LocatedContext([string]$path, [string[]]$files, [string]$text, [int
 function Get-FixPlan($cand, [string]$body, [string]$path) {
   $ErrorActionPreference = 'Continue'
   $files = @(& git -C $path ls-files 2>$null | Where-Object { $_ -notmatch '(^|/)(node_modules|vendor|dist|build|third_party|\.github)/|\.(png|jpg|gif|svg|ico|lock|min\.js)$' })
-  $tree = ($files | Select-Object -First 700) -join "`n"
   $tokens = @(Get-IssueTokens "$($cand.title)`n$body")
   $hits = @()
-  foreach ($t in $tokens) { $hits += @(& rg -n -F --max-count 2 --max-columns 200 -g '!*.min.*' -g '!*lock*' -g '!*.svg' -- $t $path 2>$null | Select-Object -First 4 | ForEach-Object { $_.Replace("$path\", '').Replace("$path/", '') }) }
+  foreach ($t in $tokens) { $hits += @(& rg -n -F --max-count 2 --max-columns 200 -g '!*.min.*' -g '!*lock*' -g '!*.svg' -g '!.venv' -g '!venv' -g '!node_modules' -g '!**/site-packages/**' -- $t $path 2>$null | Select-Object -First 4 | ForEach-Object { $_.Replace("$path\", '').Replace("$path/", '') }) }
+  $hitDirs = @($hits | ForEach-Object { $h = ($_ -split ':')[0].Replace('\', '/'); if ($h -match '/') { $h.Substring(0, $h.LastIndexOf('/')) } else { '' } } | Select-Object -Unique)
+  $ranked = $files | Sort-Object { $d = if ($_ -match '/') { $_.Substring(0, $_.LastIndexOf('/')) } else { '' }
+    if ($hitDirs -contains $d) { 0 } elseif ($_ -match '^(src|lib|pkg|app|internal|cmd|crates|packages)/') { 1 } elseif ($_ -match '(^|/)(docs?|examples?|benchmarks?|tests?|fixtures?|\.github)/') { 3 } else { 2 } }, { $_ }
+  $tree = (@($ranked | Select-Object -First 600) -join "`n") + $(if ($files.Count -gt 600) { "`n... ($($files.Count - 600) more files not shown)" } else { '' })
   $b = $body; if ($b.Length -gt 5000) { $b = $b.Substring(0, 5000) }
   $prompt = "You are planning a SMALL bug fix in the GitHub repo $($cand.repo) (language: $($cand.language)). A junior coding model will implement your plan, so be concrete.`nIssue #$($cand.issue): $($cand.title)`n---`n$b`n---`nRepository files (partial):`n$tree`n`nCode search hits for names in the issue (file:line:text):`n$(($hits | Select-Object -First 40) -join "`n")`n`nReply as JSON only: {`"feasible`": true|false (false if it needs a design decision, more than ~3 files / ~150 changed lines, special hardware/services, or the issue is unclear), `"reason`": `"one sentence`", `"targetFiles`": [`"path`"], `"rootCause`": `"2 sentences`", `"editPlan`": `"numbered concrete steps naming functions`", `"testCmd`": `"one plain test command for the related tests only, no && or pipes`", `"estChangedLines`": number}"
   $raw = Invoke-SmallLlm $prompt 24576
@@ -1260,7 +1287,7 @@ try {
         $repoPool[$rn] = [pscustomobject]@{ fullName = $rn; stargazersCount = $rp.stargazerCount; license = [pscustomobject]@{ key = $rp.licenseInfo.key }
           defaultBranch = $rp.defaultBranchRef.name; language = [string]$rp.primaryLanguage.name; size = $rp.diskUsage; cat = $cat.id }
         $globalIssues[$rn] = @($iss | ForEach-Object { [pscustomobject]@{ number = $_.number; title = $_.title; url = $_.url; createdAt = $_.createdAt; body = $_.body
-              comments = @($_.comments.nodes); labels = @($_.labels.nodes); assignees = $(if ([int]$_.assignees.totalCount -gt 0) { @('assigned') } else { @() }) } })
+              comments = @($_.comments.nodes); commentsTotal = [int]$_.comments.totalCount; labels = @($_.labels.nodes); assignees = $(if ([int]$_.assignees.totalCount -gt 0) { @('assigned') } else { @() }) } })
       }
       Start-Sleep -Milliseconds 500
     }
@@ -1300,7 +1327,7 @@ try {
           if ($qq.src -ne 'label') { $prioRepos[$rn] = $true }
           if (@($globalIssues[$rn] | Where-Object { $_.number -eq $n.number }).Count -eq 0) {
             $globalIssues[$rn] += [pscustomobject]@{ number = $n.number; title = $n.title; url = $n.url; createdAt = $n.createdAt; body = $n.body
-              comments = @($n.comments.nodes); labels = @($n.labels.nodes); assignees = $(if ([int]$n.assignees.totalCount -gt 0) { @('assigned') } else { @() }) }
+              comments = @($n.comments.nodes); commentsTotal = [int]$n.comments.totalCount; labels = @($n.labels.nodes); assignees = $(if ([int]$n.assignees.totalCount -gt 0) { @('assigned') } else { @() }) }
           }
         }
         if (-not $j.data.search.pageInfo.hasNextPage) { break }
@@ -1330,10 +1357,7 @@ try {
   Write-Log "Repo pool by category: $catCount"
   Write-Log "Repo pool: $($repoPool.Count) repos ($($globalIssues.Count) with search-matched issues), $($repoList.Count) eligible."
 
-  $aiTerm = '(?i)(\bAI\b|\bLLMs?\b|chatgpt|copilot|claude|cursor|gemini|generative|language model|machine[- ]generated|AI[- ](generated|assisted|tools?)|(coding|autonomous|AI) agents?|automated (pull requests|PRs|contributions|submissions)|vibe[- ]cod)'
-  # bans, plus "a human must review/sign off" rules: this bot opens PRs without a human in the loop
-  $banTerm = '(?i)(not (be )?(accept|welcome|merged|considered|reviewed)|prohibit|\bban(ned)?\b|forbid|not allowed|not permitted|do not (submit|use|open|send)|don''t (submit|use|open|send)|will be (closed|rejected|ignored)|must not|may not|cannot|can not|can''t|should not|\breject|disallow|refrain|independently|autonomous(ly)?|fully automated|without (a )?human|human (oversight|review|sign[- ]?off|in the loop)|human must|requires? (a )?human|(reviewed|approved|signed)( off)? by (a )?human|zero[- ]tolerance|close (them|it|such|these) without|low[- ]effort)'
-  $policyVersion = 3   # bump when the policy check changes: cached OK verdicts from older checks are re-vetted
+  $policyVersion = 4   # bump when the policy check changes: cached OK verdicts from older checks are re-vetted
   $repoInfo = @{}; $why = @{}; $pre = @(); $checked = 0
   function Add-Why($k) { if ($why.ContainsKey($k)) { $why[$k]++ } else { $why[$k] = 1 } }
   $minCreated = $now.AddDays(-[int]$cfg.maxIssueAgeDays); $maxCreated = $now.AddDays(-[int]$cfg.minIssueAgeDays)
@@ -1349,35 +1373,32 @@ try {
     if (@($cfg.skipRepos) -contains $r) { Add-Why 'skip list'; continue }
     $ce = $cache[$r]
     $ttlCut = if ($ce -and -not $ce.ok) { (Get-Date).AddHours(-[int]$cfg.repoRejectCacheHours) } else { $cacheCut }   # rejections are kept longer
-    if ($ce -and [datetime]::Parse([string]$ce.at) -gt $ttlCut -and [string]$ce.why -ne 'no CONTRIBUTING' -and ((-not $ce.ok) -or ($ce.PSObject.Properties.Name -contains 'needsAssign' -and [int]$ce.pv -ge $policyVersion))) {
+    if ($ce -and [datetime]::Parse([string]$ce.at) -gt $ttlCut -and [string]$ce.why -ne 'no CONTRIBUTING' -and ((-not $ce.ok -and ([string]$ce.why -ne 'AI restricted' -or [int]$ce.pv -ge $policyVersion)) -or ($ce.ok -and $ce.PSObject.Properties.Name -contains 'needsAssign' -and [int]$ce.pv -ge $policyVersion))) {
       if (-not $ce.ok) { Add-Why ([string]$ce.why); continue }
       $snips = @($ce.snips); $issueFirst = [bool]$ce.issueFirst; $noTypo = [bool]$ce.noTypo; $needsAssign = [bool]$ce.needsAssign
     } else {
       $fetched++
       # 2) contribution policy: CONTRIBUTING optional (README is checked instead); any AI-restricting language excludes the repo
       $cp = Invoke-GhJson api "repos/$r/community/profile"
-      $texts = @()
+      $texts = @(); $docs = @()
       if ($cp -and $cp.files.contributing) {
         $t = Invoke-Gh api $cp.files.contributing.url -H 'Accept: application/vnd.github.raw'
-        if ($t) { $texts += $t }
+        if ($t) { $texts += $t; $docs += [pscustomobject]@{ path = 'CONTRIBUTING.md'; text = $t } }
       } else { Add-Why 'no CONTRIBUTING (allowed)' }
       foreach ($pth in 'AI_POLICY.md', '.github/AI_POLICY.md', 'AI.md', 'docs/AI_POLICY.md', 'AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md', 'CODE_OF_CONDUCT.md', 'README.md', '.github/PULL_REQUEST_TEMPLATE.md') {
         $t = Invoke-Gh api "repos/$r/contents/$pth" -H 'Accept: application/vnd.github.raw'
-        if ($t) { $texts += $t }
+        if ($t) { $texts += $t; $docs += [pscustomobject]@{ path = $pth; text = $t } }
       }
-      $snips = @(); $banned = $false
-      foreach ($line in (($texts -join "`n") -split "`n")) {
-        if ($line -match $aiTerm) { $snips += $line.Trim(); if ($line -match $banTerm) { $banned = $true } }
-      }
+      $pol = Get-AiPolicy $docs; $snips = @($pol.snips); $banned = $pol.banned
       # CLA / DCO: signing is a legal statement by the owner; skip unless the owner has signed for that org (claSignedOwners)
       if (($texts -join "`n") -match '(?i)contributor license agreement|\bCLA\b|cla-assistant|easycla|developer certificate of origin|\bDCO\b|signed-off-by|sign[- ]off (on |all )?(your|each|every) commit|git commit -s\b' -and @($cfg.claSignedOwners) -notcontains $r.Split('/')[0]) {
-        Add-Why 'CLA/DCO required'; $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $false; why = 'CLA/DCO required' }; continue }
-      if ($banned) { Add-Why 'AI restricted'; Write-Log "Skip $r : contribution docs restrict AI."; $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $false; why = 'AI restricted' }; continue }
+        Add-Why 'CLA/DCO required'; $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $false; why = 'CLA/DCO required'; pv = $policyVersion }; continue }
+      if ($banned) { Add-Why 'AI restricted'; Write-Log "Skip $r : contribution docs restrict AI: $($pol.why)"; $cache[$r] = @{ at = (Get-Date).ToString('o'); ok = $false; why = 'AI restricted'; pv = $policyVersion; snips = @($pol.why) }; continue }
       $issueFirst = ($texts -join "`n") -match '(?i)((open|create|file|raise) an issue (first|before)|discuss\w*.{0,60}before (opening|submitting|sending|making) (a |any )?(pull request|PR)|(pull requests?|PRs?) (without|must (have|reference|link)|need|require\w*).{0,40}issue)'
       # repos that say they don't want typo-only / cosmetic PRs are excluded from typo mode
       $noTypo = ($texts -join "`n") -match '(?i)((typo|spelling|cosmetic|whitespace)[^.\n]{0,80}(not (be )?accept|will be closed|discourag|do not|don''t|avoid|reject)|(do not|don''t|please don''t|avoid)[^.\n]{0,40}(typo|spelling|cosmetic))'
       # repos that want contributors assigned before a PR: no drive-by PRs of any kind
-      $needsAssign = ($texts -join "`n") -match '(?i)(assigned (to you )?before (you )?(start|open|submit|work)|wait (to be|until you are|until) assigned|must be assigned|only (work on|submit|open).{0,30}assigned|ask (a maintainer )?to be assigned)'
+      $needsAssign = ($texts -join "`n") -match '(?i)(assigned (to you )?before (you )?(start|open|submit|work)|wait (to be|until you are|until) assigned|wait for (a maintainer|someone|us|the maintainers?|a team member) to assign|must be assigned|only (work on|submit|open).{0,30}assigned|(only|we only) (accept|review|merge|consider)[^.\n]{0,40}assigned|(get|be) assigned (to )?(the |an )?issue (before|first)|ask (a maintainer )?to be assigned)'
       if ($needsAssign) { $issueFirst = $true }
       $snips = @($snips | Select-Object -First 8)
       $m0 = $repoPool[$r]
@@ -1402,9 +1423,9 @@ try {
         $c = [datetime]::Parse($i.createdAt.ToString())
         $isrc = if ($issueSource.ContainsKey([string]$i.url)) { $issueSource[[string]$i.url] } else { 'label' }
         $maxC = [int]$cfg.maxIssueComments + $(if ($isrc -ne 'label') { 4 } else { 0 })
-        if (@($i.comments).Count -gt $maxC -or $c -lt $minCreated -or $c -gt $maxCreated) { continue }
-        if ($state.attemptedIssues -contains $key -or @($pre | Where-Object { $_.url -eq $i.url }).Count -gt 0) { continue }
-        if ($found -ge 3) { continue }
+        if ([Math]::Max(@($i.comments).Count, [int]$i.commentsTotal) -gt $maxC -or $c -lt $minCreated -or $c -gt $maxCreated) { continue }
+        if ($state.attemptedIssues -contains $key -or @(@($state.plannerRejected) | Where-Object { ([string]$_).StartsWith("$key@") -and ($_ -split '@')[-1] -ge (Get-Ist).AddDays(-10).ToString('yyyy-MM-dd') }).Count -or @($pre | Where-Object { $_.url -eq $i.url }).Count -gt 0) { continue }
+        if ($found -ge [int]$(if ($cfg.candidatesPerRepo) { $cfg.candidatesPerRepo } else { 2 })) { continue }
         # language-independent: a fix branch / commit / compare link, a fix/... branch name, or a posted patch / before-after code
         $fixRx = '(?is)(github\.com/[\w.-]+/[\w.-]+/(compare|commit|tree)/|`(fix|bugfix|hotfix|patch)/[\w./-]+`|```\s*(diff|patch)\b|^\s*[-+]{3} [ab]/|#[^\n]{0,24}\bbefore\b.{0,400}#[^\n]{0,24}\bafter\b)'
         $human = @($i.comments | Where-Object { [string]$_.author.login -notmatch '(?i)\[bot\]$|^(coderabbitai|github-actions|dependabot|codecov|sonarcloud|netlify|vercel|stale|copilot)' })
@@ -1561,8 +1582,10 @@ try {
     if ($plan) {
       Add-Ledger @{ ev = 'plan'; run = $runId; repo = $cand.repo; issue = $cand.issue; lang = $cand.language; feasible = [bool]$plan.feasible; est = $plan.estChangedLines; source = [string]$cand.source; velocity = $cand.velocity }
       if ($plan.feasible -eq $false) {
-        Write-Log "Planner: not feasible for a small PR ($($plan.reason)); next candidate."
-        $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
+        Write-Log "Planner: not feasible for a small PR ($($plan.reason)); next candidate (retried after 10 days)."
+        $pk = "$($cand.repo)#$($cand.issue)"; $pcut = (Get-Ist).AddDays(-10).ToString('yyyy-MM-dd')
+        $pr0 = @(@($state.plannerRejected) | Where-Object { $_ -and ($_ -split '@')[-1] -ge $pcut -and -not ([string]$_).StartsWith("$pk@") })
+        $state | Add-Member -Force plannerRejected (@($pr0) + "$pk@$((Get-Ist).ToString('yyyy-MM-dd'))"); Save-State $state
         $tried--; Remove-Item -Recurse -Force $path -ErrorAction SilentlyContinue; continue
       }
       $planText = "PLANNER NOTES (an automated first look; verify against the code, it can be wrong):`n- Likely files: $((@($plan.targetFiles) | Select-Object -First 6) -join ', ')`n- Root cause: $($plan.rootCause)`n- Plan: $($plan.editPlan)`n- Suggested test command: $($plan.testCmd)"
