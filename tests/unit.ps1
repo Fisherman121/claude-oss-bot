@@ -219,9 +219,15 @@ try {
   Assert 'history: includes exact heading and short-date file log' ($fh -match '^Recent history of the files you will touch: do not undo deliberate fixes' -and $fh -match '--- f1\.py' -and $fh -match '[0-9a-f]{7,} \d{4}-\d{2}-\d{2} fix f1\.py step 6') $fh
   Assert 'history: keeps at most 5 commits per file' ($fh -match 'step 6' -and $fh -match 'step 2' -and $fh -notmatch 'step 1\b') $fh
   Assert 'history: adds -L log for named existing function only' ($fh -match 'function target_fn:' -and $fh -notmatch 'other_fn') $fh
-  $fh5 = Get-FileHistory $hr @('f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py') 'Bug in target_fn'
-  Assert 'history: at most 4 files' ($fh5 -match '--- f4\.py' -and $fh5 -notmatch '--- f5\.py') $fh5
-  Assert 'history: capped at 40 lines' (@($fh5 -split "`n").Count -le 40) "lines=$(@($fh5 -split "`n").Count)"
+  Assert 'history: function match is case-sensitive' ((Get-FileHistory $hr @('f1.py') 'Bug in TARGET_FN') -notmatch 'function target_fn:')
+  $fh5 = Get-FileHistory $hr @('f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py') 'Bug in target_fn and other_fn'
+  Assert 'history: at most 4 files and all 4 kept within cap' ($fh5 -match '--- f1\.py' -and $fh5 -match '--- f4\.py' -and $fh5 -notmatch '--- f5\.py') $fh5
+  Assert 'history: capped at 40 lines with no dangling header' (@($fh5 -split "`n").Count -le 40 -and @($fh5 -split "`n")[-1] -notmatch '^(---|  function )') "lines=$(@($fh5 -split "`n").Count)"
+  $fhCap = Get-FileHistory $hr @('f1.py', 'f2.py') 'Bug in target_fn' 8
+  Assert 'history: small cap never leaves a dangling header' (@($fhCap -split "`n").Count -le 8 -and @($fhCap -split "`n")[-1] -notmatch '^(---|  function )') $fhCap
+  $lock = [IO.File]::Open((Join-Path $hr 'f2.py'), 'Open', 'Read', 'None')
+  try { $fhl = Get-FileHistory $hr @('f1.py', 'f2.py', 'f3.py') 'Bug in target_fn' } finally { $lock.Close() }
+  Assert 'history: unreadable file keeps earlier and later file logs' ($fhl -match '--- f1\.py' -and $fhl -match '--- f2\.py' -and $fhl -match '--- f3\.py') $fhl
   Assert 'history: missing repo, non-git dir, and escaping path give empty string' ((Get-FileHistory (Join-Path $Bot 'nope') @('f1.py') '') -eq '' -and (Get-FileHistory $Bot @('config.json') '') -eq '' -and (Get-FileHistory $hr @('..\x.py') '') -eq '')
   # --- retry after a run without any commit ---
   $sv = Get-RetryNote 'salvage' @(' M src/a.py', '?? scratch.py') ' src/a.py | 4 ++--' 6

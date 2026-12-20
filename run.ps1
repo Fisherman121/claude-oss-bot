@@ -996,8 +996,7 @@ function Get-LocatedContext([string]$path, [string[]]$files, [string]$text, [int
   return $sb.ToString().TrimEnd()
 }
 
-# Intent hydrator: recent git history for up to 4 planned files (and any function named in the issue that exists in
-# them), so the coder does not undo deliberate fixes. Never fails the run: returns '' on any git error.
+# Intent hydrator: recent git history for up to 4 planned files (and named existing functions). Never fails the run.
 function Get-FileHistory([string]$path, [string[]]$files, [string]$text = '', [int]$maxLines = 40) {
   $ErrorActionPreference = 'Continue'
   try {
@@ -1011,38 +1010,48 @@ function Get-FileHistory([string]$path, [string[]]$files, [string]$text = '', [i
       if (Test-Path -LiteralPath (Join-Path $root $rel) -PathType Leaf) { [void]$seen.Add($rel) }
     }
     if (-not $seen.Count) { return '' }
-    $lines = New-Object System.Collections.ArrayList
-    [void]$lines.Add('Recent history of the files you will touch: do not undo deliberate fixes')
+    $entries = New-Object System.Collections.ArrayList; $fileBudget = 1; $bt = [char]96
     $defRx = '(?m)^\s*(?:(?:export|default|public|private|protected|static|async|pub(?:\([^)]*\))?)\s+)*(?:def|function|func(?:\s*\([^)]*\))?|fn)\s+([A-Za-z_][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])'
-    $bt = [char]96
     foreach ($rel in $seen) {
-      if ($lines.Count -ge $maxLines) { break }
-      $raw = @(& git -C $root log -n 5 --format='%h %ad %s' --date=short -- $rel 2>$null)
+      $rem = $maxLines - $fileBudget; if ($rem -lt 2) { break }
+      $raw = @(); try { $raw = @(& git -C $root log -n 5 --format='%h %ad %s' --date=short -- $rel 2>$null) } catch { continue }
       if ($LASTEXITCODE -ne 0) { continue }
-      $log = @($raw | Where-Object { ([string]$_).Trim() })
+      $log = @($raw | Where-Object { ([string]$_).Trim() } | Select-Object -First 5)
       if (-not $log.Count) { continue }
-      [void]$lines.Add("--- $rel")
-      foreach ($l in $log) { [void]$lines.Add([string]$l) }
-      $full = Join-Path $root $rel
-      if (-not $text -or (Get-Item -LiteralPath $full).Length -gt 400000) { continue }
-      $src = [IO.File]::ReadAllText($full)
-      $fnCount = 0
-      foreach ($fn in @([regex]::Matches($src, $defRx) | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)) {
-        if ($fnCount -ge 2 -or $lines.Count -ge $maxLines) { break }
-        $efn = [regex]::Escape($fn)
-        $named = ($text -match "(?<![A-Za-z0-9_-])$efn\s*\(") -or ($text -match "$bt(?:[A-Za-z0-9_]+\.)*$efn(?:\([^)]*\))?$bt") -or (($fn -cmatch '_|[a-z][A-Z]|-[A-Z]') -and $text -match "(?<![A-Za-z0-9_-])$efn(?![A-Za-z0-9_-])")
-        if (-not $named) { continue }
-        $fraw = @(& git -C $root log -n 3 -L ":${fn}:${rel}" --format='%h %s' --no-patch 2>$null)
-        if ($LASTEXITCODE -ne 0) { continue }
-        $fl = @($fraw | Where-Object { ([string]$_).Trim() })
-        if (-not $fl.Count) { continue }
-        [void]$lines.Add("  function ${fn}:")
-        foreach ($l in $fl) { [void]$lines.Add("  $l") }
-        $fnCount++
+      $log = @($log | Select-Object -First ($rem - 1)); $fileBudget += 1 + $log.Count
+      $fnBlocks = New-Object System.Collections.ArrayList
+      if ($text) {
+        try {
+          $full = Join-Path $root $rel
+          if ((Get-Item -LiteralPath $full).Length -le 400000) {
+            $src = [IO.File]::ReadAllText($full)
+            foreach ($fn in @([regex]::Matches($src, $defRx) | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)) {
+              if ($fnBlocks.Count -ge 2) { break }
+              $efn = [regex]::Escape($fn)
+              if (-not (($text -cmatch "(?<![A-Za-z0-9_-])$efn\s*\(") -or ($text -cmatch "$bt(?:[A-Za-z0-9_]+\.)*$efn(?:\([^)]*\))?$bt") -or (($fn -cmatch '_|[a-z][A-Z]|-[A-Z]') -and $text -cmatch "(?<![A-Za-z0-9_-])$efn(?![A-Za-z0-9_-])"))) { continue }
+              $fraw = @(& git -C $root log -n 3 -L ":${fn}:${rel}" --format='%h %s' --no-patch 2>$null)
+              if ($LASTEXITCODE -ne 0) { continue }
+              $fl = @($fraw | Where-Object { ([string]$_).Trim() } | Select-Object -First 3)
+              if ($fl.Count) { [void]$fnBlocks.Add([pscustomobject]@{ name = $fn; log = $fl }) }
+            }
+          }
+        } catch {}
+      }
+      [void]$entries.Add([pscustomobject]@{ rel = $rel; log = $log; fns = @($fnBlocks) })
+    }
+    if (-not $entries.Count) { return '' }
+    $fnBudget = $maxLines - $fileBudget; $lines = New-Object System.Collections.ArrayList
+    [void]$lines.Add('Recent history of the files you will touch: do not undo deliberate fixes')
+    foreach ($e in $entries) {
+      [void]$lines.Add("--- $($e.rel)"); foreach ($l in $e.log) { [void]$lines.Add([string]$l) }
+      foreach ($fb in $e.fns) {
+        if ($fnBudget -lt 2) { break }
+        $take = [Math]::Min($fb.log.Count, $fnBudget - 1)
+        [void]$lines.Add("  function $($fb.name):"); foreach ($l in @($fb.log | Select-Object -First $take)) { [void]$lines.Add("  $l") }
+        $fnBudget -= 1 + $take
       }
     }
-    if ($lines.Count -le 1) { return '' }
-    return (@($lines | Select-Object -First $maxLines) -join "`n")
+    return ($lines -join "`n")
   } catch { return '' }
 }
 
