@@ -6,7 +6,7 @@ $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Jo
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
-  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles'
+  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -94,6 +94,12 @@ try {
   Assert 'gate allows the same size for a medium issue' (-not (Test-FixGate $g 'main' 'medium' $iss))
 
   # --- located code context for the local coder ---
+  # Python setup: PEP 735 dependency groups
+  $toml = "[project]`nname = `"x`"`ndependencies = [`n  `"httpx`",`n]`n[dependency-groups]`ndev = [`n  `"pytest>=8`",`n  `"pytest-asyncio`",`n]`ndocs = [`"mkdocs`"]`ntest = [`"pytest-xdist`"]`n[tool.pytest.ini_options]`naddopts = `"--dist worksteal`"`n"
+  $g = @(Get-PyDependencyGroups $toml)
+  Assert 'dependency groups: test and dev found, docs skipped, test first' (($g -join ',') -eq 'test,dev') ($g -join ',')
+  Assert 'dependency groups: none without the table' (@(Get-PyDependencyGroups "[project]`nname = `"x`"`n[tool.uv]`ndev-dependencies = [`"pytest`"]`n").Count -eq 0)
+  Assert 'dependency groups: names after the table ends are ignored' (@(Get-PyDependencyGroups "[dependency-groups]`nlint = [`"ruff`"]`n[tool.x]`ndev = 1`n").Count -eq 0)
   $tk = @(Get-IssueTokens 'Crash in `parse_widget` when WidgetError is raised, see https://example.com/x and widget.py')
   Assert 'issue tokens: backticked, snake_case and *Error names are found' (($tk -contains 'parse_widget') -and ($tk -contains 'WidgetError')) ($tk -join ',')
   Assert 'issue tokens: urls are ignored' (-not @($tk | Where-Object { $_ -match 'https?' }).Count)
