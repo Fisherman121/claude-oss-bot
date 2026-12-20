@@ -230,6 +230,10 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
     $openJ = Invoke-GhJson pr list -R $Repo --state open --limit 100 --json 'headRefName'
     $openHeads = @(@($openJ) | ForEach-Object { [string]$_.headRefName })
     $issues = @($issues | Where-Object { $openHeads -notcontains "self/issue-$($_.number)" })
+    # issues whose task failed (no PR) in the last 24 h are skipped, so a loop over the backlog (selfLoopUntilEmpty) always ends
+    $skipF = Join-Path $LogDir 'self-skip.json'; $skip = @{}
+    if (Test-Path $skipF) { try { (Get-Content $skipF -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { if ([datetime]::Parse([string]$_.Value) -gt (Get-Date).AddHours(-24)) { $skip[$_.Name] = [string]$_.Value } } } catch {} }
+    if (-not $Issue) { $issues = @($issues | Where-Object { -not $skip.ContainsKey([string]$_.number) }) }
     $remaining = $issues.Count
     $limit = if ($Issue) { 1 } elseif ($Audit) { [int]$cfg.selfAuditMaxIssues } elseif ($Max) { $Max } else { [int]$cfg.selfMaxTasks }
     $issues = @($issues | Select-Object -First $limit)
@@ -339,9 +343,23 @@ Reply with ONLY a JSON array, one object per PR: [{"pr": <number>, "decision": "
     $done = @($status.tasks | Where-Object { $_.pr -and $_.coder })   # merge-pass rows have no coder
     $ok = @($done | Where-Object { $_.verdict -eq 'approve' })
     Set-Phase "finished: $($done.Count) PR(s), $($ok.Count) approved by Helium"
+    foreach ($ft in @($status.tasks | Where-Object { $_.coder -and -not $_.pr -and $_.state -eq 'failed' })) { $skip[[string]$ft.issue] = (Get-Date).ToString('o') }
+    [IO.File]::WriteAllText($skipF, ($skip | ConvertTo-Json), $utf8)
+    # loop (config selfLoopUntilEmpty, owner 2026-12-21): the next work run starts while issues without a PR are left. A Gemini-quota
+    # skip stops the loop (the backlog would only spin). Each run removes its issues from the set (PR opened or skipped 24 h), so it ends.
+    $looping = [bool]$cfg.selfLoopUntilEmpty -and -not $Issue -and -not $Audit
+    if ($looping) {
+      $quotaStop = @($status.tasks | Where-Object { $_.coder -and $_.state -eq 'skipped' }).Count -gt 0
+      if ($quotaStop) { Write-Log 'Self-work: loop stopped: Gemini quota reserve reached.' }
+      elseif ($remaining -gt $issues.Count) {
+        $psx = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+        Start-Process -FilePath "$env:WINDIR\System32\conhost.exe" -ArgumentList "--headless `"$psx`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Bot 'self-work.ps1')`" -WaitMinutes 120" -WorkingDirectory $Bot
+        Write-Log "Self-work: $($remaining - $issues.Count) backlog issue(s) left; the next run starts when this one ends." }
+      else { Write-Log 'Self-work: loop done: no backlog issue without a PR is left.' }
+    }
     # backlog empty: hunt for bugs next (a new process that waits for this one to release the lock)
     $qa = if (-not $Issue -and $cfg.selfAuditWhenIdle) { Get-AgyQuota } else { $null }
-    if (-not $Issue -and $cfg.selfAuditWhenIdle -and ($Audit -or $remaining -le $limit) -and -not ($qa -and $qa.paused)) {
+    if (-not $looping -and -not $Issue -and $cfg.selfAuditWhenIdle -and ($Audit -or $remaining -le $limit) -and -not ($qa -and $qa.paused)) {
       $today = (Get-Ist).ToString('yyyy-MM-dd'); $sf = Join-Path $LogDir 'audit-state.json'
       $runsToday = 0; if (Test-Path $sf) { $runsToday = @((Get-Content $sf -Raw | ConvertFrom-Json).runs | Where-Object { "$_" -like "$today*" }).Count }
       if ($runsToday -lt [int]$cfg.selfAuditPerDay) {
