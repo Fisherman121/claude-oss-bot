@@ -887,6 +887,41 @@ function Get-PyDependencyGroups([string]$toml) {
   return @('test', 'tests', 'testing', 'dev' | Where-Object { $found -contains $_ })
 }
 
+# Issue-picker risk from the text alone (works when no triage model answers), from what got fixes declined or refused on
+# 2026-12-20: feature requests, issues blocked on an upstream release, tentative asks, environment-only bugs with no trace.
+# $tri (the triage model's JSON, may be $null) adds kind / reproducible / blockedExternally / testableOffline. Returns @{ delta; drop; why }.
+function Get-IssueRisk([string]$title, [string]$body, [string]$comments, $tri, [bool]$maintainerWants = $false) {
+  $d = 0; $why = @(); $drop = $null; $all = "$title`n$body`n$comments"
+  $trace = $body -match '(?i)Traceback \(most recent call last\)|\b\w+(Error|Exception): |panic: |stack trace|at [\w.$<>]+\([\w.]+:\d+\)|steps to reproduce|minimal (repro|example)|expected (behaviou?r|result|output)'
+  if ($all -match '(?i)\bblocked (on|by)\b|waiting (for|on) (an? |the )?(upstream|new release|release of)|\buntil\b.{0,80}\b(is|gets|are) (released|merged|published)|\bonce\b.{0,80}\b(is|gets) (released|merged)|\bupstream (bug|issue|fix|change)\b|depends on (https://github\.com/[\w.-]+/[\w.-]+/(issues|pull)/\d+|[\w.-]+/[\w.-]+#\d+)') { $d -= 8; $why += 'blocked upstream' }
+  if ($title -match '(?i)^\s*[\[(]?\s*(feature( request)?|feat|fr|enhancement|request|idea|suggestion|proposal|rfc)\s*[\])]?\s*[:\]\-]') { $d -= $(if ($maintainerWants) { 2 } else { 5 }); $why += 'feature request' }
+  if ($title -match '(?i)\b(perhaps|maybe|would be (nice|great|cool|good)|could we|should we|consider)\b' -or $body -match '(?i)^\s*(perhaps|maybe)\b') { $d -= 2; $why += 'tentative' }
+  if (-not $trace -and $all -match '(?i)\b(fedora|silverblue|ubuntu|debian|arch ?linux|nixos|gnome|kde|plasma|wayland|x11|macos|windows (10|11)|ios|ipados|android|iphone|ipad|safari|steam ?deck|raspberry)\b' -and
+      $title -match '(?i)\b(not|won''?t|doesn''?t|can''?t|cannot|fails? to) (work|launch|start|load|open|run)\w*|\b(crash|hang|freez)\w*') { $d -= 4; $why += 'environment-only, no trace' }
+  if ($tri) {
+    $kind = ([string]$tri.kind).ToLower()
+    if ($kind -eq 'question') { $drop = 'a question, not a fix' }
+    elseif ($kind -eq 'feature') { $d -= $(if ($maintainerWants) { 2 } else { 5 }); $why += 'triage: feature' }
+    if ($tri.blockedExternally -eq $true) { $d -= 10; $why += 'triage: blocked' }
+    if ($kind -eq 'bug' -and $tri.reproducible -eq $false) { $d -= 4; $why += 'triage: no repro' }
+    if ($tri.testableOffline -eq $false) { $d -= 5; $why += 'triage: not testable here' } elseif ($tri.testableOffline -eq $true) { $d += 2 }
+  }
+  return @{ delta = $d; drop = $drop; why = ($why -join ', ') }
+}
+
+# Per-repo score penalty: recent fixes there declined by the reviewer (status none) or refused by a coder as unfit.
+# Their next issues tend to fail the same way (untestable runtime, maintainer-only decisions). 3 points each, at most 8.
+function Get-RepoFailPenalty([string]$ledgerFile, [int]$days = 14) {
+  $cut = (Get-Ist).AddDays(-$days).ToString('s'); $n = @{}
+  foreach ($l in @(Get-Content $ledgerFile -Tail 4000 -ErrorAction SilentlyContinue)) {
+    $e = $null; try { $e = $l | ConvertFrom-Json } catch {}
+    if (-not $e -or -not $e.repo -or [string]$e.at -lt $cut) { continue }
+    if (($e.ev -eq 'review' -and $e.kind -eq 'issue' -and [string]$e.status -eq 'none') -or $e.ev -eq 'coder_refused') { $n[[string]$e.repo] = 1 + [int]$n[[string]$e.repo] }
+  }
+  $p = @{}; foreach ($k in @($n.Keys)) { $p[$k] = [Math]::Min(8, 3 * $n[$k]) }
+  return $p
+}
+
 # Identifiers worth searching for in an issue text: `backticked` code, dotted names, snake_case, CamelCase, *Error/*Exception.
 function Get-IssueTokens([string]$text, [int]$max = 10) {
   return @([regex]::Matches($text, '`([^`\n]{3,60})`|\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[a-z][a-z0-9]*_[a-z0-9_]+|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]+|[A-Za-z]+(?:Error|Exception))\b') |
@@ -1490,6 +1525,7 @@ try {
     try { Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden; Start-Sleep 8; Invoke-RestMethod "$($cfg.ollamaUrl)/api/tags" -TimeoutSec 5 | Out-Null; $ollamaUp = $true } catch {}
   }
   $scored = @()
+  $repoFail = Get-RepoFailPenalty (Join-Path $Bot 'ledger.jsonl')
   foreach ($c in $cands) {
     # the issue search's language: qualifier matches ANY language in a repo; require the repo's PRIMARY language to be one we can build and test
     # (2026-12-20: CSS-primary fork-commit-merge Crystal/Vyper exercises and a Swift macOS app reached the coders and burned a whole run)
@@ -1512,7 +1548,7 @@ try {
       $q = @{
         model = $cfg.ollamaModel; stream = $false; think = $false; format = 'json'
         options = @{ num_ctx = 8192; temperature = 0 }
-        messages = @(@{ role = 'user'; content = "Rate this GitHub issue for a newcomer making a small pull request. size: small = one file and under ~30 changed lines, medium = 2-3 files, large = anything bigger or needing design. alreadyHandled = true if any comment (in any language) claims the issue, says someone is working on it, links or describes a ready fix/branch/PR, or posts the fix itself. Reply as JSON: {`"clarity`":1-5,`"size`":`"small|medium|large`",`"filesTouched`":number,`"needsMaintainerDecision`":true|false,`"alreadyHandled`":true|false,`"summary`":`"one sentence`"}`n`nRepository: $($c.repository.nameWithOwner)`nTitle: $($c.title)`n`n$bodyText`n`nRecent comments (author in brackets):`n$(if ($c.recentComments) { $c.recentComments } else { '(none)' })" })
+        messages = @(@{ role = 'user'; content = "Rate this GitHub issue for a newcomer making a small pull request. size: small = one file and under ~30 changed lines, medium = 2-3 files, large = anything bigger or needing design. alreadyHandled = true if any comment (in any language) claims the issue, says someone is working on it, links or describes a ready fix/branch/PR, or posts the fix itself. kind = what the issue asks for (a question or support request is question). reproducible = the issue gives concrete steps, input, an error message or expected-vs-actual output that pins down the faulty behaviour. blockedExternally = the fix waits on another project's release or change, or on a choice only the maintainers can make. testableOffline = a unit test or script inside this repository could show the bug and the fix without a GUI app, browser, device, specific OS or desktop, account or network service. Reply as JSON: {`"clarity`":1-5,`"size`":`"small|medium|large`",`"filesTouched`":number,`"needsMaintainerDecision`":true|false,`"alreadyHandled`":true|false,`"kind`":`"bug|docs|feature|question|chore`",`"reproducible`":true|false,`"blockedExternally`":true|false,`"testableOffline`":true|false,`"summary`":`"one sentence`"}`n`nRepository: $($c.repository.nameWithOwner)`nTitle: $($c.title)`n`n$bodyText`n`nRecent comments (author in brackets):`n$(if ($c.recentComments) { $c.recentComments } else { '(none)' })" })
       } | ConvertTo-Json -Depth 5
       try {
         $script:curRepo = $c.repository.nameWithOwner
@@ -1522,11 +1558,21 @@ try {
           $r = Invoke-RestMethod "$($cfg.ollamaUrl)/api/chat" -Method Post -Body ([Text.Encoding]::UTF8.GetBytes($q)) -ContentType 'application/json' -TimeoutSec 300
           Add-ModelLog $cfg.ollamaModel 'triage' (($q | ConvertFrom-Json).messages[0].content) $r.message.content ((Get-Date) - $tg).TotalSeconds
           $tri = $r.message.content | ConvertFrom-Json }
-        if ($tri.alreadyHandled -eq $true) { Write-Log "Triage: $($c.repository.nameWithOwner)#$($c.number) already handled in comments; dropped."; continue }
+        if ($tri.alreadyHandled -eq $true) {
+          # remembered for 10 days (the planner-rejected list), so later runs skip it at vetting instead of re-triaging it
+          Write-Log "Triage: $($c.repository.nameWithOwner)#$($c.number) already handled in comments; dropped."
+          $pk = "$($c.repository.nameWithOwner)#$($c.number)"; $pcut = (Get-Ist).AddDays(-10).ToString('yyyy-MM-dd')
+          $state | Add-Member -Force plannerRejected (@(@($state.plannerRejected) | Where-Object { $_ -and ($_ -split '@')[-1] -ge $pcut -and -not ([string]$_).StartsWith("$pk@") }) + "$pk@$((Get-Ist).ToString('yyyy-MM-dd'))"); Save-State $state
+          continue }
         $score += [int]$tri.clarity * 2 + $(switch ($tri.size) { 'small' { 6 } 'medium' { 0 } default { -8 } }) - $(if ($tri.needsMaintainerDecision) { 6 } else { 0 })
       } catch { }
     }
     $rn = $c.repository.nameWithOwner
+    $wants = [bool]$c.invited -or @('OWNER', 'MEMBER', 'COLLABORATOR') -contains [string]$c.authorAssociation
+    $risk = Get-IssueRisk ([string]$c.title) ([string]$c.body) ([string]$c.recentComments) $tri $wants
+    if ($risk.drop) { Write-Log "Triage: $rn#$($c.number) dropped: $($risk.drop)."; continue }
+    $score += $risk.delta - [double]$repoFail[$rn]
+    $riskWhy = @($risk.why, $(if ($repoFail[$rn]) { "repo had recent declines (-$($repoFail[$rn]))" })) | Where-Object { $_ }
     $cw = [double]$catW[[string]$c.cat]; $score += [math]::Round($cw * [double]$cfg.categoryScoreScale, 1)
     $vel = if ($repoInfo[$rn].PSObject.Properties.Name -contains 'velocity') { [double]$repoInfo[$rn].velocity } else { 0.4 }
     $score += [math]::Round($vel * [double]$cfg.velocityScoreScale, 1)
@@ -1541,7 +1587,7 @@ try {
     $scored += [pscustomobject]@{
       cat = [string]$c.cat; catWeight = $cw; velocity = $vel; source = [string]$c.source; invited = [bool]$c.invited
       repo = $rn; issue = $c.number; title = $c.title; url = $c.url; comments = $c.commentsCount
-      labels = @($c.labels | ForEach-Object { $_.name }); score = $score; localTriage = $tri
+      labels = @($c.labels | ForEach-Object { $_.name }); score = $score; localTriage = $tri; risk = ($riskWhy -join ', ')
       stars = $repoInfo[$rn].stars; license = $repoInfo[$rn].license; defaultBranch = $repoInfo[$rn].defaultBranch; language = $repoInfo[$rn].language
       aiPolicySnippets = $repoInfo[$rn].aiPolicySnippets
     }
@@ -1629,7 +1675,17 @@ try {
       $o = Invoke-CoderAttempt $m $lpf $path $lr $cand.defaultBranch "$($cand.issue)" $true
       $ok = $o.ok; $rep = $o.rep
       if ($ok) { $usedModel = $m; break }
+      # Gemini read the issue and code and chose to stop (BOT_RESULT ok=false, nothing committed): the issue needs a design
+      # decision, is blocked upstream or is unclear. A weaker coder after it only guesses (2026-12-20: mimo spent 8 min each
+      # on stretchly#1788, eslint-config-love#2346 and apexcharts-card#1342 after Helium had refused them for sound reasons).
+      $refused = $m -like 'agy:*' -and $o.commits -eq 0 -and $o.rep -and $o.rep.ok -eq $false
       & git -C $path reset --quiet --hard "origin/$($cand.defaultBranch)" 2>$null; & git -C $path clean -fdq -e .venv -e node_modules 2>$null; Remove-Item $lr -ErrorAction SilentlyContinue
+      if ($refused) {
+        $rs = ([string]$o.rep.summary -replace '\s+', ' ').Trim(); if ($rs.Length -gt 200) { $rs = $rs.Substring(0, 200) + '...' }
+        Write-Log "Coder: $m judged $($cand.repo)#$($cand.issue) unfit$(if ($rs) { " ($rs)" }); not handing it to another coder."
+        Add-Ledger @{ ev = 'coder_refused'; run = $runId; repo = $cand.repo; issue = $cand.issue; model = $m; cat = [string]$cand.cat; reason = $rs }
+        break
+      }
     }
     $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
     if ($ok) {
