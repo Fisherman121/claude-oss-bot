@@ -996,6 +996,30 @@ function Get-LocatedContext([string]$path, [string[]]$files, [string]$text, [int
   return $sb.ToString().TrimEnd()
 }
 
+# Lesson memory: one generalizable sentence per repeated failure (logs/lessons.json, capped at 200, de-duplicated by lesson text).
+# Called when a PR closes unmerged, when the reviewer declines a fix, and when a maintainer asks for changes, so the same mistake
+# is not repeated. $lang is optional: the repo's primary language is fetched on demand. A failure here never aborts the run.
+function Invoke-LessonMemory([string]$kind, [string]$repo, [int]$issue, [string]$lang, [string[]]$fw, [string]$detail) {
+  $f = Join-Path $LogDir 'lessons.json'
+  if (-not (Test-Path $f)) { [IO.File]::WriteAllText($f, '[]', $utf8) }
+  $old = @(@(Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json))
+  if (-not $old.Count) { $old = @(@{}) }
+  $l = @{ lesson = ''; language = ''; framework = ''; failure_type = '' }
+  if (-not $lang) { $lang = Invoke-Gh repo view $repo --json primaryLanguage --jq .primaryLanguage.name }
+  $p = "One generalizable lesson from this failure: $kind in $repo (issue #$issue, language $lang, framework $($fw -join ', ')). $detail Reply as JSON only: {`"lesson`": one sentence, `"language`": the project language, `"framework`": the framework or 'none', `"failure_type`": a short tag}"
+  try { $txt = Invoke-SmallLlm $p 8192 } catch { return $null }
+  if (-not $txt) { return $null }
+  try { $l = $txt | ConvertFrom-Json } catch { return $null }
+  $l.lesson = [string]$l.lesson; $l.lesson = $l.lesson.Substring(0, [Math]::Min(280, $l.lesson.Length)).Trim()
+  $l.language = [string]$l.language; $l.framework = [string]$l.framework; $l.failure_type = [string]$l.failure_type
+  if (-not $l.lesson -or -not $l.language -or -not $l.failure_type) { return $null }
+  $old = @($old) | Where-Object { ([string]$_.lesson) -ne $l.lesson }
+  if ($old.Count -ge 200) { $old = @($old[1..200]) }
+  $old = @(@($old) + $l)
+  [IO.File]::WriteAllText($f, ([string]$old | ConvertTo-Json -Depth 8), $utf8)
+  return $l
+}
+
 # Free planning pass (Gemini, Ollama fallback): repo tree + ripgrep hits for names in the issue -> where/what to change.
 function Get-FixPlan($cand, [string]$body, [string]$path) {
   $ErrorActionPreference = 'Continue'
@@ -1126,6 +1150,8 @@ try {
         if ($p.selfClosed) { Write-Log "PR $($p.url) was closed by the bot itself; $($p.repo) stays eligible." }
         elseif ($applied) { Add-Ledger @{ ev = 'pr_applied'; repo = [string]$p.repo; url = [string]$p.url; cat = [string]$p.cat }; Write-Log "PR $($p.url) was closed but the maintainer applied the change; $($p.repo) stays eligible. Maintainer: $note"; Send-Alert "Fix applied: $($p.repo)" "Closed, but the maintainer applied the change themselves. Maintainer: $note" $p.url 'default' 'white_check_mark' }
         else {
+          $l = Invoke-LessonMemory 'closed' $p.repo $p.issue ([string](Invoke-Gh repo view $p.repo --json primaryLanguage --jq .primaryLanguage.name)) @() ($note)
+          if ($l) { Write-Log "Lesson: $($l.lesson) ($($l.failure_type)) for $($p.repo)#$($p.issue) (closed unmerged)." }
         if ($state.blockedRepos -notcontains $p.repo) { $state.blockedRepos = @($state.blockedRepos) + $p.repo }
         Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again.$(if ($note) { " Maintainer: $note" })"
         Send-Alert "PR closed: $($p.repo)" "Closed without merging; the bot won't contribute to this repo again.$(if ($note) { " Maintainer: $note" })" $p.url 'default' 'x' }
@@ -1145,8 +1171,8 @@ try {
     if (-not $v) { continue }
     $since = [datetime]::Parse(@($v.commits)[-1].committedDate.ToString()).ToUniversalTime()
     if ($p.lastFollowup) { $lf = [datetime]::Parse($p.lastFollowup).ToUniversalTime(); if ($lf -gt $since) { $since = $lf } }
-    $fb = @()
-    foreach ($c in @($v.comments)) { if ($c.author.login -ne $ghUser -and $c.author.login -notmatch $botRx -and $c.body -notmatch $noiseRx) { $fb += [pscustomobject]@{ at = $c.createdAt; who = $c.author.login } } }
+    $fb = @(); $fbText = ''
+    foreach ($c in @($v.comments)) { if ($c.author.login -ne $ghUser -and $c.author.login -notmatch $botRx -and $c.body -notmatch $noiseRx) { $fb += [pscustomobject]@{ at = $c.createdAt; who = $c.author.login }; $fbText = $c.body } }
     foreach ($r in @($v.reviews)) { if ($r.author.login -ne $ghUser -and $r.author.login -notmatch $botRx -and (($r.body -and $r.body -notmatch $noiseRx) -or $r.state -eq 'CHANGES_REQUESTED')) { $fb += [pscustomobject]@{ at = $r.submittedAt; who = $r.author.login } } }
     foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
     # kill switch: a maintainer calling it spam / AI slop pauses everything; a CLA/DCO bot means the owner must act
@@ -1350,7 +1376,10 @@ try {
             if (-not $r.localPath) { $r | Add-Member -Force localPath $b.path }
             $ready += $r; $reviewedNow++
             Write-Log "Review: approved $($b.repo)#$($b.issue)."
-          } else { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' })" }
+          } else {
+            $l = Invoke-LessonMemory 'review declined' $b.repo $b.issue ([string]$b.language) @() ($r.reason)
+            if ($l) { Write-Log "Review: declined $($b.repo)#$($b.issue): $(if ($r) { $r.reason } else { 'no result written' }); lesson: $($l.lesson) ($($l.failure_type))." }
+          }
         }
         Save-Pool 'ready' $ready
         $left = @(Read-Pool 'pending' | Where-Object { $k = "$($_.repo)#$($_.issue)"; @($batch | Where-Object { "$($_.repo)#$($_.issue)" -eq $k }).Count -eq 0 }) + $retry
