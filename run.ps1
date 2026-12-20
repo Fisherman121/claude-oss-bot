@@ -96,6 +96,16 @@ function Get-AiPolicy($docs) {
   }
   return [pscustomobject]@{ banned = $banned; snips = $snips; why = $why }
 }
+# Bug-labelled issues: a code fix whose own new test passes without the fix proves nothing (speculative fixes were half
+# of Claude's declines). Docs/config-only diffs and fixes with no new test are let through to the reviewer.
+function Get-ProofGate($rep, $issue, [string]$path, [string]$base) {
+  $ErrorActionPreference = 'Continue'
+  if ((@($issue.labels | ForEach-Object { [string]$_.name }) -join ' ') -notmatch '(?i)\bbug\b') { return '' }
+  $names = @(& git -C $path diff --name-only "origin/$base...HEAD" 2>$null | Where-Object { $_ })
+  if (-not @($names | Where-Object { $_ -notmatch '(?i)\.(md|rst|txt|json|ya?ml|toml|ini|cfg)$' }).Count) { return '' }
+  if ($null -ne $rep.failsBeforeFix -and $rep.failsBeforeFix -eq $false) { return 'bug fix whose new test also passes without the fix (failsBeforeFix=false)' }
+  return ''
+}
 # For gh commands that print their success line to stderr (pr close, pr merge): Invoke-Gh returns '' for those.
 function Invoke-GhOk {
   $ErrorActionPreference = 'Continue'
@@ -574,7 +584,7 @@ function Invoke-LocalCoder([string]$model, [string]$promptFile, [string]$workPat
 # Only plain test-runner invocations may be re-run by the bot (no shell operators).
 function Get-SafeTestCommand($rep) {
   $cmd = ([string]$rep.testsRun).Trim()
-  if (-not $cmd -or $cmd -match '[&|;<>`$%^]') { return $null }
+  if (-not $cmd -or $cmd -match '[&|;<>`$%^"''()\r\n]|\.\.') { return $null }   # one plain command line, no quoting tricks or path climbing
   $rx = '^(\.venv[\\/](Scripts|bin)[\\/](python(\.exe)?\s+-m\s+pytest|pytest(\.exe)?)|python3?\s+-m\s+pytest|pytest|npm\s+(run\s+)?test|npx\s+(vitest|jest)(\s+run)?|pnpm\s+(run\s+)?test|yarn\s+test|go\s+test|cargo\s+test|dotnet\s+test|(\./)?mvnw(\.cmd)?\s+(-\S+\s+)*test|mvn\s+(-\S+\s+)*test|(\./)?gradlew(\.bat)?\s+(\S+\s+)*test|gradle\s+(\S+\s+)*test|bundle\s+exec\s+(rspec|rake\s+test)|rspec|vendor[\\/]bin[\\/]phpunit|composer\s+test)(\s[\w\s\-./\\:=\[\],@]*)?$'
   if ($cmd -match $rx) { return $cmd } else { return $null }
 }
@@ -1153,11 +1163,15 @@ try {
       Invoke-CiFix $p $fails ([string]$v.baseRefName); $script:progress = $true
     }
     if ($DryRun -or [int]$p.fbCount -gt 0) { continue }   # maintainers engaged: the follow-up stage owns it
-    if ($ageD -ge [double]$cfg.staleCloseDays) {
+    # slow repos get longer: close at max(staleCloseDays, 3 x the repo's median merge time)
+    $closeAt = [double]$cfg.staleCloseDays
+    if ($ageD -ge $closeAt) { $velx = Get-RepoVelocity ([string]$p.repo); if ($velx -and [double]$velx.medianDays -gt 0) { $closeAt = [math]::Max($closeAt, 3 * [double]$velx.medianDays) } }
+    $checksRunning = @($v.statusCheckRollup | Where-Object { $_ -and (@('IN_PROGRESS', 'QUEUED', 'PENDING', 'WAITING', 'REQUESTED') -contains [string]$_.status -or [string]$_.state -eq 'PENDING') }).Count -gt 0
+    if ($ageD -ge $closeAt) {
       $f = Join-Path $RunDir 'close.md'; [IO.File]::WriteAllText($f, [string]$cfg.staleCloseText, $utf8)
       Invoke-Gh pr comment $p.url --body-file $f | Out-Null
       if (Invoke-GhOk pr close $p.url) { $p | Add-Member -Force selfClosed $true; Write-Log "Closed stale PR $($p.url) after $([int]$ageD) days without a maintainer reply."; Send-Alert "Closed stale PR: $($p.repo)" "No maintainer reply in $([int]$ageD) days; closed to free a slot." $p.url 'low' 'broom' }
-    } elseif ($ageD -ge [double]$cfg.pingAfterDays -and -not $p.pinged -and -not $fails.Count -and [string]$v.mergeable -ne 'CONFLICTING' -and @('Saturday', 'Sunday') -notcontains [string](Get-Ist).DayOfWeek) {
+    } elseif ($ageD -ge [double]$cfg.pingAfterDays -and -not $p.pinged -and -not $fails.Count -and -not $checksRunning -and [string]$v.mergeable -ne 'CONFLICTING' -and @('Saturday', 'Sunday') -notcontains [string](Get-Ist).DayOfWeek) {
       $f = Join-Path $RunDir 'ping.md'; [IO.File]::WriteAllText($f, [string]$cfg.pingText, $utf8)
       if (Invoke-Gh pr comment $p.url --body-file $f) { $p | Add-Member -Force pinged ((Get-Ist).ToString('s')); Write-Log "Pinged $($p.url) after $([int]$ageD) quiet days." }
     }
@@ -1259,14 +1273,14 @@ try {
   $repoPool = @{}; $globalIssues = @{}
   # 1a) GLOBAL issue-first search (GraphQL: issue + its repo's stars/size/licence in one call; query text is a
   #     variable sent via --input, so PowerShell quoting can't mangle labels or -linked:pr)
-  $gq = 'query($q:String!,$c:String){search(type:ISSUE,query:$q,first:100,after:$c){pageInfo{endCursor hasNextPage} nodes{... on Issue{number title url body createdAt assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body authorAssociation author{login}}} repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt licenseInfo{key} defaultBranchRef{name} primaryLanguage{name}}}}}}'
+  $gq = 'query($q:String!,$c:String){search(type:ISSUE,query:$q,first:100,after:$c){pageInfo{endCursor hasNextPage} nodes{... on Issue{number title url body createdAt authorAssociation assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body authorAssociation author{login}}} repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt licenseInfo{key} defaultBranchRef{name} primaryLanguage{name}}}}}}'
   $iFrom = $now.AddDays(-[int]$cfg.maxIssueAgeDays).ToString('yyyy-MM-dd'); $iTo = $now.AddDays(-[int]$cfg.minIssueAgeDays).ToString('yyyy-MM-dd')
   $gqFile = Join-Path $RunDir 'gq.json'; $searchCalls = 0; $rawIssues = 0
   $langRank = @{}; $li = 0; foreach ($l in $cfg.languages) { $langRank[[string]$l] = $li; $li++ }
   $catW = Get-CategoryWeights
   Write-Log "Category weights: $((($catW.GetEnumerator() | Sort-Object Value -Descending) | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', ')"
   # 1a) category searches: repos by GitHub topic (with their open labelled issues in the same query), best category first
-  $rq = 'query($q:String!){search(type:REPOSITORY,query:$q,first:30){nodes{... on Repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt homepageUrl owner{__typename} licenseInfo{key} defaultBranchRef{name} primaryLanguage{name} issues(first:12,states:OPEN,labels:["bug","good first issue","help wanted","documentation","easy","good-first-issue","beginner friendly"],orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title url body createdAt assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body authorAssociation author{login}}}}}}}}}'
+  $rq = 'query($q:String!){search(type:REPOSITORY,query:$q,first:30){nodes{... on Repository{nameWithOwner stargazerCount isFork isArchived diskUsage createdAt pushedAt homepageUrl owner{__typename} licenseInfo{key} defaultBranchRef{name} primaryLanguage{name} issues(first:12,states:OPEN,labels:["bug","good first issue","help wanted","documentation","easy","good-first-issue","beginner friendly"],orderBy:{field:CREATED_AT,direction:DESC}){nodes{number title url body createdAt authorAssociation assignees(first:1){totalCount} labels(first:15){nodes{name}} comments(last:8){totalCount nodes{body authorAssociation author{login}}}}}}}}}'
   $catRepos = 0
   foreach ($cat in @($cfg.categories | Sort-Object { -[double]$catW[$_.id] })) {
     $before = $repoPool.Count
@@ -1287,7 +1301,7 @@ try {
         $repoPool[$rn] = [pscustomobject]@{ fullName = $rn; stargazersCount = $rp.stargazerCount; license = [pscustomobject]@{ key = $rp.licenseInfo.key }
           defaultBranch = $rp.defaultBranchRef.name; language = [string]$rp.primaryLanguage.name; size = $rp.diskUsage; cat = $cat.id }
         $globalIssues[$rn] = @($iss | ForEach-Object { [pscustomobject]@{ number = $_.number; title = $_.title; url = $_.url; createdAt = $_.createdAt; body = $_.body
-              comments = @($_.comments.nodes); commentsTotal = [int]$_.comments.totalCount; labels = @($_.labels.nodes); assignees = $(if ([int]$_.assignees.totalCount -gt 0) { @('assigned') } else { @() }) } })
+              authorAssociation = [string]$_.authorAssociation; comments = @($_.comments.nodes); commentsTotal = [int]$_.comments.totalCount; labels = @($_.labels.nodes); assignees = $(if ([int]$_.assignees.totalCount -gt 0) { @('assigned') } else { @() }) } })
       }
       Start-Sleep -Milliseconds 500
     }
@@ -1327,7 +1341,7 @@ try {
           if ($qq.src -ne 'label') { $prioRepos[$rn] = $true }
           if (@($globalIssues[$rn] | Where-Object { $_.number -eq $n.number }).Count -eq 0) {
             $globalIssues[$rn] += [pscustomobject]@{ number = $n.number; title = $n.title; url = $n.url; createdAt = $n.createdAt; body = $n.body
-              comments = @($n.comments.nodes); commentsTotal = [int]$n.comments.totalCount; labels = @($n.labels.nodes); assignees = $(if ([int]$n.assignees.totalCount -gt 0) { @('assigned') } else { @() }) }
+              authorAssociation = [string]$n.authorAssociation; comments = @($n.comments.nodes); commentsTotal = [int]$n.comments.totalCount; labels = @($n.labels.nodes); assignees = $(if ([int]$n.assignees.totalCount -gt 0) { @('assigned') } else { @() }) }
           }
         }
         if (-not $j.data.search.pageInfo.hasNextPage) { break }
@@ -1436,7 +1450,7 @@ try {
         if (Test-LinkedPr $r $i.number) { Add-Why 'issue has linked PR'; continue }
         $maint = @($human | Where-Object { @('OWNER', 'MEMBER', 'COLLABORATOR') -contains [string]$_.authorAssociation })
         $pre += [pscustomobject]@{ repository = [pscustomobject]@{ nameWithOwner = $r }; cat = [string]$repoPool[$r].cat; number = $i.number; title = $i.title; url = $i.url
-          source = $isrc; invited = (@($maint | Where-Object { Test-InviteText ([string]$_.body) }).Count -gt 0); maintainerCommented = ($maint.Count -gt 0)
+          source = $isrc; authorAssociation = [string]$i.authorAssociation; invited = (@($maint | Where-Object { Test-InviteText ([string]$_.body) }).Count -gt 0); maintainerCommented = ($maint.Count -gt 0)
           createdAt = $i.createdAt; commentsCount = @($i.comments).Count; labels = $i.labels; body = $i.body
           recentComments = (@($human | Select-Object -Last 4 | ForEach-Object { $cb = [string]$_.body; if ($cb.Length -gt 600) { $cb = $cb.Substring(0, 600) }; "[$($_.author.login)] $cb" }) -join "`n---`n") }
         $found++
@@ -1511,6 +1525,8 @@ try {
     $score += [math]::Round($vel * [double]$cfg.velocityScoreScale, 1)
     if ($c.invited) { $score += [double]$cfg.invitedBonus } elseif ($c.maintainerCommented) { $score += 4 }
     if ($c.source -eq 'friendly') { $score += [double]$cfg.friendlyBonus }
+    # an issue the maintainers filed themselves is one they want fixed
+    if (@('OWNER', 'MEMBER', 'COLLABORATOR') -contains [string]$c.authorAssociation) { $score += [double]$(if ($null -ne $cfg.maintainerIssueBonus) { $cfg.maintainerIssueBonus } else { 6 }) }
     # "good first issue" alone in a big repo: kept for human newcomers and crowded
     if ($lbl -match 'good first|beginner' -and $lbl -notmatch 'bug|help wanted|doc' -and [int]$repoInfo[$rn].stars -gt 10000) { $score -= 4 }
     # layout bugs with no selector/property to anchor them are guesswork without a browser
@@ -1611,6 +1627,7 @@ try {
     $state.attemptedIssues = @($state.attemptedIssues) + "$($cand.repo)#$($cand.issue)"; Save-State $state
     if ($ok) {
       $gate = Test-FixGate $path $cand.defaultBranch $sz $src
+      if (-not $gate) { $gate = Get-ProofGate $rep $src $path $cand.defaultBranch }
       if ($gate) { Write-Log "Pre-review check rejected $($cand.repo)#$($cand.issue): $gate."; Add-Ledger @{ ev = 'gate'; run = $runId; repo = $cand.repo; issue = $cand.issue; cat = [string]$cand.cat; model = $usedModel; why = $gate }; $ok = $false }
     }
     if ($ok) {
@@ -1698,7 +1715,8 @@ try {
   # ---------- Stage 1b: proactive mode - provable defects found by a linter, no issue needed ----------
   if (-not $localOk -and -not $issueWork -and $cfg.proactive -and (Get-ReviewsLastHour) -lt [int]$cfg.maxReviewsPerHour -and (Test-ClaudeAvailable)) {
     $pLangs = @($cfg.proactiveLanguages)
-    $pool = @($repoInfo.Keys | Where-Object { $pLangs -contains $repoInfo[$_].language -and -not $repoInfo[$_].issueFirst -and $state.attemptedIssues -notcontains "$_#proactive" } | Get-Random -Count 1000 | Select-Object -First ([int]$cfg.proactiveRepos))
+    $friendly = @(@($state.prs) | Where-Object { $_.state -eq 'MERGED' } | ForEach-Object { [string]$_.repo } | Select-Object -Unique)
+    $pool = @($repoInfo.Keys | Where-Object { (-not $cfg.proactiveFriendlyOnly -or $friendly -contains $_) -and $pLangs -contains $repoInfo[$_].language -and -not $repoInfo[$_].issueFirst -and $state.attemptedIssues -notcontains "$_#proactive" } | Get-Random -Count 1000 | Select-Object -First ([int]$cfg.proactiveRepos))
     Write-Log "Proactive: scanning $($pool.Count) vetted repos ($($pLangs -join '/'); error-class checks only)."
     foreach ($r in $pool) {
       if (((Get-Date) - $runStart).TotalMinutes -gt [int]$cfg.localBudgetMinutes) { Write-Log 'Local coding time budget used up.'; break }

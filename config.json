@@ -57,6 +57,7 @@
     "localCoderTimeoutMinutes": 15,
     "claudeFallback": false,
     "proactive": true,
+    "proactiveFriendlyOnly": true,
     "proactiveRepos": 10,
     "proactiveMaxFindings": 6,
     "categories": [
@@ -232,6 +233,7 @@
     "velocityScoreScale": 25,
     "invitedBonus": 10,
     "friendlyBonus": 6,
+    "maintainerIssueBonus": 6,
     "gateSmall": {
         "lines": 120,
         "files": 4
