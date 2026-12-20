@@ -23,10 +23,14 @@ function ConvertTo-NormalizedError([string]$msg) {
   $n = $msg.Trim()
   $n = $n -replace 'https?://\S+', '<url>'
   $n = $n -replace '\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b', '<id>'
-  $n = $n -replace '[A-Za-z]:\\[^\s"''`<>|;,)]*', '<path>'
+  $n = $n -replace '(?<=["''])[A-Za-z]:\\[^"''<>*?|\r\n]+(?=["''])', '<path>'
+  $n = $n -replace '[A-Za-z]:\\(?:(?:[^\\/:*?"<>|;,''`\r\n()]|\([^\\/:*?"<>|;,''`\r\n()]+\))+\\)*[^\s"''`<>|;,)]*', '<path>'
   $n = $n -replace '(?<!\w)(?:\.{0,2}/[\w.\-]+(?:/[\w.\-]+)+|[\w.\-]+(?:/[\w.\-]+){2,})', '<path>'
   $n = $n -replace '[\w.\-]+(?:\\[\w.\-]+)+', '<path>'
-  $n = $n -replace '\b[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\b', '<repo>'
+  if ($Repo) { $n = $n -replace "(?i)(?<![\w./-])$([regex]::Escape($Repo))(?![\w/-])", '<repo>' }
+  $repoRx = '(?i)(?!\d+/\d+\b)(?!(?:http|https|tls|ssl|rtsp|sip|dav|ftp|ws|wss|text|application|multipart|image|audio|video|font|model|message|and|or|yes|no|true|false|on|off|in|out|read|write|pass|fail|open|closed|push|pull|get|set|stdout|stderr|input|output|start|end|up|down|min|max|n|w|c|i|r|a|kb|mb|gb|tb|req|ops|self|logs|tests|dashboard|hooks|bench|src)/)[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?(?![\w/-])'
+  $n = $n -replace "(?<![\w./-])$repoRx(?=#\d+\b)", '<repo>'
+  $n = $n -replace "(?i)(?<=\b(?:for|in|on|of|from|repo:?|clone|cloning|fork|forking|review:?|typo:?|pr:?|against|targeting)\s+)$repoRx", '<repo>'
   $n = $n -replace '#\d+', '#<n>'
   $n = $n -replace '\b0x[0-9a-fA-F]+\b', '<n>'
   $n = $n -replace '\b\d+(?:\.\d+)?(?:ms|s|m|h|d)?\b', '<n>'
@@ -34,7 +38,7 @@ function ConvertTo-NormalizedError([string]$msg) {
 }
 
 function Get-ShortTitle([string]$norm) {
-  $t = ($norm -replace '[\r\n\t]+', ' ' -replace '\s+', ' ').Trim()
+  $t = Format-FollowupReply (($norm -replace '[\r\n\t]+', ' ' -replace '\s+', ' ').Trim())
   if ($t.Length -gt 110) { $t = $t.Substring(0, 107).TrimEnd() + '...' }
   return "Bug: $t"
 }
@@ -52,20 +56,21 @@ $exText
 "@
   $raw = Invoke-SmallLlm $prompt
   if (-not $raw) { return 'Unknown (local model unavailable)' }
+  $c = ''
   try {
     $j = $raw | ConvertFrom-Json
-    $c = ([string]$j.cause -replace '[\r\n]+', ' ' -replace '\s+', ' ').Trim()
-    if ($c) { return $c }
+    $c = [string]$j.cause
   } catch {
     $m = [regex]::Match($raw, '"cause"\s*:\s*"((?:[^"\\]|\\.)*)"')
     if ($m.Success) {
-      try {
-        $c = ([string](('"' + $m.Groups[1].Value + '"') | ConvertFrom-Json) -replace '[\r\n]+', ' ' -replace '\s+', ' ').Trim()
-        if ($c) { return $c }
-      } catch {}
+      try { $c = [string](('"' + $m.Groups[1].Value + '"') | ConvertFrom-Json) } catch {}
     }
   }
-  return 'Unknown (unparseable model reply)'
+  $c = ($c -replace '[\r\n]+', ' ' -replace '\s+', ' ').Trim()
+  if (-not $c) { return 'Unknown (unparseable model reply)' }
+  $c = Format-FollowupReply $c
+  if ($c.Length -gt 240) { $c = $c.Substring(0, 237).TrimEnd() + '...' }
+  return $c
 }
 
 if (-not (Test-Path $logFile)) {
@@ -104,14 +109,16 @@ if (-not $top.Count) {
   exit 0
 }
 
+if (-not $Repo) { Write-Output 'ERROR: config.json is missing selfRepo; aborting.'; exit 1 }
+
 $existingTitles = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-if ($Repo) {
-  $allIssues = @(Invoke-GhJson issue list -R $Repo --state all --limit 500 --json 'title') | Where-Object { $_ }
-  foreach ($iss in $allIssues) {
-    $it = ([string]$iss.title).Trim()
-    if ($it) { [void]$existingTitles.Add($it) }
-  }
-}
+$rawIssues = Invoke-Gh api "repos/$Repo/issues?state=all&per_page=100" --paginate --slurp --jq '[.[][] | select(.pull_request == null) | .title]'
+if ($null -eq $rawIssues -or -not $rawIssues.Trim()) { Write-Output "ERROR: Failed to fetch existing issues for $Repo; aborting to avoid duplicates."; exit 1 }
+try {
+  $parsedIssues = $rawIssues | ConvertFrom-Json
+  if ($null -eq $parsedIssues -or $parsedIssues -isnot [array]) { throw 'expected JSON array' }
+} catch { Write-Output "ERROR: Unparseable issue list for $Repo ($($_.Exception.Message)); aborting to avoid duplicates."; exit 1 }
+foreach ($it in @($parsedIssues)) { $t = ([string]$it).Trim(); if ($t) { [void]$existingTitles.Add($t) } }
 
 $candidates = @()
 foreach ($g in $top) {
@@ -121,7 +128,7 @@ foreach ($g in $top) {
     continue
   }
   $cause = Get-ProbableCause $g.key $g.count $g.examples.ToArray()
-  $safeExamples = @($g.examples | ForEach-Object { $_ -replace '```', "'''" }) -join "`n"
+  $safeExamples = @($g.examples | ForEach-Object { $_ -replace '`{3,}', "'''" }) -join "`n"
   $body = @"
 Harvested from ``logs/bot.log`` (last 24 hours).
 
@@ -153,11 +160,12 @@ if ($DryRun) {
   exit 0
 }
 
-$null = Invoke-Gh label create harvested --color 'd93f0b' --description 'Auto-harvested from logs/bot.log' --force -R $Repo
+$lblOut = Invoke-Gh label create harvested --color 'd93f0b' --description 'Auto-harvested from logs/bot.log' --force -R $Repo
+if ($null -eq $lblOut) { Write-Output "ERROR: Failed to ensure label 'harvested' in $Repo."; exit 1 }
 $tmpDir = Join-Path $env:TEMP "claude-oss-bot-harvest-$PID"
 New-Item -ItemType Directory -Force $tmpDir | Out-Null
 try {
-  $i = 0; $created = 0
+  $i = 0; $created = 0; $failed = 0
   foreach ($c in $candidates) {
     $bf = Join-Path $tmpDir "issue-$i.md"; $i++
     [IO.File]::WriteAllText($bf, $c.body, $utf8)
@@ -169,9 +177,11 @@ try {
       $created++
     } else {
       Write-Output "FAILED to create issue: $($c.title)"
+      $failed++
     }
   }
-  Write-Output "Harvest complete: created $created issue(s)."
+  Write-Output "Harvest complete: created $created issue(s), failed $failed."
+  if ($failed -gt 0) { exit 1 }
 } finally {
   if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue }
 }
