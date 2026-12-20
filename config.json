@@ -167,6 +167,7 @@
     "reviewBudgetPerExtraFixUsd": 0.75,
     "maxBacklog": 6,
     "readyMaxAgeHours": 24,
+    "pendingMaxAgeHours": 96,
     "agyReserveWeeklyPct": 5,
     "agyReserveShortPct": 1,
     "agyDailyMaxPct": 20,
