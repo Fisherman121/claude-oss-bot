@@ -6,7 +6,7 @@ $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Jo
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
-  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
+  'Get-IssueTokens', 'Get-LocatedContext', 'Get-FileHistory', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
   'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
@@ -204,6 +204,25 @@ try {
     Assert 'located: escaping or missing planner paths give nothing' ($esc -eq '') $esc
   }
   Assert 'located: no repo, no output' ((Get-LocatedContext (Join-Path $Bot 'nope') @() 'x_y_z') -eq '')
+  # --- file history (intent hydrator) ---
+  $hr = Join-Path $Bot 'histrepo'; New-Item -ItemType Directory -Force $hr | Out-Null
+  $ErrorActionPreference = 'Continue'
+  & git -C $hr init -q 2>$null; & git -C $hr config user.email t@t; & git -C $hr config user.name t
+  foreach ($fn in 'f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py') {
+    for ($i = 1; $i -le 6; $i++) {
+      [IO.File]::WriteAllText((Join-Path $hr $fn), "def target_fn(x):`n    return x + $i`n`ndef other_fn(x):`n    return x`n", $utf8)
+      & git -C $hr add -- $fn; & git -C $hr commit -qm "fix $fn step $i" 2>$null
+    }
+  }
+  $ErrorActionPreference = 'Stop'
+  $fh = Get-FileHistory $hr @('f1.py') 'Bug in target_fn when x is zero'
+  Assert 'history: includes exact heading and short-date file log' ($fh -match '^Recent history of the files you will touch: do not undo deliberate fixes' -and $fh -match '--- f1\.py' -and $fh -match '[0-9a-f]{7,} \d{4}-\d{2}-\d{2} fix f1\.py step 6') $fh
+  Assert 'history: keeps at most 5 commits per file' ($fh -match 'step 6' -and $fh -match 'step 2' -and $fh -notmatch 'step 1\b') $fh
+  Assert 'history: adds -L log for named existing function only' ($fh -match 'function target_fn:' -and $fh -notmatch 'other_fn') $fh
+  $fh5 = Get-FileHistory $hr @('f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py') 'Bug in target_fn'
+  Assert 'history: at most 4 files' ($fh5 -match '--- f4\.py' -and $fh5 -notmatch '--- f5\.py') $fh5
+  Assert 'history: capped at 40 lines' (@($fh5 -split "`n").Count -le 40) "lines=$(@($fh5 -split "`n").Count)"
+  Assert 'history: missing repo, non-git dir, and escaping path give empty string' ((Get-FileHistory (Join-Path $Bot 'nope') @('f1.py') '') -eq '' -and (Get-FileHistory $Bot @('config.json') '') -eq '' -and (Get-FileHistory $hr @('..\x.py') '') -eq '')
   # --- retry after a run without any commit ---
   $sv = Get-RetryNote 'salvage' @(' M src/a.py', '?? scratch.py') ' src/a.py | 4 ++--' 6
   Assert 'retry note: salvage lists the changed files and forbids starting over' ($sv -match 'src/a\.py' -and $sv -match 'scratch\.py' -and $sv -match 'uncommitted' -and $sv -match 'about 6 minutes')
@@ -225,8 +244,9 @@ try {
 
   # --- templates ---
   foreach ($t in 'LOCAL_CODER.md', 'REVIEW_BATCH.md', 'CI_FIX.md', 'SELF_CODER.md', 'SELF_REVIEW.md') {
-    if (Test-Path (Join-Path $Bot $t)) { $x = Expand-Template $t @{ ISSUE = 1 }; Assert "template $t loads" ($x.Length -gt 100) }
+    if (Test-Path (Join-Path $Bot $t)) { $x = Expand-Template $t @{ ISSUE = 1; HISTORY = 'HIST_MARKER' }; Assert "template $t loads" ($x.Length -gt 100) }
   }
+  Assert 'template LOCAL_CODER.md expands HISTORY placeholder' ((Expand-Template 'LOCAL_CODER.md' @{ HISTORY = 'HIST_MARKER' }) -match 'HIST_MARKER')
   # --- pools ---
   Save-Pool 'pending' @([pscustomobject]@{ repo = 'a/b'; issue = 1 }, [pscustomobject]@{ repo = 'c/d'; issue = 2 })
   Assert 'pool round-trips two items' (@(Read-Pool 'pending').Count -eq 2)
