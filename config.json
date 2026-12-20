@@ -51,7 +51,7 @@
     "ollamaUrl": "http://localhost:11434",
     "localCoderModel": "mimo-v2.6:9b",
     "localCoderMaxCandidates": 4,
-    "localCoderTimeoutMinutes": 10,
+    "localCoderTimeoutMinutes": 15,
     "claudeFallback": true,
     "proactive": true,
     "proactiveRepos": 10,
@@ -166,7 +166,7 @@
     "readyMaxAgeHours": 24,
     "agyReserveWeeklyPct": 5,
     "agyReserveShortPct": 1,
-    "primaryCoder": "agy:Gemini Helium (High)",
+    "primaryCoder": "mimo-v2.6:9b",
     "coders": [
         "mimo-v2.6:9b",
         "agy:Gemini Helium (High)"
@@ -199,8 +199,8 @@
     "maxRepoSizeKb": 100000,
     "repoRejectCacheHours": 168,
     "agyTimeoutMinutes": 15,
-    "noEditAbortMinutes": 5,
-    "localMaxTurns": 30,
+    "noEditAbortMinutes": 8,
+    "localMaxTurns": 50,
     "setupTimeoutMinutes": 6,
     "proactiveLanguages": [
         "Python",
@@ -219,7 +219,7 @@
     "maxOpenPerOrg": 2,
     "spamPauseHours": 24,
     "claSignedOwners": [],
-    "localCodersEnabled": false,
+    "localCodersEnabled": true,
     "velocityCacheDays": 7,
     "maxMedianMergeDays": 14,
     "velocityScoreScale": 15,
@@ -254,7 +254,7 @@
     "pingText": "Hi! Just a gentle bump on this one. Happy to adjust anything, or feel free to close it if it isn't needed.",
     "staleCloseText": "Closing this to keep your PR queue tidy, since it hasn't had any activity for a while. Feel free to reopen it if it's still useful. Thanks!",
     "selfRepo": "Fisherman121/claude-oss-bot",
-    "selfCoder": "agy:Gemini Helium (High)",
+    "selfCoder": "mimo-v2.6:9b",
     "selfLocalCoder": "mimo-v2.6:9b",
     "selfReviewer": "agy:Gemini Helium (High)",
     "selfMaxTasks": 3,
@@ -268,7 +268,7 @@
     "selfAuditMaxIssues": 3,
     "selfAuditMaxLines": 80,
     "selfAuditWhenIdle": true,
-    "selfAuditPerDay": 2,
+    "selfAuditPerDay": 1,
     "selfAuditAreas": [
         "run.ps1: discovery, vetting and triage",
         "run.ps1: coding, setup and the pre-review gate",
@@ -277,10 +277,5 @@
         "self-work.ps1 and the tests folder",
         "dashboard/server.js (API, file access, caching)",
         "dashboard/src (React UI)"
-    ],
-    "selfAuditBoost": {
-        "until": "2026-12-21T00:00:00",
-        "maxIssues": 10,
-        "perDay": 7
-    }
+    ]
 }
