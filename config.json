@@ -271,6 +271,7 @@
     "selfMaxTasks": 3,
     "selfFixRounds": 1,
     "selfMergeMax": 10,
+    "selfMergeImmediately": true,
     "selfMergeBudgetUsd": 1,
     "selfProtectedPaths": "^(\\.gitignore|self-work\\.ps1|install-task\\.ps1|uninstall\\.ps1|local-coder-settings\\.json|tests/|SELF_REVIEW\\.md|SELF_CODER\\.md)",
     "selfProtectedRx": "Get-PacingBlock|Get-BotPause|Set-BotPause|spamRx|claSignedOwners|agyReserve|maxPrsPerDay|maxOpen|gh pr (create|merge)|git push|gemini\\.key|ntfy\\.topic|Test-FixGate|Test-ClaudeAvailable",
