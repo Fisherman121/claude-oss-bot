@@ -123,6 +123,8 @@ try {
   Assert 'retry note: salvage lists the changed files and forbids starting over' ($sv -match 'src/a\.py' -and $sv -match 'scratch\.py' -and $sv -match 'uncommitted' -and $sv -match 'about 6 minutes')
   $nd = Get-RetryNote 'nudge' @() '' 5
   Assert 'retry note: nudge asks for a first edit and allows ok=false' ($nd -match 'first edit' -and $nd -match 'ok=false')
+  $rp = Get-RetryNote 'report' @() '' 4
+  Assert 'retry note: report asks only for the missing BOT_RESULT.json' ($rp -match 'already committed' -and $rp -match 'BOT_RESULT\.json' -and $rp -match 'Do NOT redo')
   $script:runStart = Get-Date
   Assert 'retry minutes: full allowance at the start of a run' ((Get-RetryMinutes) -eq 6) "$(Get-RetryMinutes)"
   $script:runStart = (Get-Date).AddMinutes(-[double]$cfg.localBudgetMinutes + 2)

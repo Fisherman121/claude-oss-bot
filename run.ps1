@@ -498,6 +498,9 @@ function Get-RetryNote([string]$kind, [string[]]$dirty, [string]$stat, [double]$
   if ($kind -eq 'salvage') {
     return "PREVIOUS ATTEMPT: you ran out of time or turns before committing. Your edits are still in the working tree, uncommitted:`n``````n$((@($dirty) | Select-Object -First 20) -join "`n")`n$stat`n``````nDo NOT start over and do NOT explore the repository again. Run ``git diff`` to review your own edits, delete scratch or debug files you created that are not part of the fix, run the test command, fix only what still fails, then commit and write BOT_RESULT.json. You have about $([int]$minutes) minutes; if the edits cannot be made to work quickly, write BOT_RESULT.json with ok=false."
   }
+  if ($kind -eq 'report') {
+    return "PREVIOUS ATTEMPT: your fix is already committed on this branch, but you ran out of turns before writing BOT_RESULT.json. Do NOT redo or explore anything. Run the test command once, then write BOT_RESULT.json (step 7) with the real result. Change code only if the test fails and the fix is obvious. You have about $([int]$minutes) minutes."
+  }
   return "PREVIOUS ATTEMPT: you made no edits before the time limit because you kept searching. The planner notes and located code above say where to work. Make your first edit within your next 5 tool calls, then test, commit and write BOT_RESULT.json. You have about $([int]$minutes) minutes. If you really cannot tell how to fix it, write BOT_RESULT.json with ok=false instead of searching further."
 }
 
@@ -530,16 +533,18 @@ function Invoke-CoderAttempt([string]$m, [string]$lpf, [string]$path, [string]$l
     }
   }
   # No commit at all. Real mimo failures had edits sitting uncommitted when the turn cap or the timeout hit; starting over on Gemini threw that away.
-  if (-not $o.ok -and $o.commits -eq 0 -and $cfg.coderRetry -and $m -notlike 'agy:*') {
+  # Also: committed but no BOT_RESULT.json (turn cap right after the commit): the work is fine, the bot just has no report to go on.
+  if (-not $o.ok -and $cfg.coderRetry -and $m -notlike 'agy:*' -and ($o.commits -eq 0 -or -not $o.rep)) {
     $rm = Get-RetryMinutes
+    if ($o.commits -gt 0) { $rm = [Math]::Min($rm, 4) }
     if ($rm -ge 2) {
-      $dirty = @(Get-DirtyFiles $path); $kind = if ($dirty.Count) { 'salvage' } else { 'nudge' }
+      $dirty = @(Get-DirtyFiles $path); $kind = if ($o.commits -gt 0) { 'report' } elseif ($dirty.Count) { 'salvage' } else { 'nudge' }
       $dstat = (@(& git -C $path diff --stat HEAD 2>$null) | Select-Object -Last 25) -join "`n"
-      Write-Log "Coder: $m made no commit ($kind, $($dirty.Count) changed file(s)); retrying once for up to $rm min."
+      Write-Log "Coder: $m $(if ($kind -eq 'report') { 'committed but wrote no BOT_RESULT.json' } else { "made no commit" }) ($kind, $($dirty.Count) changed file(s)); retrying once for up to $rm min."
       $retry = (Get-Content $lpf -Raw -Encoding UTF8) + "`n`n" + (Get-RetryNote $kind $dirty $dstat $rm)
       $rpf = "$base.retry-prompt.md"; [IO.File]::WriteAllText($rpf, $retry, $utf8)
       Remove-Item $lr -ErrorAction SilentlyContinue
-      $stat2 = Invoke-LocalCoder $m $rpf $path "$base.retry.json" $rm $(if ($cfg.coderRetryMaxTurns) { [int]$cfg.coderRetryMaxTurns } else { 25 })
+      $stat2 = Invoke-LocalCoder $m $rpf $path "$base.retry.json" $rm $(if ($kind -eq 'report') { 12 } elseif ($cfg.coderRetryMaxTurns) { [int]$cfg.coderRetryMaxTurns } else { 25 })
       $o = Get-CoderOutcome $path $lr $defBranch $needTests
       if ($o.ok) { $c2 = Get-SafeTestCommand $o.rep; if ($c2) { $t2 = Invoke-TestCommand $c2 $path "$base.tests2.txt"; if (-not $t2.passed) { $o.ok = $false } } }
       $stat = [pscustomobject]@{ seconds = $stat.seconds + $stat2.seconds; turns = [int]$stat.turns + [int]$stat2.turns }
