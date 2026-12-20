@@ -55,7 +55,7 @@
     "localCoderModel": "mimo-v2.6:9b",
     "localCoderMaxCandidates": 4,
     "localCoderTimeoutMinutes": 15,
-    "claudeFallback": true,
+    "claudeFallback": false,
     "proactive": true,
     "proactiveRepos": 10,
     "proactiveMaxFindings": 6,
@@ -214,7 +214,7 @@
         "TypeScript"
     ],
     "maxTypoPrsPerDay": 2,
-    "typoMinFixes": 2,
+    "typoMinFixes": 5,
     "followupBudgetUsd": 0.75,
     "maxFollowupsPerPr": 2,
     "maxPrsPerDay": 12,
@@ -250,8 +250,8 @@
         "feel free to open a PR",
         "feel free to submit a PR"
     ],
-    "pingAfterDays": 7,
-    "staleCloseDays": 21,
+    "pingAfterDays": 21,
+    "staleCloseDays": 45,
     "categoryExploreShare": 0.2,
     "coderAbVariants": [
         "agy:Gemini Helium (High)",
