@@ -8,6 +8,9 @@ Budget is shared: be efficient, and decide quickly on any fix that is clearly no
 
 Your job is quality control, not rewriting. Be strict: maintainers are flooded with low-quality AI PRs.
 
+## Lessons from earlier attempts
+{{LESSONS}}
+
 For each fix:
 1. Re-check the issue is still open, unclaimed (no one asked to take it, said they are working on it or
    posted a fix or branch, in any language; no maintainer said they'd do it) and has no linked PR:

@@ -7,7 +7,8 @@ if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
   'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
-  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty'
+  'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty',
+  'Get-JsonLessons', 'Get-RepoLanguage', 'Get-TopLessons', 'Invoke-LessonMemory', 'Test-ChangeRequest'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
 $utf8 = New-Object System.Text.UTF8Encoding $false
