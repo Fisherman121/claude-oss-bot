@@ -1057,6 +1057,15 @@ function Get-LintFindings([string]$lang, [string]$path, [string]$logBase) {
   return $null
 }
 
+# Proactive linter: PS 5.1 unrolls an if-expression whose single branch is an array into one
+# [PSCustomObject], whose .Count is $null, so a 1-finding repo was skipped. This helper always
+# returns a real array, including when the linter reported nothing at all.
+function Get-ProactiveFindings([pscustomobject]$lint) {
+  if ($null -eq $lint) { return @() }
+  if ($null -eq $lint.finds) { return @() }
+  return $lint.finds
+}
+
 function Expand-Template([string]$name, [hashtable]$vars) {
   $t = Get-Content (Join-Path $Bot $name) -Raw -Encoding UTF8
   foreach ($k in $vars.Keys) { $t = $t.Replace("{{$k}}", [string]$vars[$k]) }
@@ -1803,7 +1812,7 @@ try {
       $ErrorActionPreference = 'Stop'
       $state.attemptedIssues = @($state.attemptedIssues) + "$r#proactive"; Save-State $state
       $lint = Get-LintFindings $plang $path (Join-Path $RunDir "lint-$repoName")
-      $finds = @(if ($lint) { $lint.finds })
+      $finds = Get-ProactiveFindings $lint
       $tool = if ($lint) { $lint.tool } else { 'n/a' }
       if ($finds.Count -lt 1 -or $finds.Count -gt [int]$cfg.proactiveMaxFindings) {
         Write-Log "Proactive: $r ($tool) -> $($finds.Count) findings (want 1-$($cfg.proactiveMaxFindings)); skip."

@@ -6,7 +6,7 @@ $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Jo
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
   'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Test-PublishHold', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
-  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
+  'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported', 'Get-ProactiveFindings',
   'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-IssueRisk', 'Get-RepoFailPenalty'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
 
@@ -244,19 +244,26 @@ try {
   # --- proactive linter findings (run.ps1) ---
   # PS 5.1 unrolls an if-expression whose single branch is an array into one
   # [PSCustomObject], whose .Count is $null, so a 1-finding repo was skipped.
-  # Wrapping the whole conditional in @( ... ) keeps a 1-element array either way.
-  $f = @(if ($lint) { $lint.finds })
+  # Get-ProactiveFindings always returns a real array, including when the linter
+  # reported nothing; one real finding must stay a 1-element array.
   $lint = [pscustomobject]@{ tool = 'ruff'; finds = @([pscustomobject]@{ file = 'a.py'; line = 3; code = 'E501'; msg = 'line too long' }) }
-  $finds = @(if ($lint) { $lint.finds })
+  $finds = Get-ProactiveFindings $lint
   Assert 'proactive: one finding stays a 1-element array' ($finds.Count -eq 1) "count=$($finds.Count)"
   $lint.finds = @(
       [pscustomobject]@{ file = 'a.py'; line = 3; code = 'E501'; msg = 'line too long' },
       [pscustomobject]@{ file = 'b.py'; line = 4; code = 'E129'; msg = 'missing blank line' })
-  $finds = @(if ($lint) { $lint.finds })
+  $finds = Get-ProactiveFindings $lint
   Assert 'proactive: several findings stay a multi-element array' ($finds.Count -eq 2) "count=$($finds.Count)"
+  $lint = [pscustomobject]@{ tool = 'tsc'; finds = @() }
+  $finds = Get-ProactiveFindings $lint
+  Assert 'proactive: empty findings is an empty array' ($finds.Count -eq 0) "count=$($finds.Count)"
   $lint = $null
-  $finds = @(if ($lint) { $lint.finds })
+  $finds = Get-ProactiveFindings $lint
   Assert 'proactive: no findings is an empty array' ($finds.Count -eq 0) "count=$($finds.Count)"
+  # the edge case the bug hunt reported: a non-null linter object with null .finds
+  $lint = [pscustomobject]@{ tool = 'govet'; finds = $null }
+  $finds = Get-ProactiveFindings $lint
+  Assert 'proactive: null .finds is an empty array' ($finds.Count -eq 0) "count=$($finds.Count)"
 } catch { Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $script:fails++ }
 finally { Set-Location $env:TEMP; Remove-Item -Recurse -Force $Bot -ErrorAction SilentlyContinue }
 Write-Host "unit tests: $script:fails failure(s)"
