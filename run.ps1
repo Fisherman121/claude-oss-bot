@@ -1307,7 +1307,7 @@ try {
   }
   function Open-Pr($res, [string]$kind, [string]$model) {
     $base = [string]$res.baseBranch
-    $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>Opened by an automated contributor pipeline run by @${ghUser}: an AI model wrote this fix and a second AI model reviewed it; no human reviewed it before it was opened. Verified locally with ``$($res.testsRun)``. @$ghUser is responsible for it and will follow up on feedback. If it is not wanted, close it and the pipeline will not return to this repository.</sub>" }
+    $footer = if ($res.footer) { [string]$res.footer } else { "`n`n---`n<sub>Opened by an automated contributor pipeline run by @${ghUser}, who monitors every PR it opens: an AI model wrote this fix and a second AI model reviewed it. Verified locally with ``$($res.testsRun)``. @$ghUser is responsible for it and follows up on feedback. If it is not wanted, close it and the pipeline will not return to this repository.</sub>" }
     $bodyFile = Join-Path $RunDir "pr-body-$($res.issue).md"; [IO.File]::WriteAllText($bodyFile, ([string]$res.body + $footer), $utf8)
     $forkOwner = ([string]$res.fork).Split('/')[0]
     $url = Invoke-Gh pr create -R $res.repo --head "$($forkOwner):$($res.branch)" --base $base --title (([string]$res.title).Replace('"', "'")) --body-file $bodyFile
@@ -1985,7 +1985,7 @@ try {
     $tbody = "Fixes $($localOk.count) spelling mistake$(if($localOk.count -ne 1){'s'}) in the documentation. Documentation only; no code is changed.`n`n| File | Fix |`n|---|---|`n$($localOk.table)"
     $resObj = [pscustomobject]@{ status = 'ready'; repo = $c.repo; issue = 0; branch = $localOk.branch; fork = "$ghUser/$($localOk.repoName)"; baseBranch = $c.defaultBranch
       title = 'docs: fix typos'; body = $tbody; testsRun = 'codespell (documentation-only change)'; testsPassed = $true; localPath = $localOk.path
-      footer = "`n`n---`n<sub>Opened by an automated contributor pipeline run by @${ghUser}: typos found with codespell, each one checked by an AI model; no human reviewed this before it was opened. If it is not wanted, close it and the pipeline will not return to this repository.</sub>" }
+      footer = "`n`n---`n<sub>Opened by an automated contributor pipeline run by @${ghUser}, who monitors every PR it opens: typos found with codespell, each one checked by an AI model. If it is not wanted, close it and the pipeline will not return to this repository.</sub>" }
     [IO.File]::WriteAllText($resultFile, ($resObj | ConvertTo-Json -Depth 4), $utf8)
   } elseif ($localOk -and $localOk.mode -eq 'proactive') {
     $c = $localOk.cand

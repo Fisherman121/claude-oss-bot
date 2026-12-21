@@ -38,8 +38,8 @@ and opens the pull request from the owner's GitHub account. Fully unattended on 
     fork and writes a result per fix. The result must match the queued repo/issue/fork/base, the diff must be within
     `maxDiffLines` / `maxChangedFiles` (400 / 10) and the fork branch must be the reviewed commit.
 11. **Publish** — caps (`maxPrsPerDay` 12, `maxOpenBotPRs` 15), pacing (1 open PR per repo, 2 after a merge,
-    `repoCooldownHours` 48), issue still open and unclaimed, then `gh pr create`. The PR footer says it was opened by an
-    automated pipeline and that no human reviewed it first.
+    `repoCooldownHours` 48), issue still open and unclaimed, then `gh pr create`. The PR footer says an automated pipeline
+    opened it, that AI models wrote and reviewed it, and that the owner monitors every PR.
 - Side modes: proactive linter PRs (ruff / go vet / tsc) only in repos that already merged a bot PR; typo PRs
   (codespell, ≥`typoMinFixes` 5, ≤`maxTypoPrsPerDay` 2).
 - **Continuous mode**: a run that made progress starts the next one at once; otherwise the hourly trigger does.
