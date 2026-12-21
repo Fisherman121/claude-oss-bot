@@ -1288,10 +1288,10 @@ try {
       $pb = Get-PacingBlock ([string]$it.repo) @() @($st0.prs)
       if ($pb) { Write-Log "Approved fix $($it.repo)#$($it.issue) waits: $pb."; $keep += $it; continue }
       $why = @()
-      $iv = Invoke-GhJson issue view $it.issue -R $it.repo --json 'state,comments'
-      if (-not $iv) { $why += 'issue unreadable' } elseif ($iv.state -ne 'OPEN') { $why += 'issue closed' }
+      $iv = if ([int]$it.issue -gt 0) { Invoke-GhJson issue view $it.issue -R $it.repo --json 'state,comments' } else { $null }   # proactive fixes (issue 0) have no issue to check
+      if ([int]$it.issue -le 0) { } elseif (-not $iv) { $why += 'issue unreadable' } elseif ($iv.state -ne 'OPEN') { $why += 'issue closed' }
       elseif (@($iv.comments | Where-Object { [datetime]::Parse($_.createdAt.ToString()) -gt [datetime]::Parse([string]$it.at).ToUniversalTime() -and [string]$_.author.login -ne $ghUser -and ((Test-ClaimText ([string]$_.body)) -or $_.body -match '(?i)(fix (branch|is) (is )?ready|github\.com/[\w.-]+/[\w.-]+/(pull|compare|commit)/|修复|提交|対応します)') }).Count -gt 0) { $why += 'claimed after review' }
-      if (Test-LinkedPr $it.repo ([int]$it.issue)) { $why += 'a PR is now linked' }
+      if ([int]$it.issue -gt 0 -and (Test-LinkedPr $it.repo ([int]$it.issue))) { $why += 'a PR is now linked' }
       if ([int]$it.issue -gt 0 -and (Test-DuplicatePr $it.repo ([int]$it.issue))) { $why += 'another open PR mentions the issue' }
       if (-not (Invoke-Gh api "repos/$($it.fork)/branches/$($it.branch)" --jq .name)) { $why += 'branch missing on fork' }
       if ($why.Count) { Write-Log "Queued fix $($it.repo)#$($it.issue) dropped: $($why -join '; ')."; $state.attemptedIssues = @($state.attemptedIssues) + "$($it.repo)#$($it.issue)"; Save-State $state; continue }
