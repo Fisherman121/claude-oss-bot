@@ -37,7 +37,7 @@ and opens the pull request from the owner's GitHub account. Fully unattended on 
 10. **Review** — when `reviewBatchSize` (3) fixes wait, one Claude session reviews them all, pushes approved ones to the
     fork and writes a result per fix. The result must match the queued repo/issue/fork/base, the diff must be within
     `maxDiffLines` / `maxChangedFiles` (400 / 10) and the fork branch must be the reviewed commit.
-11. **Publish** — caps (`maxPrsPerDay` 12, `maxOpenBotPRs` 15), pacing (1 open PR per repo, 2 after a merge,
+11. **Publish** — caps (`maxPrsPerDay` 12, `maxOpenBotPRs` 15), pacing (`minPrGapMinutes` 30 between PRs, 1 open PR per repo, 2 after a merge,
     `repoCooldownHours` 48), issue still open and unclaimed, then `gh pr create`. The PR footer says an automated pipeline
     opened it, that AI models wrote and reviewed it, and that the owner monitors every PR.
 - Side modes: proactive linter PRs (ruff / go vet / tsc) only in repos that already merged a bot PR; typo PRs

@@ -222,6 +222,7 @@
     "followupBudgetUsd": 0.75,
     "maxFollowupsPerPr": 2,
     "maxPrsPerDay": 12,
+    "minPrGapMinutes": 30,
     "maxOpenPerRepo": 1,
     "maxOpenPerRepoAfterMerge": 2,
     "repoCooldownHours": 48,
