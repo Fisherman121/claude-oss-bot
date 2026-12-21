@@ -344,6 +344,8 @@ function Invoke-CiFix($p, $fails, [string]$base) {
 
 # Kill switch: a maintainer calling our PRs spam pauses the whole bot (logs/pause.json) until the owner looks.
 function Get-BotPause { $f = Join-Path $LogDir 'pause.json'; if (Test-Path $f) { try { $p = Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json; if ([datetime]::Parse([string]$p.until) -gt (Get-Date)) { return $p } } catch {} }; return $null }
+# maintainer objections that pause the whole bot (checked on open PRs and on the closing comment of a closed one)
+$spamRx = '(?i)\bspam\b|ai[- ]?slop|\bslop\b|please stop|stop (sending|opening|submitting)|(don''t|do not) (send|open|submit) (more|any|these|such)|low[- ]effort (ai|pr|bot)|bot[- ]spam|report(ing|ed)? (this|your|the) (github )?(account|user|bot)|inauthentic|no human (here|involved|behind)|not (a |even a )?human|terms of service|\bToS\b'
 function Set-BotPause([string]$why, [string]$url) {
   $until = (Get-Date).AddHours([double]$cfg.spamPauseHours)
   [IO.File]::WriteAllText((Join-Path $LogDir 'pause.json'), (@{ until = $until.ToString('o'); why = $why; url = $url } | ConvertTo-Json), $utf8)
@@ -1161,6 +1163,8 @@ try {
         elseif ($applied) { Add-Ledger @{ ev = 'pr_applied'; repo = [string]$p.repo; url = [string]$p.url; cat = [string]$p.cat }; Write-Log "PR $($p.url) was closed but the maintainer applied the change; $($p.repo) stays eligible. Maintainer: $note"; Send-Alert "Fix applied: $($p.repo)" "Closed, but the maintainer applied the change themselves. Maintainer: $note" $p.url 'default' 'white_check_mark' }
         else {
         if ($state.blockedRepos -notcontains $p.repo) { $state.blockedRepos = @($state.blockedRepos) + $p.repo }
+        $objRx = @($info.comments | Where-Object { [string]$_.author.login -ne $ghUser -and [string]$_.author.login -notmatch $botRx -and [string]$_.body -match $spamRx })
+        if ($objRx.Count -and -not $p.spamFlag) { $p | Add-Member -Force spamFlag $true; Set-BotPause "maintainer $($objRx[0].author.login) objected when closing $($p.repo)" $p.url }
         Write-Log "PR $($p.url) was closed unmerged; not contributing to $($p.repo) again.$(if ($note) { " Maintainer: $note" })"
         Send-Alert "PR closed: $($p.repo)" "Closed without merging; the bot won't contribute to this repo again.$(if ($note) { " Maintainer: $note" })" $p.url 'default' 'x' }
       }
@@ -1184,7 +1188,6 @@ try {
     foreach ($r in @($v.reviews)) { if ($r.author.login -ne $ghUser -and $r.author.login -notmatch $botRx -and (($r.body -and $r.body -notmatch $noiseRx) -or $r.state -eq 'CHANGES_REQUESTED')) { $fb += [pscustomobject]@{ at = $r.submittedAt; who = $r.author.login } } }
     foreach ($c in @(Invoke-GhJson api "repos/$o/$n/pulls/$num/comments")) { if ($c -and $c.user.login -ne $ghUser -and $c.user.login -notmatch $botRx -and $c.user.type -ne 'Bot') { $fb += [pscustomobject]@{ at = $c.created_at; who = $c.user.login } } }
     # kill switch: a maintainer calling it spam / AI slop pauses everything; a CLA/DCO bot means the owner must act
-    $spamRx = '(?i)\bspam\b|ai[- ]?slop|\bslop\b|please stop|stop (sending|opening|submitting)|(don''t|do not) (send|open|submit) (more|any|these|such)|low[- ]effort (ai|pr|bot)|bot[- ]spam'
     $hits = @(@($v.comments) + @($v.reviews) | Where-Object { $_ -and [string]$_.author.login -ne $ghUser -and [string]$_.author.login -notmatch $botRx -and [string]$_.body -match $spamRx })
     if ($hits.Count -and -not $p.spamFlag) { $p | Add-Member -Force spamFlag $true; Save-State $state; Set-BotPause "maintainer $($hits[0].author.login) objected on $($p.repo)" $p.url }
     $cla = @(@($v.comments) | Where-Object { $_ -and [string]$_.author.login -match $botRx -and [string]$_.body -match '(?i)contributor license agreement|\bCLA\b|sign(ed)?[- ]off|\bDCO\b' -and [string]$_.body -notmatch '(?i)(all|have) (signed|agreed)|CLA (signed|check passed)|✅' })
