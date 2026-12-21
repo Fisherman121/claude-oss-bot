@@ -5,7 +5,7 @@ $Root = Split-Path $PSScriptRoot -Parent
 $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'run.ps1'), [ref]$null, [ref]$e)
 if ($e.Count) { Write-Host "FAIL run.ps1 has $($e.Count) parse error(s)"; exit 1 }
 $names = 'Get-Ist', 'Write-Log', 'Read-State', 'Save-State', 'Get-PacingBlock', 'Get-GammaSample', 'Get-BetaSample', 'Get-CategoryWeights',
-  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Test-PublishHold', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
+  'Test-ClaudeAvailable', 'Set-ClaudeLimit', 'Test-FixGate', 'Get-CoderOrder', 'Expand-Template', 'Read-Pool', 'Save-Pool', 'Test-PublishHold', 'Test-PrGap', 'Get-BotPause', 'Send-Alert', 'Get-AgyDayBudget',
   'Get-IssueTokens', 'Get-LocatedContext', 'Get-RetryNote', 'Get-RetryMinutes', 'Get-DirtyFiles', 'Get-PyDependencyGroups', 'Test-LanguageSupported',
   'Test-ClaimText', 'Test-InviteText', 'Write-FileAtomic', 'Invoke-GhOk', 'Format-FollowupReply', 'Get-AiPolicy', 'Get-RepoPolicyDocs', 'Get-IssueRisk', 'Get-RepoFailPenalty'
 foreach ($f in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -in $names }, $false)) { . ([scriptblock]::Create($f.Extent.Text)) }
@@ -265,6 +265,13 @@ try {
   Assert 'publish mode unset is not held' (-not (Test-PublishHold))
   $cfg | Add-Member -Force publishMode 'hold'
   Assert 'publish mode hold is held' (Test-PublishHold)
+  $cfg | Add-Member -Force minPrGapMinutes 30
+  $recent = [pscustomobject]@{ at = (Get-Ist).AddMinutes(-10).ToString('s') }; $old = [pscustomobject]@{ at = (Get-Ist).AddMinutes(-45).ToString('s') }
+  Assert 'PR gap: a PR 10 min ago blocks' (Test-PrGap @($old, $recent))
+  Assert 'PR gap: a PR 45 min ago does not block' (-not (Test-PrGap @($old)))
+  Assert 'PR gap: no PRs does not block' (-not (Test-PrGap @()))
+  $cfg | Add-Member -Force minPrGapMinutes 0
+  Assert 'PR gap: 0 disables it' (-not (Test-PrGap @($recent)))
 } catch { Write-Host "FAIL unexpected error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"; $script:fails++ }
 finally { Set-Location $env:TEMP; Remove-Item -Recurse -Force $Bot -ErrorAction SilentlyContinue }
 Write-Host "unit tests: $script:fails failure(s)"
