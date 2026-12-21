@@ -195,7 +195,7 @@ function Read-State {
     if (Test-Path $StateFile) { Send-Alert 'Bot state unreadable' "state.json and its backup are both unreadable; the bot stopped instead of forgetting its open PRs." '' 'urgent' 'warning'; throw "state.json unreadable" }
     $s = [pscustomobject]@{}
   }
-  foreach ($k in 'windows', 'prs', 'attemptedIssues', 'blockedRepos') {
+  foreach ($k in 'windows', 'prs', 'attemptedIssues', 'blockedRepos', 'claOrgs') {
     if (-not ($s.PSObject.Properties.Name -contains $k)) { $s | Add-Member $k @() }
     $s.$k = @($s.$k | Where-Object { $_ -ne $null })
   }
@@ -1175,7 +1175,7 @@ try {
   $needs = $null
   foreach ($p in $openPrs) {
     $o, $n = $p.repo.Split('/'); $num = ($p.url -split '/')[-1]
-    $v = Invoke-GhJson pr view $p.url --json 'commits,comments,reviews,reviewDecision'
+    $v = Invoke-GhJson pr view $p.url --json 'commits,comments,reviews,reviewDecision,statusCheckRollup'
     if (-not $v) { continue }
     $since = [datetime]::Parse(@($v.commits)[-1].committedDate.ToString()).ToUniversalTime()
     if ($p.lastFollowup) { $lf = [datetime]::Parse($p.lastFollowup).ToUniversalTime(); if ($lf -gt $since) { $since = $lf } }
@@ -1188,7 +1188,9 @@ try {
     $hits = @(@($v.comments) + @($v.reviews) | Where-Object { $_ -and [string]$_.author.login -ne $ghUser -and [string]$_.author.login -notmatch $botRx -and [string]$_.body -match $spamRx })
     if ($hits.Count -and -not $p.spamFlag) { $p | Add-Member -Force spamFlag $true; Save-State $state; Set-BotPause "maintainer $($hits[0].author.login) objected on $($p.repo)" $p.url }
     $cla = @(@($v.comments) | Where-Object { $_ -and [string]$_.author.login -match $botRx -and [string]$_.body -match '(?i)contributor license agreement|\bCLA\b|sign(ed)?[- ]off|\bDCO\b' -and [string]$_.body -notmatch '(?i)(all|have) (signed|agreed)|CLA (signed|check passed)|✅' })
-    if ($cla.Count -and -not $p.claFlag) { $p | Add-Member -Force claFlag $true; Write-Log "PR $($p.url) asks for a CLA/DCO signature; that needs you."; Send-Alert "Needs you (CLA): $($p.repo)" 'A bot on this PR asks for a CLA or DCO signature. Signing is a legal agreement only you can make: sign it or close the PR.' $p.url 'high' 'pen' }
+    # DCO/CLA apps often report only as a failing check (no comment); org-wide rules also miss repo-level vetting
+    $cla += @(@($v.statusCheckRollup) | Where-Object { $_ -and ([string]$_.name + ' ' + [string]$_.context) -match '(?i)\bDCO\b|\bCLA\b|cla-assistant|easycla|license/cla' -and ([string]$_.conclusion + ' ' + [string]$_.state) -match '(?i)FAILURE|ACTION_REQUIRED|ERROR' })
+    if ($cla.Count -and -not $p.claFlag) { $p | Add-Member -Force claFlag $true; if (@($state.claOrgs) -notcontains $o) { $state | Add-Member -Force claOrgs @(@($state.claOrgs) + $o | Where-Object { $_ }) }; Write-Log "PR $($p.url) asks for a CLA/DCO signature; that needs you."; Send-Alert "Needs you (CLA): $($p.repo)" 'A bot on this PR asks for a CLA or DCO signature. Signing is a legal agreement only you can make: sign it or close the PR.' $p.url 'high' 'pen' }
     $new = @($fb | Where-Object { [datetime]::Parse($_.at.ToString()).ToUniversalTime() -gt $since })
     $lastFb = @($fb | Sort-Object { [datetime]::Parse($_.at.ToString()) }) | Select-Object -Last 1
     $outOfRounds = [int]$p.followups -ge [int]$cfg.maxFollowupsPerPr
@@ -1535,11 +1537,13 @@ try {
   $cacheFile = Join-Path $Bot 'repo-cache.json'; $cache = @{}
   if (Test-Path $cacheFile) { try { (Get-Content $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cache[$_.Name] = $_.Value } } catch {} }
   $cacheCut = (Get-Date).AddHours(-[int]$cfg.repoCacheHours); $fetched = 0
+  $claOrgs = @((Read-State).claOrgs)   # orgs whose PRs hit a CLA/DCO check (org-wide rules are not in repo docs)
   foreach ($r in $repoList) {
     if ($fetched -ge 60 -or $checked -ge 300 -or $pre.Count -ge [int]$cfg.candidatesToTriage) { break }
     $checked++
     # owner-kept skip list, e.g. practice repos whose 'issues' are newcomer exercises in languages this PC cannot test
     if (@($cfg.skipRepos) -contains $r) { Add-Why 'skip list'; continue }
+    if ($claOrgs -contains $r.Split('/')[0]) { Add-Why 'CLA/DCO required'; continue }
     $ce = $cache[$r]
     $ttlCut = if ($ce -and -not $ce.ok) { (Get-Date).AddHours(-[int]$cfg.repoRejectCacheHours) } else { $cacheCut }   # rejections are kept longer
     if ($ce -and [datetime]::Parse([string]$ce.at) -gt $ttlCut -and [string]$ce.why -ne 'no CONTRIBUTING' -and ((-not $ce.ok -and ([string]$ce.why -ne 'AI restricted' -or [int]$ce.pv -ge $policyVersion)) -or ($ce.ok -and $ce.PSObject.Properties.Name -contains 'needsAssign' -and [int]$ce.pv -ge $policyVersion))) {
