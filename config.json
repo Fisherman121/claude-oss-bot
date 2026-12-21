@@ -174,7 +174,7 @@
     "agyReserveShortPct": 1,
     "agyDailyMaxPct": 0,
     "primaryCoder": "agy:Gemini Helium (High)",
-    "publishMode": "normal",
+    "publishMode": "hold",
     "coders": [
         "mimo-v2.6:9b",
         "agy:Gemini Helium (High)"
