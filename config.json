@@ -43,7 +43,7 @@
     "maxIssueComments": 4,
     "candidatesToTriage": 20,
     "candidatesForClaude": 5,
-    "maxOpenBotPRs": 10,
+    "maxOpenBotPRs": 15,
     "maxDiffLines": 400,
     "maxChangedFiles": 10,
     "branchPrefix": "claude-bot/",
